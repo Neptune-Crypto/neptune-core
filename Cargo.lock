@@ -4016,6 +4016,7 @@ name = "neptune-defi"
 version = "0.20.1"
 dependencies = [
  "arbitrary",
+ "clap",
  "neptune-cash",
  "neptune-consensus",
  "neptune-defi",
