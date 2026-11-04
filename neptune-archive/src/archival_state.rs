@@ -2077,7 +2077,9 @@ impl ArchivalState {
     /// Assumes that the lock scripts and type scripts stay valid under the new
     /// block/mutator set.
     ///
-    /// None if any AOCL leafs are from the future.
+    /// None if any AOCL leafs are from the future, or if the witness has a
+    /// type script that is not known, since its witness cannot be generated
+    /// again.
     pub async fn catch_up_primitive_witness(
         &self,
         primitive_witness: &PrimitiveWitness,
@@ -2101,11 +2103,10 @@ impl ArchivalState {
                 .ok()?;
             membership_proofs.push(membership_proof);
         }
-        Some(
-            primitive_witness
-                .clone()
-                .with_mutator_set(ams.accumulator().await, membership_proofs),
-        )
+        primitive_witness
+            .clone()
+            .with_mutator_set(ams.accumulator().await, membership_proofs)
+            .ok()
     }
 
     /// Update the archival mutator set with a new block.
