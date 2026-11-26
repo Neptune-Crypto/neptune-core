@@ -699,7 +699,7 @@ impl UpgradeJob {
 
                     // If the proof upgrade resulted in a single proof
                     // transaction, this node should be capable of performing
-                    // a merge. Do that if it raises to total fee amount.
+                    // a merge. Do that if it raises the total fee amount.
                     if let TransactionProof::SingleProof(single_proof_left) = upgraded.proof {
                         let merge_tx = global_state_lock
                             .lock_guard()
