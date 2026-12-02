@@ -84,15 +84,28 @@ pub(crate) async fn compose_block_helper(
         ));
     }
 
-    // Can work on a previous proposal be reused?
+    // Work on a previous proposal is reused if and only if it was built on
+    // this predecessor and, when a caller's coinbase transaction fits this
+    // block now, with that transaction. So a caller who sets a fitting
+    // coinbase transaction after a proposal was composed gets a proposal
+    // with it, while unsetting it or setting one that does not fit keeps the
+    // work.
+    //
+    // ponytail: the caller's transaction is read here and again when the
+    // block transaction is built. A set between the two reads records the
+    // wrong hash, which costs one needless rebuild and never a wrong reuse.
+    let caller_tx = caller_coinbase_tx(&latest_block, &global_state_lock)
+        .await
+        .map(|witness| witness.kernel.mast_hash());
     let composer_work = global_state_lock
         .lock_guard()
         .await
         .mining_state
         .composer_work
         .clone()
-        .filter(|work| work.predecessor == latest_block.hash());
-    let (transaction, composer_utxos, previous) = match composer_work {
+        .filter(|work| work.predecessor == latest_block.hash())
+        .filter(|work| caller_tx.is_none() || caller_tx == work.caller_coinbase_tx);
+    let (transaction, composer_utxos, previous, caller_tx) = match composer_work {
         Some(work) => {
             let Some(transaction) = extend_block_transaction(
                 &work,
@@ -104,7 +117,12 @@ pub(crate) async fn compose_block_helper(
             else {
                 return Ok(None);
             };
-            (transaction, work.composer_utxos, Some(work.proofs))
+            (
+                transaction,
+                work.composer_utxos,
+                Some(work.proofs),
+                work.caller_coinbase_tx,
+            )
         }
         None => {
             let (transaction, composer_utxos) = create_block_transaction(
@@ -114,7 +132,7 @@ pub(crate) async fn compose_block_helper(
                 job_options.clone(),
             )
             .await?;
-            (transaction, composer_utxos, None)
+            (transaction, composer_utxos, None, caller_tx)
         }
     };
 
@@ -153,6 +171,7 @@ pub(crate) async fn compose_block_helper(
             block_transaction: transaction,
             composer_utxos: composer_utxos.clone(),
             proofs,
+            caller_coinbase_tx: caller_tx,
         });
     }
 
@@ -1140,6 +1159,11 @@ pub(crate) async fn mine(
     let mut pause_mine = false;
     let mut wait_for_confirmation = false;
     let mut nothing_to_compose = false;
+    let mut coinbase_tx_changes = global_state_lock
+        .lock_guard()
+        .await
+        .mining_state
+        .watch_coinbase_tx();
     loop {
         // Ensure restart timer doesn't resolve again, without guesser
         // task actually being spawned.
@@ -1264,6 +1288,15 @@ pub(crate) async fn mine(
         // or the restart of the guesser-task.
         select! {
             _ = &mut guess_restart_timer => {
+                restart_guessing = true;
+                nothing_to_compose = false;
+            }
+            // A composer with nothing to compose tries again at once when an
+            // RPC caller sets a coinbase transaction, rather than at the next
+            // restart. A running composer listens for the change itself. A
+            // running guesser is restarted, as by the timer, so that it is not
+            // left running beside the next one.
+            Ok(()) = coinbase_tx_changes.changed(), if nothing_to_compose => {
                 restart_guessing = true;
                 nothing_to_compose = false;
             }

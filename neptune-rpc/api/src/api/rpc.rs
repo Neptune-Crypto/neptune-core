@@ -828,7 +828,12 @@ pub trait RpcApi: Sync + Send {
     /// runs. A composition that begins with one is never interrupted, and a
     /// transaction set while it runs is used from the next composition on. A
     /// node that only composes begins the next composition on the same tip as
-    /// soon as it has a proposal. A node that also guesses stops composing on
+    /// soon as it has a proposal, and, if that one found nothing to compose,
+    /// as soon as a transaction is set. A composition on the same tip builds
+    /// on the previous proposal's block transaction if and only if no fitting
+    /// transaction is set or the one set is the one that proposal used;
+    /// otherwise it builds the block transaction and its proofs anew. A node
+    /// that also guesses stops composing on
     /// a tip once it has a proposal worth guessing on, so for it the
     /// transaction is used from the next tip on.
     ///
