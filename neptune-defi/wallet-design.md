@@ -1,8 +1,8 @@
 # The defi wallet, `neptune-defi-wallet`
 
-Status: step 1 of the implementation plan (§8) is implemented, in
-`neptune-wallet`.
-Last updated: 2026-12-02.
+Status: steps 1 and 2 of the implementation plan (§8) are implemented, in
+`neptune-wallet` and `neptune-defi/src/wallet/keys.rs`.
+Last updated: 2026-12-03.
 
 ---
 

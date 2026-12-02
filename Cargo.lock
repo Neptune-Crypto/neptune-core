@@ -4015,9 +4015,12 @@ dependencies = [
 name = "neptune-defi"
 version = "0.20.1"
 dependencies = [
+ "aes-gcm",
  "arbitrary",
  "async-trait",
  "clap",
+ "hmac 0.12.1",
+ "k256",
  "neptune-cash",
  "neptune-consensus",
  "neptune-defi",
@@ -4027,14 +4030,18 @@ dependencies = [
  "neptune-rpc-client",
  "neptune-wallet",
  "num-traits",
+ "pbkdf2",
  "proptest",
  "proptest-arbitrary-interop",
  "rand 0.10.3",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tasm-lib",
  "test-strategy 0.3.1",
+ "tiny-bip39",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -4744,6 +4751,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "password-hash"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7676374caaee8a325c9e7a2ae557f216c5563a171d6997b0ef8a65af35147700"
+dependencies = [
+ "base64ct",
+ "rand_core 0.6.4",
+ "subtle",
+]
+
+[[package]]
 name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4756,6 +4774,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "83a0692ec44e4cf1ef28ca317f14f8f07da2d95ec3fa01f86e4467b725e60917"
 dependencies = [
  "digest 0.10.7",
+ "hmac 0.12.1",
+ "password-hash",
+ "sha2 0.10.9",
 ]
 
 [[package]]
