@@ -1,7 +1,8 @@
 # The defi wallet, `neptune-defi-wallet`
 
-Status: design, nothing implemented.
-Last updated: 2026-11-09.
+Status: step 1 of the implementation plan (§8) is implemented, in
+`neptune-wallet`.
+Last updated: 2026-12-02.
 
 ---
 
@@ -30,8 +31,11 @@ requirements, one for each length.
    that can be recovered from the phrase. UTXOs notified off-chain cannot be, by
    either wallet; this wallet imports their randomness from `neptune-core`
    (§3.1).
-2. **Industry standards, for 24 words.** The keys follow BIP-39, BIP-32,
-   BIP-44 and SLIP-44 as closely as Neptune's keys allow (§2.2).
+2. **Industry standards, for 24 words.** The phrase follows BIP-39, and its
+   keys BIP-32, BIP-44 and SLIP-44. The keys that authorize spending are
+   ML-DSA-44 keys, so a hardware wallet that implements BIP-32 and ML-DSA-44
+   holds them and signs, without implementing Tip5, and the phrase need never
+   leave it (§2.2).
 
 `neptune-core` knows nothing of this wallet, and its own wallet keeps working
 unchanged. With an 18-word phrase the two wallets hold the same keys, so
@@ -91,14 +95,18 @@ contracts of third parties.
 The *phrase* is the mnemonic of BIP-39 words that the wallet takes as input.
 The *`SecretKeyMaterial`* is `neptune-core`'s secret, which `wallet.dat` stores
 and an 18-word phrase encodes. The *BIP-39 seed* is the 64 bytes that BIP-39
-computes from a phrase's text and a passphrase (§2.2).
+computes from a phrase's text and a passphrase (§2.2). A key *authorizes
+spending* if whoever holds it can spend the UTXOs under it.
 
-The *seed manager* holds the wallet's *entropy* and derives every key from it.
-For an 18-word phrase the entropy is a `WalletEntropy` (§2.1); for a 24-word
-phrase it is the account entropy of the standard derivation (§2.2). Write `H`
-for `Tip5::hash_varlen`, `e` for the encoding of the entropy as a sequence of
-base-field elements, and `flag_t` for the flag of key type `t`. The key of type
-`t` at index `i` is built by that type's constructor
+The *seed manager* holds the wallet's *entropy* and derives keys from it. For
+an 18-word phrase the entropy is a `WalletEntropy`, and the seed manager
+derives every key, those that authorize spending included (§2.1). For a
+24-word phrase the entropy is an account's *viewing entropy*, and no key the
+seed manager derives from it authorizes spending; spending takes a *signing
+key*, an ML-DSA-44 key pair that only the holder of the phrase can derive
+(§2.2). Write `H` for `Tip5::hash_varlen`, `e` for the encoding of the entropy
+as a sequence of base-field elements, and `flag_t` for the flag of key type
+`t`. The key of type `t` at index `i` is built by that type's constructor
 (`GenerationSpendingKey::derive_from_seed`, `SymmetricKey::from_seed`,
 `EcHybridKey::from_seed`, `ViewingAddressKey::from_seed`) from the *key seed*
 
@@ -107,11 +115,10 @@ base-field elements, and `flag_t` for the flag of key type `t`. The key of type
   elliptic-curve hybrid and viewing keys.
 
 These are `WalletEntropy`'s formulas. The key types that `neptune-core` does not
-know, the SOFuN order key and the hardware wallet's signature key (§2.5) among
-them, take flags of their own and the same formulas. The seed manager lives in
-`neptune-defi`; `WalletEntropy` is not changed. Every key type exists at every
-index for either entropy, and the scanning and spending code of §3 and §5,
-which takes keys and not entropy, runs on either.
+know, the SOFuN order key among them, take flags of their own and the same
+formulas. The seed manager lives in `neptune-defi`; `WalletEntropy` is not
+changed. The scanning and spending code of §3 and §5, which takes keys and not
+entropy, runs on either.
 
 ### 2.1 Eighteen words: `neptune-core`'s seed
 
@@ -155,10 +162,10 @@ tip, finds no UTXO.
 
 ### 2.2 Twenty-four words: the standard derivation
 
-The standard derivation follows a BIP-44 path, whose coin type is Neptune's
-entry in the SLIP-44 registry (§2.4). Fix a passphrase `pw`, optional and by
-default empty (§2.5), and an account number `a`, 0 by default. The *account
-entropy* of `a` is computed in four steps.
+The standard derivation is BIP-32's, along paths that begin with BIP-44's
+`44' / C'`, where `C` is Neptune's coin type in the SLIP-44 registry (§2.4).
+Fix a passphrase `pw`, optional and by default empty (§2.5), and an account
+number `a`, 0 by default.
 
 1. `seed = PBKDF2-HMAC-SHA512(phrase, "mnemonic" ‖ pw, 2048 rounds, 64 bytes)`,
    the BIP-39 seed. A phrase typed in is first lowercased and its words joined
@@ -167,19 +174,117 @@ entropy* of `a` is computed in four steps.
    hardware wallet gives.
 2. `(k_0, c_0)` is `HMAC-SHA512("Bitcoin seed", seed)`, split into two halves
    of 32 bytes, BIP-32's master key and chain code.
-3. For each index `j` of the path `44' / C' / a' / 0' / 0'`, where `C` is the
-   coin type and `'` marks a hardened index, BIP-32's hardened child of
-   `(k, c)`: `I = HMAC-SHA512(c, 0x00 ‖ ser256(k) ‖ ser32(j + 2^31))`, split
-   into halves `IL` and `IR`, and the child is `(parse256(IL) + k mod n, IR)`,
-   with `n` the order of secp256k1. If `parse256(IL) ≥ n` or the child key is
-   0, which happens with probability below 2^-127, the wallet reports an error.
-4. With `k` the last child key, let `b_0 … b_31` be the bytes of `ser256(k)`,
-   and `l_m` the little-endian `u32` of `b_{4m} … b_{4m+3}`, for `m` from 0
-   to 7. The account entropy is `Tip5::hash_varlen(l_0, …, l_7)`, a `Digest`
-   of five base-field elements.
+3. The *node* at a path is the pair `(k, c)` reached from `(k_0, c_0)` by
+   BIP-32's hardened child for each index `j` of the path, where `'` marks a
+   hardened index: `I = HMAC-SHA512(c, 0x00 ‖ ser256(k) ‖ ser32(j + 2^31))`,
+   split into halves `IL` and `IR`, and the child is
+   `(parse256(IL) + k mod n, IR)`, with `n` the order of secp256k1. If
+   `parse256(IL) ≥ n` or the child key is 0, which happens with probability
+   below 2^-127, the wallet reports an error.
 
-The seed manager derives the account's keys from the account entropy by the
-formulas of §2. Every account is a complete Neptune wallet.
+Three kinds of secret are derived for account `a`.
+
+- The *signing key* at index `i` is the ML-DSA-44 key pair
+  `ML-DSA.KeyGen_internal(ξ)` of FIPS 204, where `ξ = ser256(k)` for `k` the
+  key of the node `m/44'/C'/a'/0'/i'`.
+- The *viewing node* of account `a` is the node `m/44'/C'/a'/1'`. With `k` its
+  key, let `b_0 … b_31` be the bytes of `ser256(k)`, and `l_m` the
+  little-endian `u32` of `b_{4m} … b_{4m+3}`, for `m` from 0 to 7. The
+  account's *viewing entropy* is `H(l_0, …, l_7)`, a `Digest` of five
+  base-field elements.
+- The *hash-lock secret* at index `j` for a hash function `F` and a purpose
+  string `P` is `ser256(k)` for `k` the key of the node
+  `m/44'/C'/a'/2'/h'/enc(P)/j'`. Here `h` is `F`'s code, and `enc(P)` is the
+  sequence of hardened components that encode `P`: the length of `P` in UTF-8
+  bytes, then those bytes in groups of three, each group read as a big-endian
+  integer, the last group padded with zero bytes. A lock script that asks for
+  the secret holds a commitment to `F(secret)`; for SHA3-256 the commitment is
+  `H(SHA3-256(secret))`, with the 32 bytes of the image read as eight
+  little-endian `u32`s.
+
+**A hash-lock secret belongs to one hash function and one purpose.** A path is
+the sequence of its indices, and `enc` is injective because the length comes
+first, so distinct pairs `(h, P)` give distinct paths, and BIP-32 gives distinct
+paths independent keys. A contract names its purpose and its hash function, and
+the hardware wallet derives secrets for that pair and no other: SOFuN's purpose
+is `"sofun"`, and a token whose scripts hash with BLAKE3 names its own purpose
+and BLAKE3's code. Two contracts, or one contract under two hash functions,
+never share a secret, and none needs a registry beyond the codes below, since
+a purpose is a string a contract picks. The codes are those of the hash
+functions a hardware wallet computes, and are assigned here:
+
+| code `h` | hash function |
+|---|---|
+| 0 | SHA3-256 |
+| 1 | SHA-256 |
+| 2 | BLAKE3 |
+
+A contract whose script asks for a preimage, such as the SOFuN order's cancel
+path and reward (`sofun-design.md`), takes its secret from here, since a
+preimage the seed manager derived would be one the wallet holds. SHA3-256 costs
+about 101,000 cycles in Triton VM, a tenth of an ML-DSA-44 verification. SOFuN
+uses SHA3-256 until tasm-lib implements SHA-256, and code 1 then; the purpose
+stays `"sofun"`, and the secrets change with the code.
+
+The path of SOFuN's secrets has depth 9 below `m`: `"sofun"` is five bytes, so
+`enc("sofun")` is three components. Whether every hardware wallet takes paths
+that deep is open (§9).
+
+**The seed manager derives no key that authorizes spending.** From the viewing
+entropy it derives, by the formulas of §2, what receiving and recognizing UTXOs
+takes: notification keys, receiver preimages and receiver identifiers. A
+24-word account has generation and viewing-address keys in their *ML-DSA
+variant* only. The variant of a key is derived as the key is, except that its
+lock script is the *ML-DSA-44 lock script* of the signing key at the same
+index. That lock script takes the transaction kernel's MAST hash as public
+input and an ML-DSA-44 signature on it, with the public key, as secret input;
+its program holds the Tip5 hash of the public key, and it halts if and only if
+the public key has that hash and the signature verifies. Its proof shows that
+a valid signature exists, and reveals neither the signature nor the public
+key. An implementation of ML-DSA-44 verification in Triton assembly exists.
+The unlock-key preimage that the variant's constructor still computes
+authorizes nothing, since the variant's lock script does not ask for it. So the
+viewing entropy receives and recognizes UTXOs, and only a signing key spends
+them.
+
+**A hardware wallet holds the phrase, and the wallet never sees it.** The
+hardware wallet derives the viewing node and the signing keys with BIP-32 and
+ML-DSA-44, which take HMAC-SHA512, SHAKE and arithmetic modulo ML-DSA's prime
+`q = 8380417`, and neither Tip5 nor arithmetic modulo `p`. It hands the wallet
+the viewing node, the public keys of the signing keys and the images of the
+hash-lock secrets, signs the kernel MAST hashes the wallet hands it, and reveals
+a hash-lock secret when the user spends what it locks. The wallet puts the
+public key into the lock script and the signature into the proof, and never
+holds a signing key.
+
+**The hardware wallet signs blind.** It computes no MAST hash, since that takes
+Tip5, so it cannot check that the hash it signs commits to the outputs the
+user approved, and a compromised host can have it sign another transaction. A
+hardware wallet that implements the kernel's MAST hash can make that check
+without changing any key.
+
+**A phrase can also be typed into the wallet,** which then derives both kinds
+of key itself, the same keys a hardware wallet derives. Nothing requires this;
+a user who has a hardware wallet keeps the phrase on it.
+
+**BIP-32 is chosen over trees of the SLIP-10 kind.** Every hardware wallet
+implements BIP-32, and it comes with published test vectors and audited
+implementations, against which steps 1 to 3 are checked. It also puts
+Neptune's keys under the same root as the user's other coins. The cost is
+BIP-32's addition modulo `n` and its error case, and that the key of a node on
+these paths is also a valid secp256k1 key, which nothing under coin type `C`
+uses. The alternatives were the pattern of SLIP-10, an HMAC-SHA512 tree under a
+master string of the scheme's own whose child key is `IL` itself, as Quantus
+Network derives ML-DSA keys under `"Dilithium seed"`, and a derivation of
+Neptune's own, which no other implementation would share.
+
+**Every index is hardened.** ML-DSA rounds its public keys, so no child public
+key follows from a parent public key, and hardened derivation needs none. In
+BIP-44 the last two components select the change chain and the address index
+and are not hardened; here the component after the account selects the kind of
+secret, `0'` for signing keys, `1'` for the viewing node and `2'` for hash-lock
+secrets. A signing key's index follows directly, and a hash-lock secret's
+follows the hash function and the purpose.
 
 The wallet uses account 0 only. The account number stays in the path, and the
 wallet's state is kept per account (§3.5), so that further accounts can be
@@ -188,50 +293,30 @@ account `a + 1` once account `a` has a history, and an account option to the
 client's commands. UTXOs sent meanwhile to another account are announced on
 chain, so a rescan finds them once accounts are added.
 
-The account entropy is a `Digest` and not a `SecretKeyMaterial` so that it
-keeps the phrase's entropy: a `SecretKeyMaterial` holds about 192 bits, and a
-24-word phrase carries 256 (§2.5).
-
-**SLIP-44 fixes only the coin type.** It is a registry of the constants that
-fill the second component of a BIP-44 path, and says nothing about how a child
-is derived. BIP-32 does, over secp256k1: a hardened child key is
-`parse256(IL) + k mod n`, which needs the group order but no point, and a
-non-hardened child needs the parent's public point.
-
-**BIP-32 derives secrets and nothing else.** Every index is hardened, and the
-only output is the last child key, which step 4 hashes into the account
-entropy. No secp256k1 public key is computed, and no key of the wallet is a
-secp256k1 key; the curve enters only through the addition modulo `n`.
-Neptune's keys are lattice-KEM, symmetric and hybrid keys, so no public
-derivation could serve them anyway; a watch-only wallet uses viewing keys
-instead. SLIP-10's rules for ed25519 would avoid even the addition, by taking
-the child key to be `IL` itself. BIP-32 is chosen for its published test
-vectors and its audited implementations, against which steps 1 to 3 can be
-checked; no outside tool computes step 4.
-
-**The last two components are `0'`, hardened, unlike BIP-44.** In BIP-44 they
-select the change chain and the address index, and are not hardened. Here the
-account's own derivation selects keys by type and index, so both are fixed at
-0, and hardened so that no public derivation is ever needed.
+The viewing entropy is a `Digest` and not a `SecretKeyMaterial` so that it
+keeps the node's 256 bits: a `SecretKeyMaterial` holds about 192 (§2.5).
 
 **A 24-word phrase takes an optional passphrase**, as BIP-39 allows and as
-hardware wallets offer. The keys depend on the passphrase, so a wallet with one
-asks for it at every start; it never stores the passphrase. Every string is a
+hardware wallets offer. The keys depend on the passphrase. A hardware wallet
+handles its passphrase itself. A wallet into which the phrase was typed asks
+for the passphrase at every start, and never stores it. Every string is a
 valid passphrase and gives a valid BIP-39 seed, and nothing in the phrase
 records which one was used, so a mistyped passphrase would silently open empty
 accounts. The wallet's key file (§3.5) prevents that: it is encrypted under the
 passphrase, so a wrong passphrase fails to decrypt it and is refused. When the
-phrase is first entered, the wallet asks for the passphrase twice. A 24-word
+phrase is first typed in, the wallet asks for the passphrase twice. A 24-word
 phrase comes from the user.
 
 ### 2.3 Which keys it hands out
 
 The wallet hands out generation addresses to receive payments from others, and
 pays change to viewing-address keys, as `neptune-core` does; it never hands out
-a symmetric key. With an 18-word phrase these are `neptune-core`'s keys too,
-and each wallet advances its own index, so the two wallets can hand out the
-same address. A payment to it reaches both wallets, and is spendable by both;
-what it costs is that two payers of one address are linked on chain.
+a symmetric key. For a 24-word phrase these are the ML-DSA variants (§2.2).
+
+With an 18-word phrase these are `neptune-core`'s keys too, and each wallet
+advances its own index, so the two wallets can hand out the same address. A
+payment to it reaches both wallets, and is spendable by both; what it costs is
+that two payers of one address are linked on chain.
 
 ### 2.4 The coin type
 
@@ -239,8 +324,9 @@ Neptune has no entry yet in the SLIP-44 registry
 (`satoshilabs/slips/slip-0044.md`). Coin type 1031 is requested in the
 registry's [PR #2064](https://github.com/satoshilabs/slips/pull/2064), which is
 open, and appears unassigned. The registry adds a coin type once a wallet
-implements BIP-44 for the coin. This wallet uses BIP-44's path with its last
-two components hardened (§2.2), and the registration says so. So `C` is 1031,
+implements BIP-44 for the coin. This wallet uses BIP-44's first two
+components, hardens every component, and selects the kind of secret with the
+component after the account (§2.2); the registration says so. So `C` is 1031,
 defined in one place, and is frozen at the coin type the registry assigns,
 before any release.
 
@@ -255,36 +341,25 @@ The wallet accepts a phrase of 18 or of 24 BIP-39 words.
   `neptune-core` wallet, its entropy is that wallet's `WalletEntropy` (§2.1),
   and requirement 1 holds for it.
 
-The 24-word phrase follows BIP-39, BIP-32, BIP-44 and SLIP-44 as closely as
-Neptune's keys allow, so that a hardware wallet that knows Neptune can derive
-its keys under coin type `C` from the same seed from which it derives BTC, ETH
-and other coins. Every step of §2.2 is specified to the byte for that reason.
+The 24-word phrase follows BIP-39, BIP-32, BIP-44 and SLIP-44, and its signing
+keys are ML-DSA-44 keys, so that a hardware wallet that implements BIP-32 and
+ML-DSA-44 holds Neptune's coins under coin type `C`, from the same seed from
+which it derives BTC, ETH and other coins, without implementing Tip5 (§2.2).
+Every step of §2.2 is specified to the byte for that reason.
 
-A hardware wallet spends without releasing a secret. Its key's lock script
-takes as secret input a signature, possibly Falcon, on the transaction kernel's
-MAST hash, which is the lock script's public input, under a public key that the
-lock script's hash commits to. The hardware wallet signs the kernel's MAST
-hash; the software wallet proves the lock script, so the proof shows knowledge
-of a valid signature, not of a preimage. The host that proves learns the
-signature, which authorizes this transaction only, and no key. This takes a key
-type and lock script of the defi wallet's own, which the seed manager (§2)
-derives as one more key type. They live in `neptune-defi`; `neptune-core`
-neither knows nor needs them, since a lock script's proof names the script only
-by its hash.
-
-The wallet says of a 24-word phrase, when it is entered, that `neptune-core`
+The wallet says of a 24-word phrase, when it is typed in, that `neptune-core`
 cannot open it. It refuses a typed 18-word phrase (§2.1) and every other
 length. A 12-word phrase carries 128 bits, which Grover's algorithm searches in
 about 2^64 steps.
 
 A 24-word phrase is the one most holders of other coins already have, and the
 one SLIP-44 serves: with it, an existing phrase holds Neptune's defi coins under
-coin type `C` next to its other coins. Entering such a phrase into this wallet,
+coin type `C` next to its other coins. Typing such a phrase into this wallet,
 which is software, exposes every coin under it, on every chain, to whatever can
 read this wallet's memory and files; a phrase that guards coins on a hardware
-wallet is safer left there. And a 24-word phrase carries 256 bits, the usual
-width for 128 bits of security against a quantum computer; 192 bits give about
-96.
+wallet is safer left there, and the wallet needs only the viewing node and the
+signatures from it. And a 24-word phrase carries 256 bits, the usual width for
+128 bits of security against a quantum computer; 192 bits give about 96.
 
 ## 3. What the wallet tracks
 
@@ -360,12 +435,15 @@ account and key type, an 18-word phrase having one account, so that adding
 accounts (§2.2) needs no migration.
 
 An 18-word phrase is read from `wallet.dat` at every start (§2.1). A 24-word
-phrase is not stored. The wallet stores instead the BIP-32 node `m/44'/C'`, the
-coin type's key and chain code, computed by steps 1 to 3 of §2.2 when the
-phrase is entered; every account is a hardened child of it. A 24-word phrase
-usually guards coins on other chains too, and hardened derivation cannot be
-reversed, so a stolen file exposes Neptune's coins and no others. The wallet
-therefore cannot show the phrase again; the user's written copy is the backup.
+phrase is not stored. For a phrase typed in, the wallet stores instead the
+BIP-32 node `m/44'/C'`, the coin type's key and chain code, computed by steps 1
+to 3 of §2.2 when the phrase is typed in; every account is a hardened child of
+it. A 24-word phrase usually guards coins on other chains too, and hardened
+derivation cannot be reversed, so a stolen file exposes Neptune's coins and no
+others. The wallet therefore cannot show the phrase again; the user's written
+copy is the backup. For a hardware wallet, the wallet stores the viewing node
+of account 0, which the hardware wallet hands it; the public keys of the
+signing keys it can ask for again.
 
 The node is kept in the *key file*, a file of its own in the wallet's
 directory, never in `wallet.dat`, readable only by the user, as `wallet.dat`
@@ -374,18 +452,22 @@ it holds the node encrypted with AES-256-GCM under a key derived from the
 passphrase and a random 16-byte salt by PBKDF2-HMAC-SHA512 with 210,000
 rounds. This key
 derivation takes the passphrase alone; it is separate from the BIP-39 seed's,
-which salts with the passphrase. The file is, byte for byte:
+which salts with the passphrase. A hardware wallet's passphrase never reaches
+the wallet, so its viewing node is kept in plaintext; it authorizes no
+spending. The file is, byte for byte:
 
 - a version byte, 1;
 - a flag byte, 0 for plaintext and 1 for encrypted;
+- a content byte, 0 for the node `m/44'/C'` and 1 for the viewing node of
+  account 0;
 - if encrypted, the 16-byte salt and a random 12-byte nonce;
 - the node's 32-byte key followed by its 32-byte chain code, or their
-  AES-256-GCM ciphertext and 16-byte tag, with the version, flag and salt
-  bytes as associated data.
+  AES-256-GCM ciphertext and 16-byte tag, with the version, flag, content and
+  salt bytes as associated data.
 
 The phrase, the passphrase, the BIP-39 seed, every BIP-32 node, the stored
-one included, and the account entropy are zeroized when dropped, as
-`WalletEntropy`'s secret is.
+one included, the signing keys and the viewing entropy are zeroized when
+dropped, as `WalletEntropy`'s secret is.
 
 The wallet's state rolls back with the driver on a reorganization. A wallet
 created from a phrase scans from a *birthday*, a height the user gives, by
@@ -591,9 +673,10 @@ the key type for payments from others. The daemon itself takes
 composer gave the guesser, for recovering composer rewards (§3.1).
 
 The interface hands out no phrase, passphrase or key file, as `neptune-core`'s
-hands out no seed. A 24-word phrase and its passphrase are entered through the
-daemon's own terminal when the wallet is created, and the passphrase at every
-start (§2.2).
+hands out no seed. A wallet with a 24-word phrase is created either by pairing
+with a hardware wallet, which hands it the viewing node and signs for it, or by
+typing the phrase and its passphrase into the daemon's own terminal, after
+which the passphrase is typed at every start (§2.2).
 
 ## 7. Plugins asking each other, and SOFuN
 
@@ -632,40 +715,52 @@ Each phase ends with its tests passing and is committed separately.
    are the check.
 2. **Keys.** `neptune-defi/src/wallet/keys.rs`: the seed manager, the BIP-39
    seed through `tiny-bip39`, BIP-32 hardened derivation with `hmac`, `sha2` and
-   `k256` for the addition modulo `n`, the account entropy and its keys, reading
-   the phrase from `wallet.dat`, and the key file of a 24-word phrase, with
-   `aes-gcm` and `pbkdf2`. `hmac` and `pbkdf2` are in the tree only through
-   other crates, so they become direct dependencies of `neptune-defi`, at pinned
-   versions. Tests:
+   `k256` for the addition modulo `n`, the signing key's seed `ξ`, the viewing
+   entropy and the hash-lock secrets, reading the phrase from `wallet.dat`, and
+   the key file, with `aes-gcm` and `pbkdf2`. `hmac` and `pbkdf2` are in the
+   tree only through other crates, so they become direct dependencies of
+   `neptune-defi`, at pinned versions. Tests:
    - BIP-32's published test vectors for hardened children;
    - for an 18-word phrase, every key of a type `neptune-core` knows equals
      `WalletEntropy`'s, key for key;
-   - distinct accounts give disjoint keys, and so do distinct passphrases of a
-     24-word phrase;
    - the formulas of §2, given the encoding of a `SecretKeyMaterial` in place
      of a `Digest`'s, return `WalletEntropy`'s keys of every type, which shows
      the formulas are the same;
-   - a key type of `neptune-defi`'s own gives keys distinct from those of every
-     type `neptune-core` knows, for either phrase length;
+   - distinct accounts give distinct viewing entropies, signing seeds and
+     hash-lock secrets, and so do distinct passphrases of a 24-word phrase, and
+     distinct indices give distinct signing seeds and hash-lock secrets;
+   - `enc` is injective, also where zero padding makes two purposes' bytes
+     agree, and distinct purposes give distinct hash-lock secrets;
+   - a key type of `neptune-defi`'s own gives key seeds distinct from those of
+     every type `neptune-core` knows, for either phrase length;
    - a passphrase with non-ASCII characters gives BIP-39's seed for its NFKD
      form, and a phrase typed with capitals or extra spaces gives the seed of
      the same phrase written plainly;
    - a typed 18-word phrase is refused with a message naming
      `import-seed-phrase`, and so is every length but 24 typed in;
-   - the key file of a 24-word phrase, without a passphrase, gives the same
-     accounts as the phrase; with one, it gives them with the passphrase and
-     is refused with any other, and a file whose version, flag or salt was
-     altered is refused;
-   - account `a` derived from the stored node equals account `a` derived from
-     the phrase, for `a` = 0 and 1.
-3. **Scanner.** First, `ObservedBlock` gains the height, `was_guessed_by`
+   - the key file, holding either node, without a passphrase gives the same
+     viewing entropy and signing seeds as the phrase; with one, it gives them
+     with the passphrase and is refused with any other; a file whose version
+     or flag was altered is refused, and so is an encrypted one whose content
+     byte or salt was altered;
+   - account `a` derived from the stored node `m/44'/C'` equals account `a`
+     derived from the phrase, for `a` = 0 and 1.
+3. **Signing keys.** ML-DSA-44 key generation from `ξ` and signing, by FIPS
+   204, and the ML-DSA-44 lock script from the existing implementation in
+   Triton assembly; the ML-DSA variants of generation and viewing-address keys
+   (§2.2). Tests: key generation and signing match FIPS 204's published test
+   vectors; a transaction spending a UTXO under an ML-DSA variant validates as
+   a primitive witness, and fails with a signature on another kernel or under
+   another key; the variant's address differs from the plain key's only in
+   the lock script; the lock script's cost, measured.
+4. **Scanner.** First, `ObservedBlock` gains the height, `was_guessed_by`
    and the guesser's outputs with their leaf indices; test: on a RegTest
    block, they equal the block's own. Then, given a block update and the seed
    manager's keys, the UTXOs found and the UTXOs spent. Test: on the same
    blocks and 18-word phrase, the scanner finds exactly what `neptune-core`'s
    wallet finds, on a RegTest chain with on-chain, guesser-fee and
    composer-reward UTXOs.
-4. **State and catching up.** Persistence, keyed by account, the birthday, and
+5. **State and catching up.** Persistence, keyed by account, the birthday, and
    rollback with the driver; `utxoindex_blockHeightsByFlag` in `neptune-core`
    and `neptune-rpc`; `Driver::resume`, `Driver::catch_up` and `Chain::blocks`
    (§3.6). Tests: a reorganization restores the earlier state; a restart resumes
@@ -674,29 +769,29 @@ Each phase ends with its tests passing and is committed separately.
    the one given; catching up from a birthday on RegTest finds exactly the
    UTXOs and spends that following the chain block by block finds; a
    reorganization during the catch-up is followed.
-5. **Building.** NPT sends and consolidation. Tests: both validate as a
+6. **Building.** NPT sends and consolidation. Tests: both validate as a
    primitive witness; change goes to a viewing-address key; selection takes the
    largest UTXOs up to the input cap and refuses an amount beyond them;
    `consolidate` merges the smallest UTXOs into one; the default fee passes both
    thresholds at 1 input and at the most inputs a raisable proof collection
    allows, and `--fee` overrides it.
-6. **Proving and submitting.** The proof collection, `wallet_submitTransaction`,
+7. **Proving and submitting.** The proof collection, `wallet_submitTransaction`,
    and rebuilding and resubmitting a transaction that left the mempool
    unconfirmed or fell 100 blocks behind. Tests, on RegTest with
    `--tx-proof-upgrading`: two NPT sends are confirmed, the second after a block
    arrived before its upgrade, without a resubmission; a transaction that
    expired from the mempool is resubmitted and confirmed.
-7. **Daemon and client.** The `neptune-defi-wallet` binary on the driver, its
+8. **Daemon and client.** The `neptune-defi-wallet` binary on the driver, its
    JSON-RPC interface and cookie, and `neptune-defi-wallet-cli`. Tests: every
    method end to end on RegTest through the command line; a request without
    the cookie is refused.
-8. **Plugging in.** The methods of §4: a contract's key type, the registration
+9. **Plugging in.** The methods of §4: a contract's key type, the registration
    of its type scripts, the wallet's requests for their witnesses, its UTXOs,
    and transactions built from the inputs and outputs it names. Tests, with a
    test contract on RegTest: its coins are accepted under the wallet's keys only
    once it has registered, a UTXO carrying them before then is kept and becomes
    spendable at registration, and a transaction it names is confirmed.
-9. **Vaults in `neptune-sofun`** (§4.1). Vault tracking, catching up with
+10. **Vaults in `neptune-sofun`** (§4.1). Vault tracking, catching up with
    `utxoindex_blockHeightsByFlag`, the random choice of vault, deposits,
    withdrawals and vNPT sends. Tests: every kind validates as a primitive
    witness; a partial withdrawal outputs a vault with the rest; a withdrawal
@@ -704,22 +799,30 @@ Each phase ends with its tests passing and is committed separately.
    catching up finds exactly the vaults that following the chain finds; on
    RegTest with `--tx-proof-upgrading`, a deposit and a withdrawal are
    confirmed.
-10. **Requests between plugins.** The handshake's list of requests a plugin
+11. **Requests between plugins.** The handshake's list of requests a plugin
     answers, and `neptune-defi` relaying a request and its response. Tests: a
     request reaches the plugin that answers it and the response returns; a
     request to a name no plugin answers is refused; a plugin that disconnects
     mid-request yields an error, not a hang.
-11. **SOFuN.** `neptune-sofun` asks the wallet for its address, and the SOFuN
+12. **SOFuN.** `neptune-sofun` asks the wallet for its address, and the SOFuN
     proposer plugs into the wallet (§4), which takes the proposer side of
     `sofun-design.md` (its progress phase 3).
-12. **Coin type.** Freeze `C` at the coin type the SLIP-44 registry assigns.
+13. **Coin type.** Freeze `C` at the coin type the SLIP-44 registry assigns.
 
 ## 9. Open questions
 
 - Whether importing `incoming_randomness.dat` is enough, or whether the wallet
   should read `neptune-core`'s wallet database for UTXOs notified off-chain.
-- The signature scheme of the hardware-wallet key type (§2.5), Falcon or
-  another, and the cost of verifying it in Triton VM.
+- What the ML-DSA-44 lock script (§2.2) does to a proof collection's proving
+  time and memory. Verification takes about 971,000 cycles by tasm-lib's
+  benchmark, which puts the lock script at padded height 2^20.
+- The interface between the wallet and a hardware wallet: how the hardware
+  wallet hands over the viewing node, public keys and hash-lock images, signs a
+  kernel MAST hash and reveals a hash-lock secret, over which transport, and
+  what it shows the user, since it cannot check the hash (§2.2).
+- Whether hardware wallets take the depth of a hash-lock secret's path, 9 for
+  SOFuN and more for a longer purpose, and which hash functions they compute
+  on request (§2.2).
 - The JSON-RPC methods through which contracts plug into the wallet (§4):
   their namespace, how a contract registers its type scripts, how the wallet
   asks a contract for a witness, and how a
