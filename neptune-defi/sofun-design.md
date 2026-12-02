@@ -246,8 +246,8 @@ B dominates. **We choose B and reject C**; nothing below relies on C.
 The proposer places `X` of the offered asset, vNPT (§4.11), into a UTXO whose
 lock script admits two spending paths:
 
-- **(a) Cancel.** The proposer's ordinary hash lock. Spendable at any time by the
-  proposer, with no further conditions.
+- **(a) Cancel.** A hash lock under SHA3-256 (§4.2). Spendable at any time by
+  the proposer, with no further conditions.
 - **(b) Fill.** Spendable by *anyone*, provided the same transaction pays the
   reward.
 
@@ -315,19 +315,43 @@ Sketch:
 
 ```text
 read_io 5                             // [txkmh]
-divine 5; hash                        // candidate cancel preimage, hashed
-push <post-image>                     // 5 words, hard-coded
-opened := (the two digests agree)     // 5×eq + 4×mul -> 1 or 0
-skiz_over: if not opened:
-    // fill
-    divine outputs list               // Vec<AdditionRecord>
-    authenticate_txk_field(Outputs, txkmh)
-    divine i
-    assert i < |outputs|
-    matches := Σ_{ar ∈ admissible} [outputs[i] == ar]   // admissible hard-coded
-    assert matches ≠ 0
+divine 1                              // path selector
+skiz call cancel                      // any nonzero word selects path (a)
+// fill
+divine outputs list                   // Vec<AdditionRecord>
+authenticate_txk_field(Outputs, txkmh)
+divine i
+assert i < |outputs|
+matches := Σ_{ar ∈ admissible} [outputs[i] == ar]   // admissible hard-coded
+assert matches ≠ 0
 halt
+
+cancel:
+    divine 8                          // the secret s, 32 bytes as 8 u32 words
+    sha3_256                          // c = SHA3-256(s), 8 u32 words
+    hash_varlen                       // H(c), 5 words
+    push <post-image>                 // 5 words, hard-coded
+    assert_vector
+    halt
 ```
+
+The *cancel secret* `s` is 32 bytes, and the *cancel post-image* is
+`H(c)`, where `c = SHA3-256(s)` is read as eight little-endian `u32`s and `H`
+is `Tip5::hash_varlen`. The post-image is a `Digest`, so the script and the
+announcement (§4.3) hold five elements, as they would for a Tip5 hash lock.
+§4.5 says where `s` comes from.
+
+**The hash is SHA3-256 and not Tip5** so that a hardware wallet can hold `s`.
+For a 24-word phrase the wallet holds no secret that authorizes spending; the
+hardware wallet derives `s`, hands out `c`, and reveals `s` only when the
+proposer cancels (`wallet-design.md`). A hardware wallet that runs ML-DSA has
+Keccak, which SHA3-256 is, and has no Tip5. The wallet computes `H(c)` from
+`c`. SHA3-256 costs about 101,000 cycles and 151,000 rows of the u32 table,
+which puts the cancel path at padded height 2^18. SHA-256 replaces it once
+tasm-lib implements it, at an estimated 2^16 to 2^17; until the first release
+the replacement changes nothing else, and after it an order states its hash
+through the version element of its prefix (§4.3), because an accepter
+rebuilds the lock script from the announcement.
 
 **The admissible set is hard-coded, not recomputed.** The script holds `K`
 addition records, one per grid point, and the fill path is a divined index into
@@ -360,21 +384,19 @@ grid in the VM instead would replace `K` comparisons with `k`'s arithmetic and
 one `commit`, which is cheaper; it is not taken, because the arithmetic is the
 part that can be wrong and a spender is the one supplying its input.
 
-**There is no path selector.** The preimage decides. A spender always divines
-five words; if they hash to the post-image the hash lock has opened and the
-script is done, and if they do not, the reward must be shown among the outputs.
-Nobody chooses a branch, so there is no question of what a malicious prover
-gains by choosing one, and no way to reach `halt` without having satisfied
-exactly one of the two conditions — the fill check is skipped *only* by the hash
-lock passing. A design with an explicit selector has to rule out a third
-selector value falling through to `halt`; this one has nothing to rule out.
+**A divined word selects the path.** `skiz` skips the call if and only if the
+word is zero, so a zero word selects the fill path and every other word the
+cancel path, and there is no third value. Each path ends in its own `halt`, so
+the script halts if and only if the selected path's condition holds: the cancel
+path reaches `halt` only past `assert_vector`, and the fill path only past the
+membership assertion. A prover gains nothing by choosing, since either path is
+open to whoever meets its condition.
 
-Two consequences worth knowing. Comparing digests as a *value* rather than
-asserting costs about fifteen instructions instead of `assert_vector`'s one, and
-every fill pays for one hash it does not need — both negligible. And a cancel
-attempted with the wrong preimage does not fail as a cancel; it falls through
-and fails as an unpaid fill, which is a confusing error message rather than a
-soundness problem.
+The selector exists because of the hash's cost. Without it, every fill would
+hash a candidate secret to find out whether the cancel path opens, and a fill
+costs 879 cycles against the 26-element grid; SHA3-256 would carry it from
+padded height 16,384 to 262,144. With it, a fill pays for one `divine` and one
+`skiz`. A cancel with the wrong secret fails as a cancel.
 
 `authenticate_txk_field` already exists
 (`neptune-consensus/src/transaction/validity/tasm/authenticate_txk_field.rs`);
@@ -659,13 +681,14 @@ and getting it backwards loses funds either way:
    already.
  - No price: both amounts are present, so any indexer computes the rate itself.
  - No lock script hash, on either side. The offered one is *derived* — see
-   below — and the demanded one is the reward address, which is published.
+   below — and the demanded one is the reward lock script's hash, which is
+   published.
 
 **The announcement is a hint, not an authority.** The record is not a claim
 about an order; it is enough material to rebuild the order and check it against
 the chain. From the body an accepter reconstructs the lock script (`Y`, the
-grid, the reward address, `sender_randomness*`, `receiver_digest*` and the
-cancel post-image are all it hard-codes), hashes it, builds
+grid, the reward lock script hash, `sender_randomness*`, `receiver_digest*`
+and the cancel post-image are all it hard-codes), hashes it, builds
 `utxo = {that hash, [vNPT token(X)]}`, computes its addition record from the
 seed-derived randomnesses, and looks for it in the AOCL. Every step is
 verification against chain state, and there is no field left to take on trust.
@@ -731,36 +754,50 @@ and no encrypted notification, so that recogniser does not apply to it, and the
 question is whether anything replaces it.
 
 Something does, and it is simpler, because an order is *published*. **Everything
-per-order comes from one derivation index.** The proposer takes a key at index
-`i` from the defi wallet's seed manager, which wraps `neptune-core`'s
-`WalletEntropy` for an 18-word phrase and the standard derivation's account
-entropy for a 24-word one (`wallet-design.md`). The key is derived the ordinary
-way — `Tip5::hash_varlen(entropy ‖ [FLAG, i])`, as
-`neptune-wallet/src/wallet_entropy.rs:101-113` does, with a flag of its own — and
-that one key supplies both secrets an order needs and the public seed of §4.3:
+per-order comes from one derivation index.** The proposer takes index `i` from
+the defi wallet's seed manager, which wraps `neptune-core`'s `WalletEntropy`
+for an 18-word phrase and an account's viewing entropy for a 24-word one
+(`wallet-design.md`). Index `i` gives two things: an order key `key_i`, derived
+the ordinary way — `Tip5::hash_varlen(entropy ‖ [FLAG, i])`, as
+`neptune-wallet/src/wallet_entropy.rs:101-113` does, with a flag of its own —
+and the cancel secret `s_i`. For an 18-word phrase, `s_i` is the 32
+little-endian bytes of the first four elements of `H(key_i ‖ <secret domain>)`.
+For a 24-word phrase, `s_i` is the hash-lock secret at index `i` for SHA3-256
+and the purpose `"sofun"`, the key of the BIP-32 node
+`m/44'/C'/a'/2'/0'/enc("sofun")/i'`, which the hardware wallet derives and does
+not hand out; it hands out `c_i = SHA3-256(s_i)`. From these:
 
 ```
-cancel_post_image        =  H(key_i's unlock preimage)
-reward_lock_script_hash  =  key_i's lock script hash
+cancel_post_image        =  H(c_i),  c_i = SHA3-256(s_i)
+reward_lock_script_hash  =  hash of the hash lock on cancel_post_image
 reward_receiver_digest   =  H(key_i's receiver preimage)
 seed                     =  H(key_i ‖ <public-seed domain>)
 ```
 
-The reward is then an ordinary payment to key `i` that happens to carry a public
-`sender_randomness*` and a published receiver digest, so nothing about holding
-or spending it is new. The direction of the last derivation is the point: the
-public seed comes from the key, never the key from the seed.
+**The reward is locked by the same secret as the cancel path.** Its lock script
+is the cancel path alone: divine `s`, and assert that `H(SHA3-256(s))` is the
+cancel post-image. An order is either cancelled or filled in full, never both
+and never in part (§3), so at most one of the two locks is ever opened, and
+one secret serves both. The reward thus needs no key that authorizes spending,
+which a 24-word account's seed manager does not have. Its receiver digest still
+comes from `key_i`, since a receiver preimage only lets the wallet compute the
+reward's removal record and authorizes nothing. Spending a reward costs one
+proof at padded height 2^18, three years after the fill. The direction of the
+last derivation is the point: the public seed comes from the key, never the key
+from the seed.
 
 Recovery is a scan over public data.
 
-1. Derive keys up to the last known index plus a lookahead and collect their
-   cancel post-images into a set.
+1. Derive the cancel post-images up to the last known index plus a lookahead,
+   from the `c_i` a hardware wallet hands out for a 24-word phrase, and collect
+   them into a set.
 2. One pass over the chain's announcements — flag 1000, body decodes,
    `cancel_post_image` in the set. Each hit is one of the wallet's own orders,
    and advances the index counter exactly as an observed self-payment does
    today.
 3. The announcement carries everything else, so the order UTXO can be rebuilt
-   and cancelled, and the `K` candidate addition records recomputed.
+   and cancelled with `s_i`, and the `K` candidate addition records
+   recomputed.
 4. One pass for those addition records: a hit gives `k`, hence `D`, hence the
    reward UTXO in full.
 
@@ -1689,9 +1726,9 @@ reward lock script hash, `sender_randomness*` and `receiver_digest*` collide at
 any grid point their grids share, and the accepter chooses `k`. Fixing `G` and
 `K` (§4.3) and deriving `Y` from the subsidy alone (§4.1) narrow the gap
 further still — every order in the market shares the grid's step and length,
-every two orders in one generation demand the same `Y`, and one wallet's orders
-may share a reward address. The seed is the only thing left
-keeping two of a proposer's own orders apart.
+every two orders in one generation demand the same `Y`. Each order's reward lock
+script commits to its own cancel secret (§4.5), but two orders that reuse an
+index share it, and then the seed is the only thing left keeping them apart.
 
 Mitigation: *every order must use a fresh seed*, hence fresh
 `sender_randomness*` (§4.3), which makes the commitments distinct for *every*
@@ -1812,6 +1849,19 @@ any vault.
       of §1.5; not a reachable SOFuN configuration)
 - [x] Proving cost measured against both output-list length and admissible-set
       size (§4.2)
+
+### Phase 1b — SHA3-256 cancel path
+- [x] tasm-lib with SHA3-256, pinned to `860b7e34` until it is released
+- [ ] The pin replaced by tasm-lib's release
+- [ ] Path selector and SHA3-256 cancel path in `SsoLockScript`; the path (a)
+      tests above rerun with the cancel secret
+- [ ] Unit test: a zero selector with a correct secret fails without the
+      reward, and a nonzero selector with a wrong secret fails with it
+- [ ] Reward lock script: the SHA3-256 hash lock on the cancel post-image
+- [ ] Cancel secret for an 18-word phrase from `key_i`, and post-images from
+      a hardware wallet's `c_i` for a 24-word one
+- [ ] Fill cost remeasured, which the selector should leave at about 879 cycles
+- [ ] SHA-256 in place of SHA3-256 once tasm-lib has it
 
 ### Phase 2 — announcement and discovery
 - [x] `STANDING_SWAP_ORDER_FLAG` = 1000, defined beside the protocol that
