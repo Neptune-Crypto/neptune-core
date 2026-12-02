@@ -63,6 +63,11 @@ pub(crate) struct ComposerWork {
     pub(crate) block_transaction: BlockTransaction,
     pub(crate) composer_utxos: Vec<ExpectedUtxo>,
     pub(crate) proofs: ComposerProofs,
+
+    /// The kernel MAST hash of the coinbase transaction an RPC caller set, if
+    /// the block transaction was built with one, and None if it was built
+    /// with the node's own.
+    pub(crate) caller_coinbase_tx: Option<Digest>,
 }
 
 /// State related to the mining (composing and guessing) of the next block.
