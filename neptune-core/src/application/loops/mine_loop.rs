@@ -22,15 +22,18 @@ use neptune_consensus::proof_abstractions::tasm::program::TritonVmProofJobOption
 use neptune_consensus::proof_abstractions::triton_vm_job_queue::vm_job_queue;
 use neptune_consensus::proof_abstractions::triton_vm_job_queue::TritonVmJobPriority;
 use neptune_consensus::proof_abstractions::triton_vm_job_queue::TritonVmJobQueue;
+use neptune_consensus::transaction::primitive_witness::PrimitiveWitness;
 use neptune_consensus::transaction::transaction_proof::TransactionProofType;
 use neptune_consensus::transaction::validity::single_proof::single_proof_claims_agree;
 use neptune_consensus::transaction::*;
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
 use neptune_job_queue::errors::JobHandleError;
+use neptune_mempool::transaction_kernel_id::Txid;
 use neptune_mempool::tx_upgrade_filter::TxUpgradeFilter;
 use neptune_mempool::upgrade_priority::UpgradePriority;
 use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::difficulty_control::difficulty_control;
+use neptune_primitives::mast_hash::MastHash;
 use neptune_primitives::network::Network;
 use neptune_primitives::timestamp::Timestamp;
 use neptune_wallet::composer_parameters::prepare_coinbase_transaction_stateless;
@@ -81,15 +84,28 @@ pub(crate) async fn compose_block_helper(
         ));
     }
 
-    // Can work on a previous proposal be reused?
+    // Work on a previous proposal is reused if and only if it was built on
+    // this predecessor and, when a caller's coinbase transaction fits this
+    // block now, with that transaction. So a caller who sets a fitting
+    // coinbase transaction after a proposal was composed gets a proposal
+    // with it, while unsetting it or setting one that does not fit keeps the
+    // work.
+    //
+    // ponytail: the caller's transaction is read here and again when the
+    // block transaction is built. A set between the two reads records the
+    // wrong hash, which costs one needless rebuild and never a wrong reuse.
+    let caller_tx = caller_coinbase_tx(&latest_block, &global_state_lock)
+        .await
+        .map(|witness| witness.kernel.mast_hash());
     let composer_work = global_state_lock
         .lock_guard()
         .await
         .mining_state
         .composer_work
         .clone()
-        .filter(|work| work.predecessor == latest_block.hash());
-    let (transaction, composer_utxos, previous) = match composer_work {
+        .filter(|work| work.predecessor == latest_block.hash())
+        .filter(|work| caller_tx.is_none() || caller_tx == work.caller_coinbase_tx);
+    let (transaction, composer_utxos, previous, caller_tx) = match composer_work {
         Some(work) => {
             let Some(transaction) = extend_block_transaction(
                 &work,
@@ -101,7 +117,12 @@ pub(crate) async fn compose_block_helper(
             else {
                 return Ok(None);
             };
-            (transaction, work.composer_utxos, Some(work.proofs))
+            (
+                transaction,
+                work.composer_utxos,
+                Some(work.proofs),
+                work.caller_coinbase_tx,
+            )
         }
         None => {
             let (transaction, composer_utxos) = create_block_transaction(
@@ -111,7 +132,7 @@ pub(crate) async fn compose_block_helper(
                 job_options.clone(),
             )
             .await?;
-            (transaction, composer_utxos, None)
+            (transaction, composer_utxos, None, caller_tx)
         }
     };
 
@@ -150,6 +171,7 @@ pub(crate) async fn compose_block_helper(
             block_transaction: transaction,
             composer_utxos: composer_utxos.clone(),
             proofs,
+            caller_coinbase_tx: caller_tx,
         });
     }
 
@@ -180,6 +202,7 @@ async fn extend_block_transaction(
             Some(global_state_lock.cli().max_num_compose_mergers.get()),
             global_state_lock.cli().min_fee_per_swbf_leaf,
         );
+    let newcomers = mergeable_with_coinbase(work.block_transaction.kernel().timestamp, newcomers);
     let fees = newcomers
         .iter()
         .map(|tx| tx.kernel.fee)
@@ -212,9 +235,13 @@ async fn extend_block_transaction(
     Ok(Some(block_transaction))
 }
 
+/// How long the composer waits for an RPC caller to replace a coinbase
+/// transaction that no longer fits before it composes without one.
+const CALLER_COINBASE_TX_WAIT: Duration = Duration::from_secs(1);
+
 async fn compose_block(
     latest_block: Block,
-    global_state_lock: GlobalStateLock,
+    mut global_state_lock: GlobalStateLock,
     sender: oneshot::Sender<Option<(Block, Vec<ExpectedUtxo>)>>,
     cancel_compose_rx: tokio::sync::watch::Receiver<()>,
     now: Timestamp,
@@ -229,8 +256,72 @@ async fn compose_block(
         .proof_job_options(TritonVmJobPriority::High);
     job_options.cancel_job_rx = Some(cancel_compose_rx);
 
-    let composed =
-        compose_block_helper(latest_block, global_state_lock, timestamp, job_options).await?;
+    // An RPC caller who sets coinbase transactions hears of the new tip after
+    // this node does, so a transaction it set that does not fit this block was
+    // built for an older tip. The composer unsets it and gives the caller a
+    // moment to set one for this tip. If no transaction fits by then, the
+    // composer begins without one and keeps listening: a transaction that fits
+    // and arrives later still wins, and the composition that began without it
+    // is dropped, which cancels its proof jobs, and begins again. A
+    // composition that begins with a fitting transaction is never
+    // interrupted; a transaction set while it runs waits for the next
+    // composition.
+    let mut caller_tx = global_state_lock
+        .lock_guard()
+        .await
+        .mining_state
+        .watch_coinbase_tx();
+    let stale = caller_tx
+        .borrow_and_update()
+        .as_ref()
+        .map(|tx| tx.kernel.mast_hash());
+    let mut late = true;
+    if let Some(stale) = stale {
+        if caller_coinbase_tx(&latest_block, &global_state_lock)
+            .await
+            .is_some()
+        {
+            late = false;
+        } else {
+            global_state_lock
+                .lock_guard_mut()
+                .await
+                .mining_state
+                .unset_coinbase_tx_if(stale);
+            late = time::timeout(CALLER_COINBASE_TX_WAIT, caller_tx.wait_for(Option::is_some))
+                .await
+                .is_err();
+        }
+    }
+
+    let compose = compose_block_helper(
+        latest_block.clone(),
+        global_state_lock.clone(),
+        timestamp,
+        job_options.clone(),
+    );
+    let composition = if late {
+        tokio::pin!(compose);
+        loop {
+            select! {
+                composition = &mut compose => break Some(composition),
+                Ok(_) = caller_tx.changed() => {
+                    if caller_coinbase_tx(&latest_block, &global_state_lock).await.is_some() {
+                        break None;
+                    }
+                }
+            }
+        }
+    } else {
+        Some(compose.await)
+    };
+    let composed = match composition {
+        Some(composition) => composition?,
+        None => {
+            info!("Coinbase transaction set by RPC caller arrived late; composing again.");
+            compose_block_helper(latest_block, global_state_lock, timestamp, job_options).await?
+        }
+    };
 
     // Please clap.
     match sender.send(composed) {
@@ -273,6 +364,20 @@ pub(crate) async fn mock_compose_block(
         gs.cli().min_fee_per_swbf_leaf,
     );
     drop(gs);
+
+    if let Some(witness) = caller_coinbase_tx(&latest_block, &global_state_lock).await {
+        let coinbase_transaction = MockBlockGenerator::mock_transaction_from_witness(witness);
+        let block = MockBlockGenerator::mock_successor_from_coinbase_tx_no_pow(
+            latest_block,
+            coinbase_transaction,
+            guesser_address,
+            coinbase_timestamp,
+            rand::random(),
+            txs,
+            network,
+        );
+        return (block, vec![]);
+    }
 
     let (block, composer_txos) = MockBlockGenerator::mock_successor_no_pow(
         latest_block,
@@ -602,6 +707,112 @@ pub(crate) async fn make_coinbase_transaction_stateless(
     Ok((transaction, composer_outputs))
 }
 
+/// The witness of the coinbase transaction an RPC caller set, if that
+/// transaction qualifies for the block after `predecessor`, and `None`
+/// otherwise, in which case the composer builds its own.
+///
+/// Let `h` be the height after `predecessor`. The transaction qualifies if
+/// and only if all of the following hold:
+///
+/// - the consensus rules at `h` allow coinbase inputs;
+/// - its mutator set hash is that of the mutator set after `predecessor`;
+/// - its coinbase is present and lies in `[0, Block::block_subsidy(h)]`;
+/// - its timestamp is at least `predecessor`'s plus the minimum block time;
+/// - its timestamp is earlier than now plus [`FUTUREDATING_LIMIT`];
+/// - if `predecessor` is at or above the first lustration block, the amount
+///   its inputs lustrate is at most `predecessor`'s lustration counter.
+///
+/// Its witness validates, since the mining state holds only witnesses that
+/// do; see [`ValidCoinbaseTx`](crate::state::mining::mining_state::ValidCoinbaseTx).
+/// So its fee is non-negative, since the native currency's type script
+/// forbids a negative fee beside a coinbase.
+pub(crate) async fn caller_coinbase_tx(
+    predecessor: &Block,
+    global_state_lock: &GlobalStateLock,
+) -> Option<PrimitiveWitness> {
+    let witness = global_state_lock
+        .lock_guard()
+        .await
+        .mining_state
+        .coinbase_tx()?;
+
+    let network = global_state_lock.cli().network;
+    let height = predecessor.header().height.next();
+    let kernel = &witness.kernel;
+    // Before the first lustration block nothing is lustrated, so any
+    // transaction lustrates little enough. From then on, a predecessor whose
+    // status does not decode admits none.
+    let lustrates =
+        if predecessor.header().height < ConsensusRuleSet::first_lustration_block(network) {
+            true
+        } else {
+            predecessor
+                .header()
+                .pow
+                .lustration_status()
+                .is_ok_and(|status| {
+                    kernel
+                        .verified_lustration_amount(
+                            status.max_lustrating_aocl_leaf_index,
+                            ConsensusRuleSet::infer_from(network, height)
+                                .fix_lustration_double_counting(),
+                        )
+                        .is_ok_and(|amount| amount <= status.counter)
+                })
+        };
+    let fits = ConsensusRuleSet::allows_coinbase_inputs(network, height)
+        && lustrates
+        && predecessor
+            .mutator_set_accumulator_after()
+            .is_ok_and(|msa| msa.hash() == kernel.mutator_set_hash)
+        && kernel.coinbase.is_some_and(|coinbase| {
+            !coinbase.is_negative() && coinbase <= Block::block_subsidy(height)
+        })
+        && kernel.timestamp >= predecessor.header().timestamp + network.minimum_block_time()
+        // The block takes the latest timestamp of the transactions it merges,
+        // so a transaction from the future would make the block future-dated.
+        && kernel.timestamp < Timestamp::now() + FUTUREDATING_LIMIT;
+    if !fits {
+        info!("Coinbase transaction set by RPC caller does not fit block {height}; not using it.");
+        return None;
+    }
+
+    Some(witness)
+}
+
+/// The transactions of `candidates` that can be merged, in order, into a
+/// block transaction with timestamp `coinbase_timestamp`, in that order. That
+/// block transaction is the coinbase transaction itself, or the block
+/// transaction of an earlier proposal that later ones extend.
+///
+/// Each merge takes the later of the two timestamps, and the merge proof
+/// refuses two timestamps more than 12 hours apart. A refused merge would fail
+/// the whole composition, so a transaction that the merges before it would
+/// leave too far apart is passed over instead.
+fn mergeable_with_coinbase(
+    coinbase_timestamp: Timestamp,
+    candidates: Vec<Transaction>,
+) -> Vec<Transaction> {
+    let mut latest = coinbase_timestamp;
+    candidates
+        .into_iter()
+        .filter(|tx| {
+            let timestamp = tx.kernel.timestamp;
+            let mergeable = BlockTransaction::timestamps_can_merge(latest, timestamp);
+            if mergeable {
+                latest = latest.max(timestamp);
+            } else {
+                warn!(
+                    "Not merging transaction {}: its timestamp {timestamp} is too far from \
+                    the block transaction's {latest}",
+                    tx.kernel.txid()
+                );
+            }
+            mergeable
+        })
+        .collect()
+}
+
 /// Enumerates origins of transactions to be merged into a block transaction.
 ///
 /// In the general case, this is (just) the mempool.
@@ -661,15 +872,39 @@ pub(crate) async fn create_block_transaction_from(
     // A coinbase transaction implies mining. So you *must*
     // be able to create a SingleProof.
     let vm_job_queue = vm_job_queue();
-    let (coinbase_transaction, composer_txos) = make_coinbase_transaction_stateless(
-        predecessor_block,
-        composer_parameters.clone(),
-        coinbase_timestamp,
-        vm_job_queue.clone(),
-        job_options.clone(),
-        new_rules,
-    )
-    .await?;
+    let proof_job_options = TritonVmProofJobOptionsBuilder::new()
+        .template(&job_options)
+        .proof_type(TransactionProofType::SingleProof)
+        .build();
+    let (coinbase_transaction, composer_txos) =
+        match caller_coinbase_tx(predecessor_block, &global_state_lock).await {
+            Some(witness) => {
+                info!("Proving coinbase transaction set by RPC caller");
+                let proof = TransactionProofBuilder::new()
+                    .consensus_rule_set(new_rules)
+                    .primitive_witness_ref(&witness)
+                    .job_queue(vm_job_queue.clone())
+                    .proof_job_options(proof_job_options.clone())
+                    .build()
+                    .await?;
+                let transaction = Transaction {
+                    kernel: witness.kernel,
+                    proof,
+                };
+                (transaction, TxOutputList::default())
+            }
+            None => {
+                make_coinbase_transaction_stateless(
+                    predecessor_block,
+                    composer_parameters.clone(),
+                    coinbase_timestamp,
+                    vm_job_queue.clone(),
+                    job_options.clone(),
+                    new_rules,
+                )
+                .await?
+            }
+        };
 
     // Cap max size of kernel. The mempool accounts for the packing of inputs
     // when applying this limit. The limit does not account for the coinbase
@@ -700,10 +935,6 @@ pub(crate) async fn create_block_transaction_from(
     // If no updated single-proof transaction were found in the mempool, try
     // to find one that's not updated, since updating this is faster than
     // producing a new single proof-backed transaction.
-    let proof_job_options = TritonVmProofJobOptionsBuilder::new()
-        .template(&job_options)
-        .proof_type(TransactionProofType::SingleProof)
-        .build();
     if transactions_to_merge.is_empty()
         && tx_merge_origin == TxMergeOrigin::Mempool
         && single_proof_claims_agree(old_rules, new_rules)
@@ -791,13 +1022,17 @@ pub(crate) async fn create_block_transaction_from(
         }
     }
 
+    let coinbase_tx_timestamp = coinbase_transaction.kernel.timestamp;
+    transactions_to_merge = mergeable_with_coinbase(coinbase_tx_timestamp, transactions_to_merge);
+
     // If necessary, populate list with nop-tx.
     // Guarantees that some merge happens in below loop, which sets merge-bit.
+    // The nop takes the coinbase transaction's timestamp, so the two merge.
     if transactions_to_merge.is_empty() {
         info!("Creating nop transaction to set merge bit through a merge");
         let nop = TransactionDetails::nop(
             predecessor_block_ms,
-            coinbase_timestamp,
+            coinbase_tx_timestamp,
             global_state_lock.cli().network,
         );
         let nop = nop.primitive_witness();
@@ -836,6 +1071,7 @@ pub(crate) async fn create_block_transaction_from(
                 min_fee_per_swbf_leaf,
             );
 
+        let txs_from_mempool = mergeable_with_coinbase(coinbase_tx_timestamp, txs_from_mempool);
         transactions_to_merge = if txs_from_mempool.is_empty()
             || !single_proof_claims_agree(old_rules, new_rules)
         {
@@ -923,6 +1159,11 @@ pub(crate) async fn mine(
     let mut pause_mine = false;
     let mut wait_for_confirmation = false;
     let mut nothing_to_compose = false;
+    let mut coinbase_tx_changes = global_state_lock
+        .lock_guard()
+        .await
+        .mining_state
+        .watch_coinbase_tx();
     loop {
         // Ensure restart timer doesn't resolve again, without guesser
         // task actually being spawned.
@@ -1047,6 +1288,15 @@ pub(crate) async fn mine(
         // or the restart of the guesser-task.
         select! {
             _ = &mut guess_restart_timer => {
+                restart_guessing = true;
+                nothing_to_compose = false;
+            }
+            // A composer with nothing to compose tries again at once when an
+            // RPC caller sets a coinbase transaction, rather than at the next
+            // restart. A running composer listens for the change itself. A
+            // running guesser is restarted, as by the timer, so that it is not
+            // left running beside the next one.
+            Ok(()) = coinbase_tx_changes.changed(), if nothing_to_compose => {
                 restart_guessing = true;
                 nothing_to_compose = false;
             }
@@ -1270,6 +1520,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::application::config::cli_args;
     use crate::application::loops::mine_loop::mock_block_generator::MockBlockGenerator;
+    use crate::state::mining::mining_state::ValidCoinbaseTx;
     use crate::state::mining::mining_status::MiningStatus;
     use crate::state::transaction::tx_creation_config::TxCreationConfig;
     use crate::state::GlobalState;
@@ -1988,6 +2239,330 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(proposal.is_none());
+    }
+
+    /// The composer uses the coinbase transaction an RPC caller set if the
+    /// consensus rules allow coinbase inputs and the transaction fits the
+    /// block, and builds its own coinbase transaction otherwise.
+    #[apply(shared_tokio_runtime)]
+    async fn composer_uses_caller_coinbase_tx_if_and_only_if_it_fits() {
+        /// A genesis state whose mining state holds a coinbase transaction
+        /// for block 1, timestamped `caller_tx_timestamp`, paying an address
+        /// outside the wallet.
+        async fn state_with_caller_tx(
+            network: Network,
+            caller_tx_timestamp: Timestamp,
+        ) -> (GlobalStateLock, PrimitiveWitness) {
+            let cli = cli_args::Args::default_with_network(network);
+            let mut state = mock_genesis_global_state(2, WalletEntropy::devnet_wallet(), cli).await;
+
+            let mut rng = rand::rng();
+            let caller_address = GenerationReceivingAddress::derive_from_seed(rng.random());
+            let caller_parameters = ComposerParameters::new(
+                CoinbaseDistribution::solo(caller_address.into()),
+                rng.random(),
+                None,
+                0.5,
+                FeeNotificationPolicy::OnChainGeneration,
+            );
+            let (_, details) = prepare_coinbase_transaction_stateless(
+                &Block::genesis(network),
+                caller_parameters,
+                caller_tx_timestamp,
+                network,
+            );
+            let witness = details.primitive_witness();
+            state
+                .lock_guard_mut()
+                .await
+                .mining_state
+                .set_coinbase_tx(Some(
+                    ValidCoinbaseTx::try_new(witness.clone()).await.unwrap(),
+                ));
+
+            (state, witness)
+        }
+
+        let network = Network::RegTest;
+        let genesis_block = Block::genesis(network);
+        let genesis_timestamp = genesis_block.header().timestamp;
+        let now = genesis_timestamp + Timestamp::hours(2);
+        let in_time = genesis_timestamp + Timestamp::hours(1);
+
+        let (state, witness) = state_with_caller_tx(network, in_time).await;
+        let (block, _) = mock_compose_block(genesis_block.clone(), state, now).await;
+        assert!(block.is_valid(&genesis_block, now, network).await);
+        let block_kernel = &block.body().transaction_kernel;
+        assert_eq!(witness.kernel.coinbase, block_kernel.coinbase);
+        assert!(witness
+            .kernel
+            .outputs
+            .iter()
+            .all(|o| block_kernel.outputs.contains(o)));
+
+        // Timestamped no later than its predecessor, the transaction does
+        // not fit, so the composer builds its own coinbase transaction.
+        let (early_state, early_witness) = state_with_caller_tx(network, genesis_timestamp).await;
+        let (early_block, _) = mock_compose_block(genesis_block.clone(), early_state, now).await;
+        assert!(early_block.is_valid(&genesis_block, now, network).await);
+        let early_block_kernel = &early_block.body().transaction_kernel;
+        assert!(early_block_kernel.coinbase.is_some());
+        assert!(!early_witness
+            .kernel
+            .outputs
+            .iter()
+            .any(|o| early_block_kernel.outputs.contains(o)));
+
+        // Timestamped later than the block's own validation allows, the
+        // transaction does not fit, but one timestamped within that limit
+        // does, and the block takes its timestamp.
+        let too_late = Timestamp::now() + FUTUREDATING_LIMIT + Timestamp::minutes(1);
+        let (late_state, _) = state_with_caller_tx(network, too_late).await;
+        assert!(caller_coinbase_tx(&genesis_block, &late_state)
+            .await
+            .is_none());
+        let soon = Timestamp::now() + Timestamp::seconds(30);
+        let (soon_state, _) = state_with_caller_tx(network, soon).await;
+        let (soon_block, _) = mock_compose_block(genesis_block.clone(), soon_state, now).await;
+        assert_eq!(soon, soon_block.header().timestamp);
+        assert!(
+            soon_block
+                .is_valid(&genesis_block, Timestamp::now(), network)
+                .await
+        );
+
+        // The consensus rules of other networks forbid coinbase inputs.
+        let main_genesis_block = Block::genesis(Network::Main);
+        let in_time_on_main = main_genesis_block.header().timestamp + Timestamp::hours(1);
+        let (main_state, _) = state_with_caller_tx(Network::Main, in_time_on_main).await;
+        assert!(caller_coinbase_tx(&main_genesis_block, &main_state)
+            .await
+            .is_none());
+    }
+
+    /// A transaction is merged if and only if its timestamp lies within 12
+    /// hours of the latest timestamp among the coinbase transaction and the
+    /// transactions merged before it, and the order is kept.
+    #[test]
+    fn only_transactions_the_merge_proof_accepts_are_merged() {
+        use neptune_consensus::transaction::test_helpers::make_mock_transaction_with_mutator_set_hash_timestamp_and_proof_size;
+
+        let tx = |timestamp| {
+            make_mock_transaction_with_mutator_set_hash_timestamp_and_proof_size(
+                vec![],
+                vec![],
+                Digest::default(),
+                timestamp,
+                0,
+            )
+        };
+        let coinbase = Timestamp::days(1000);
+        let twelve_hours = Timestamp::hours(12);
+        let one_ms = Timestamp::millis(1);
+
+        let at_the_bound = tx(coinbase - twelve_hours);
+        let past_the_bound = tx(coinbase - twelve_hours - one_ms);
+        let later = tx(coinbase + Timestamp::hours(11));
+        let near_the_coinbase_but_far_from_later = tx(coinbase - Timestamp::hours(2));
+        let near_later = tx(coinbase + Timestamp::hours(20));
+
+        let merged = mergeable_with_coinbase(
+            coinbase,
+            vec![
+                at_the_bound.clone(),
+                past_the_bound,
+                later.clone(),
+                near_the_coinbase_but_far_from_later,
+                near_later.clone(),
+            ],
+        );
+        assert_eq!(vec![at_the_bound, later, near_later], merged);
+    }
+
+    /// A coinbase transaction an RPC caller set that does not fit the block
+    /// is unset, and the composer waits for the caller to set one that does.
+    /// It uses a transaction set within the wait, and composes without one
+    /// if none is.
+    #[apply(shared_tokio_runtime)]
+    async fn composer_replaces_a_caller_coinbase_tx_that_does_not_fit() {
+        let network = Network::RegTest;
+        let genesis_block = Block::genesis(network);
+        let genesis_timestamp = genesis_block.header().timestamp;
+        let now = genesis_timestamp + Timestamp::hours(2);
+
+        /// A coinbase transaction for block 1, timestamped `timestamp`, paying
+        /// an address outside the wallet.
+        fn caller_tx(genesis_block: &Block, timestamp: Timestamp) -> PrimitiveWitness {
+            let mut rng = rand::rng();
+            let caller_address = GenerationReceivingAddress::derive_from_seed(rng.random());
+            let caller_parameters = ComposerParameters::new(
+                CoinbaseDistribution::solo(caller_address.into()),
+                rng.random(),
+                None,
+                0.5,
+                FeeNotificationPolicy::OnChainGeneration,
+            );
+            let (_, details) = prepare_coinbase_transaction_stateless(
+                genesis_block,
+                caller_parameters,
+                timestamp,
+                Network::RegTest,
+            );
+            details.primitive_witness()
+        }
+
+        /// Compose block 1 on a state holding `stale`, while a caller sets
+        /// `fresh`, if any, a fifth of the wait after composition begins.
+        async fn compose(
+            genesis_block: &Block,
+            now: Timestamp,
+            stale: PrimitiveWitness,
+            fresh: Option<PrimitiveWitness>,
+        ) -> (Block, GlobalStateLock) {
+            let cli = cli_args::Args::default_with_network(Network::RegTest);
+            let mut state = mock_genesis_global_state(2, WalletEntropy::devnet_wallet(), cli).await;
+            state
+                .lock_guard_mut()
+                .await
+                .mining_state
+                .set_coinbase_tx(Some(ValidCoinbaseTx::try_new(stale).await.unwrap()));
+
+            let (sender, receiver) = oneshot::channel();
+            let (_cancel_compose_tx, cancel_compose_rx) = tokio::sync::watch::channel(());
+            let composer = tokio::spawn(compose_block(
+                genesis_block.clone(),
+                state.clone(),
+                sender,
+                cancel_compose_rx,
+                now,
+            ));
+            if let Some(fresh) = fresh {
+                sleep(CALLER_COINBASE_TX_WAIT / 5).await;
+                state
+                    .lock_guard_mut()
+                    .await
+                    .mining_state
+                    .set_coinbase_tx(Some(ValidCoinbaseTx::try_new(fresh).await.unwrap()));
+            }
+            composer.await.unwrap().unwrap();
+
+            (receiver.await.unwrap().unwrap().0, state)
+        }
+
+        // Timestamped no later than its predecessor, a transaction does not
+        // fit.
+        let stale = caller_tx(&genesis_block, genesis_timestamp);
+        let fresh = caller_tx(&genesis_block, genesis_timestamp + Timestamp::hours(1));
+
+        let (block, _) = compose(&genesis_block, now, stale.clone(), Some(fresh.clone())).await;
+        assert!(block.is_valid(&genesis_block, now, network).await);
+        let block_kernel = &block.body().transaction_kernel;
+        assert!(fresh
+            .kernel
+            .outputs
+            .iter()
+            .all(|o| block_kernel.outputs.contains(o)));
+
+        let (unanswered_block, state) = compose(&genesis_block, now, stale.clone(), None).await;
+        assert!(
+            unanswered_block
+                .is_valid(&genesis_block, now, network)
+                .await
+        );
+        let unanswered_kernel = &unanswered_block.body().transaction_kernel;
+        assert!(!stale
+            .kernel
+            .outputs
+            .iter()
+            .any(|o| unanswered_kernel.outputs.contains(o)));
+        assert!(state
+            .lock_guard()
+            .await
+            .mining_state
+            .coinbase_tx()
+            .is_none());
+    }
+
+    /// The composer ignores a caller's coinbase transaction that claims more
+    /// than the block subsidy, or was built against another mutator set,
+    /// however valid it is otherwise, and composes a valid block of its own
+    /// instead. One that pays a negative fee does not validate, so it cannot
+    /// be set.
+    #[apply(shared_tokio_runtime)]
+    async fn composer_ignores_a_caller_coinbase_tx_that_breaks_the_blocks_rules() {
+        use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
+        use num_traits::CheckedSub;
+
+        let network = Network::RegTest;
+        let genesis_block = Block::genesis(network);
+        let in_time = genesis_block.header().timestamp + Timestamp::hours(1);
+        let now = genesis_block.header().timestamp + Timestamp::hours(2);
+        let excess = NativeCurrencyAmount::from_nau(1);
+
+        let mut rng = rand::rng();
+        let caller_address = GenerationReceivingAddress::derive_from_seed(rng.random());
+        let caller_parameters = ComposerParameters::new(
+            CoinbaseDistribution::solo(caller_address.into()),
+            rng.random(),
+            None,
+            0.5,
+            FeeNotificationPolicy::OnChainGeneration,
+        );
+        let (_, valid) = prepare_coinbase_transaction_stateless(
+            &genesis_block,
+            caller_parameters,
+            in_time,
+            network,
+        );
+        let subsidy = valid.coinbase.unwrap();
+
+        let mut too_rich = valid.clone();
+        too_rich.coinbase = Some(subsidy + excess);
+        too_rich.fee += excess;
+        assert!(too_rich.validate().await.is_ok());
+
+        let mut elsewhere = valid.clone();
+        elsewhere.mutator_set_accumulator = MutatorSetAccumulator::default();
+        assert!(elsewhere.validate().await.is_ok());
+
+        // The outputs stay; the coinbase shrinks by what the guesser had,
+        // and by `excess` more, which the fee then takes back. The native
+        // currency's type script forbids a negative fee beside a coinbase, so
+        // such a transaction cannot even be set.
+        let mut negative_fee = valid.clone();
+        negative_fee.coinbase = Some(subsidy.checked_sub(&(valid.fee + excess)).unwrap());
+        negative_fee.fee = -excess;
+        assert!(ValidCoinbaseTx::try_new(negative_fee.primitive_witness())
+            .await
+            .is_err());
+
+        for (case, details) in [
+            ("more than the subsidy", too_rich),
+            ("another mutator set", elsewhere),
+        ] {
+            let cli = cli_args::Args::default_with_network(network);
+            let mut state = mock_genesis_global_state(2, WalletEntropy::devnet_wallet(), cli).await;
+            let witness = details.primitive_witness();
+            state
+                .lock_guard_mut()
+                .await
+                .mining_state
+                .set_coinbase_tx(Some(
+                    ValidCoinbaseTx::try_new(witness.clone()).await.unwrap(),
+                ));
+
+            let (block, _) = mock_compose_block(genesis_block.clone(), state, now).await;
+            assert!(block.is_valid(&genesis_block, now, network).await, "{case}");
+            let block_kernel = &block.body().transaction_kernel;
+            assert!(
+                !witness
+                    .kernel
+                    .outputs
+                    .iter()
+                    .any(|o| block_kernel.outputs.contains(o)),
+                "{case}"
+            );
+        }
     }
 
     #[apply(shared_tokio_runtime)]

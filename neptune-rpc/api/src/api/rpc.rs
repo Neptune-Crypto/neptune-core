@@ -21,6 +21,7 @@ use crate::model::common::RpcBlockSelector;
 use crate::model::common::RpcNativeCurrencyAmount;
 use crate::model::json::JsonError;
 use crate::model::message::*;
+use crate::model::mining::RpcPrimitiveWitness;
 use crate::model::wallet::transaction::RpcTransaction;
 
 #[derive(Debug, Clone, Copy, Error, Eq, PartialEq, Serialize, Deserialize)]
@@ -136,6 +137,15 @@ pub enum RpcError {
 
     #[error("The UTXO that you try to claim cannot be registered by the wallet. Error: {0}")]
     CannotClaimUtxo(String),
+
+    #[error("Malformed primitive witness: {0}")]
+    MalformedPrimitiveWitness(String),
+
+    #[error("The consensus rules for the next block forbid coinbase inputs.")]
+    CoinbaseInputsNotAllowed,
+
+    #[error("Invalid coinbase transaction: {0}")]
+    InvalidCoinbaseTx(String),
 
     #[error(
         "The consensus rules require lustration of the input, but the lustration flag was not set."
@@ -797,6 +807,52 @@ pub trait RpcApi: Sync + Send {
         &self,
         request: SubmitBlockRequest,
     ) -> RpcResult<SubmitBlockResponse>;
+
+    /// Have this node's block proposals use `tx` as their coinbase
+    /// transaction, in place of the one the node builds. No transaction
+    /// unsets it.
+    ///
+    /// The node proves `tx` from its primitive witness. The node registers no
+    /// expected UTXOs for its outputs, so an output meant for this node's
+    /// wallet must carry an on-chain notification. A block proposal falls
+    /// back to the node's own coinbase transaction if the consensus rules at
+    /// its height forbid coinbase inputs, or if `tx` was built against another
+    /// tip, claims more than the block subsidy, is timestamped too early or
+    /// more than a minute ahead of the node's clock, or does not lustrate an
+    /// input that must lustrate.
+    ///
+    /// Each composition of a block proposal takes the transaction set when it
+    /// begins. If that transaction does not fit the new tip, the node unsets
+    /// it and waits up to a second for one that does. A composition that
+    /// begins without a fitting transaction starts over with one set while it
+    /// runs. A composition that begins with one is never interrupted, and a
+    /// transaction set while it runs is used from the next composition on. A
+    /// node that only composes begins the next composition on the same tip as
+    /// soon as it has a proposal, and, if that one found nothing to compose,
+    /// as soon as a transaction is set. A composition on the same tip builds
+    /// on the previous proposal's block transaction if and only if no fitting
+    /// transaction is set or the one set is the one that proposal used;
+    /// otherwise it builds the block transaction and its proofs anew. A node
+    /// that also guesses stops composing on
+    /// a tip once it has a proposal worth guessing on, so for it the
+    /// transaction is used from the next tip on.
+    ///
+    /// Fails with [`RpcError::CoinbaseInputsNotAllowed`] if the consensus
+    /// rules for the next block forbid coinbase inputs, and with
+    /// [`RpcError::InvalidCoinbaseTx`] if `tx`'s primitive witness does not
+    /// validate, that is, if a lock script or type script fails on it. A
+    /// coinbase transaction that pays a negative fee is one such, since the
+    /// native currency's type script forbids it.
+    async fn set_coinbase_tx(
+        &self,
+        tx: Option<RpcPrimitiveWitness>,
+    ) -> RpcResult<SetCoinbaseTxResponse> {
+        self.set_coinbase_tx_call(SetCoinbaseTxRequest { tx }).await
+    }
+    async fn set_coinbase_tx_call(
+        &self,
+        request: SetCoinbaseTxRequest,
+    ) -> RpcResult<SetCoinbaseTxResponse>;
 
     /* Utxoindex */
 

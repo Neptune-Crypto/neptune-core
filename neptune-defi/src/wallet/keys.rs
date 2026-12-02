@@ -1,0 +1,1115 @@
+//! The seed manager, and the derivations that give it its entropy.
+//!
+//! The wallet's seed is a phrase of 18 or of 24 BIP-39 words. An 18-word
+//! phrase is `neptune-core`'s: the wallet reads it from `neptune-core`'s
+//! `wallet.dat`, its entropy is that wallet's [`WalletEntropy`], and the
+//! [`SeedManager`] derives every key from it.
+//!
+//! A 24-word phrase is BIP-39's, and BIP-32 derives two kinds of secret from
+//! it for account `a`, with `C` the coin type [`COIN_TYPE`]. The seed of the
+//! ML-DSA-44 signing key at index `i` is the key of the node
+//! `m/44'/C'/a'/0'/i'`; only signing keys authorize spending. The viewing
+//! entropy is a Tip5 hash of the key of the node `m/44'/C'/a'/1'`, the viewing
+//! node, and the seed manager derives from it the keys that receive and
+//! recognize UTXOs, which authorize no spending. A hash-lock secret is the key
+//! of a node under `m/44'/C'/a'/2'` whose path names a hash function and a
+//! purpose, for lock scripts that ask for a preimage under that function. A hardware wallet that holds
+//! the phrase hands out the viewing node, and so needs no Tip5.
+
+use std::fmt;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+
+use aes_gcm::aead::Aead;
+use aes_gcm::aead::Payload;
+use aes_gcm::Aes256Gcm;
+use aes_gcm::KeyInit;
+use aes_gcm::Nonce;
+use bip39::Language;
+use bip39::Mnemonic;
+use bip39::Seed;
+use hmac::Hmac;
+use hmac::Mac;
+use k256::elliptic_curve::PrimeField;
+use k256::FieldBytes;
+use k256::Scalar;
+use neptune_wallet::address::KeyType;
+use neptune_wallet::address::SpendingKey;
+use neptune_wallet::secret_key_material::SecretKeyMaterial;
+use neptune_wallet::wallet_entropy::WalletEntropy;
+use neptune_wallet::wallet_file::WalletFile;
+use neptune_wallet::wallet_file::WalletFileContext;
+use sha2::Sha512;
+use tasm_lib::prelude::Digest;
+use tasm_lib::prelude::Tip5;
+use tasm_lib::twenty_first::math::b_field_element::BFieldElement;
+use tasm_lib::twenty_first::math::bfield_codec::BFieldCodec;
+use zeroize::Zeroize;
+use zeroize::ZeroizeOnDrop;
+use zeroize::Zeroizing;
+
+/// Neptune's coin type, the second component of the BIP-44 path.
+///
+/// Neptune has no entry yet in the SLIP-44 registry. Coin type 1031 is the one
+/// requested in the registry's PR #2064, which is open. It is frozen at the
+/// coin type the registry assigns before any release.
+pub const COIN_TYPE: u32 = 1031;
+
+/// The bit that marks a BIP-32 index as hardened.
+const HARDENED: u32 = 1 << 31;
+
+/// The number of PBKDF2-HMAC-SHA512 rounds that derive the key file's
+/// encryption key from the passphrase.
+const KEY_FILE_PBKDF2_ROUNDS: u32 = 210_000;
+
+/// The only version of the key file.
+const KEY_FILE_VERSION: u8 = 1;
+
+/// The key file's flag for a node in plaintext, which a wallet without a
+/// passphrase writes.
+const KEY_FILE_PLAINTEXT: u8 = 0;
+
+/// The key file's flag for an encrypted node, which a wallet with a
+/// passphrase writes.
+const KEY_FILE_ENCRYPTED: u8 = 1;
+
+const KEY_FILE_SALT_LEN: usize = 16;
+const KEY_FILE_NONCE_LEN: usize = 12;
+const KEY_FILE_TAG_LEN: usize = 16;
+
+/// The key file's content byte for the node `m/44'/C'`, which a wallet into
+/// which the phrase was typed writes.
+const KEY_FILE_COIN_TYPE_NODE: u8 = 0;
+
+/// The key file's content byte for the viewing node of account 0, which a
+/// wallet paired with a hardware wallet writes.
+const KEY_FILE_VIEWING_NODE: u8 = 1;
+
+/// The length of a BIP-32 node, its key followed by its chain code.
+const NODE_LEN: usize = 64;
+
+/// Why a key, or the material it is derived from, could not be had.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyError {
+    /// A typed phrase has 18 words. Such a phrase is `neptune-core`'s, which
+    /// the wallet reads from `wallet.dat` only.
+    EighteenWords,
+
+    /// A typed phrase has neither 18 nor 24 words.
+    WordCount(usize),
+
+    /// A typed phrase has a word that is not in BIP-39's English list, or its
+    /// checksum fails.
+    InvalidPhrase,
+
+    /// A BIP-32 derivation gave a key that is 0 or not below the order of
+    /// secp256k1, which happens with probability below 2^-127.
+    InvalidBip32Key,
+
+    /// `neptune-core`'s `wallet.dat` could not be read.
+    WalletFile(String),
+
+    /// The key file could not be read or written.
+    KeyFileIo(String),
+
+    /// The key file is not one this wallet writes, or it was altered.
+    MalformedKeyFile,
+
+    /// The passphrase is not the one the key file was written with.
+    WrongPassphrase,
+}
+
+impl fmt::Display for KeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EighteenWords => write!(
+                f,
+                "an 18-word phrase is neptune-core's, and this wallet reads it from \
+                 neptune-core's wallet.dat; to restore one, run \
+                 `neptune-cli import-seed-phrase` before neptune-core's first start"
+            ),
+            Self::WordCount(count) => {
+                write!(f, "a phrase must have 24 words, and this one has {count}")
+            }
+            Self::InvalidPhrase => write!(
+                f,
+                "the phrase is not a BIP-39 phrase: a word is not in the English \
+                 list, or the checksum fails"
+            ),
+            Self::InvalidBip32Key => write!(f, "a BIP-32 derivation gave an invalid key"),
+            Self::WalletFile(error) => write!(f, "cannot read wallet.dat: {error}"),
+            Self::KeyFileIo(error) => write!(f, "cannot access the key file: {error}"),
+            Self::MalformedKeyFile => write!(f, "the key file is malformed"),
+            Self::WrongPassphrase => write!(f, "the passphrase does not open the key file"),
+        }
+    }
+}
+
+impl std::error::Error for KeyError {}
+
+/// A 24-word BIP-39 phrase, as the user typed it in.
+pub struct Phrase(Mnemonic);
+
+impl fmt::Debug for Phrase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Phrase(..)")
+    }
+}
+
+impl Phrase {
+    /// Read a typed phrase, after lowercasing it and joining its words by
+    /// single spaces.
+    ///
+    /// Refuses an 18-word phrase, which the wallet reads from `wallet.dat`
+    /// only, and every other length but 24.
+    pub fn parse(typed: &str) -> Result<Self, KeyError> {
+        let words = Zeroizing::new(
+            typed
+                .split_whitespace()
+                .map(str::to_lowercase)
+                .collect::<Vec<_>>(),
+        );
+        match words.len() {
+            18 => return Err(KeyError::EighteenWords),
+            24 => {}
+            count => return Err(KeyError::WordCount(count)),
+        }
+        let plain = Zeroizing::new(words.join(" "));
+        Mnemonic::from_phrase(&plain, Language::English)
+            .map(Self)
+            .map_err(|_| KeyError::InvalidPhrase)
+    }
+
+    /// The BIP-39 seed under `passphrase`, the empty string for none.
+    ///
+    /// The phrase and the passphrase enter in NFKD, as BIP-39 requires.
+    fn seed(&self, passphrase: &str) -> Seed {
+        Seed::new(&self.0, passphrase)
+    }
+
+    /// The BIP-32 node `m/44'/C'` under `passphrase`, the empty string for
+    /// none.
+    pub fn coin_type_node(&self, passphrase: &str) -> Result<CoinTypeNode, KeyError> {
+        Bip32Node::master(self.seed(passphrase).as_bytes())?
+            .hardened_child(44)?
+            .hardened_child(COIN_TYPE)
+            .map(CoinTypeNode)
+    }
+}
+
+/// A BIP-32 extended private key: a secp256k1 secret key and a chain code.
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct Bip32Node {
+    key: [u8; 32],
+    chain_code: [u8; 32],
+}
+
+impl fmt::Debug for Bip32Node {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Bip32Node(..)")
+    }
+}
+
+impl Bip32Node {
+    /// BIP-32's master node of `seed`.
+    fn master(seed: &[u8]) -> Result<Self, KeyError> {
+        let i = Zeroizing::new(hmac_sha512(b"Bitcoin seed", &[seed]));
+        let (key, chain_code) = i.split_at(32);
+        let key = scalar(key)
+            .filter(|key| !bool::from(key.is_zero()))
+            .ok_or(KeyError::InvalidBip32Key)?;
+
+        Ok(Self {
+            key: key.to_bytes().into(),
+            chain_code: chain_code.try_into().expect("32 bytes"),
+        })
+    }
+
+    /// BIP-32's hardened child at `index`, that is, at `index + 2^31`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index` is not below 2^31.
+    fn hardened_child(&self, index: u32) -> Result<Self, KeyError> {
+        assert!(index < HARDENED, "a hardened index is below 2^31");
+        let i = Zeroizing::new(hmac_sha512(
+            &self.chain_code,
+            &[&[0], &self.key, &(index | HARDENED).to_be_bytes()],
+        ));
+        let (offset, chain_code) = i.split_at(32);
+        let offset = scalar(offset).ok_or(KeyError::InvalidBip32Key)?;
+        let parent = scalar(&self.key).expect("a node's key is below the group order");
+        let key = offset + parent;
+        if bool::from(key.is_zero()) {
+            return Err(KeyError::InvalidBip32Key);
+        }
+
+        Ok(Self {
+            key: key.to_bytes().into(),
+            chain_code: chain_code.try_into().expect("32 bytes"),
+        })
+    }
+}
+
+/// The BIP-32 node `m/44'/C'`, of which every account's nodes are hardened
+/// descendants. The key file stores it for a phrase typed in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoinTypeNode(Bip32Node);
+
+/// A hash function under which a lock script commits to a hash-lock secret.
+///
+/// Its code is a component of the secret's path, so a secret is never used
+/// under two hash functions. The codes are assigned in `wallet-design.md`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockHash {
+    /// SHA3-256, code 0.
+    Sha3_256,
+}
+
+impl LockHash {
+    fn code(self) -> u32 {
+        match self {
+            Self::Sha3_256 => 0,
+        }
+    }
+}
+
+/// The path components, below the node `m/44'/C'/a'/2'/h'`, that encode
+/// `purpose`: its length in bytes, then its bytes in groups of three, each
+/// group read as a big-endian integer and the last group padded with zeros.
+/// The length comes first, so distinct strings give distinct components.
+///
+/// # Panics
+///
+/// Panics if `purpose` is not shorter than 2^31 bytes.
+fn purpose_components(purpose: &str) -> Vec<u32> {
+    let bytes = purpose.as_bytes();
+    let length = u32::try_from(bytes.len())
+        .ok()
+        .filter(|&length| length < HARDENED)
+        .expect("a purpose is shorter than 2^31 bytes");
+    let groups = bytes.chunks(3).map(|group| {
+        let mut padded = [0; 4];
+        padded[1..=group.len()].copy_from_slice(group);
+        u32::from_be_bytes(padded)
+    });
+
+    std::iter::once(length).chain(groups).collect()
+}
+
+impl CoinTypeNode {
+    /// The seed `ξ` of account `account`'s ML-DSA-44 signing key at `index`:
+    /// the key of the node `account' / 0' / index'` below this one.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `account` or `index` is not below 2^31.
+    pub fn signing_seed(&self, account: u32, index: u32) -> Result<Zeroizing<[u8; 32]>, KeyError> {
+        self.descendant_key(&[account, 0, index])
+    }
+
+    /// Account `account`'s hash-lock secret at `index` for `purpose` under
+    /// `hash`: the key of the node `account' / 2' / h' / P / index'` below
+    /// this one, where `h` is the hash function's code and `P` the hardened
+    /// components that encode `purpose`. A lock script that asks for it holds
+    /// a hash of its image under `hash`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `account` or `index` is not below 2^31, or if `purpose` is
+    /// not shorter than 2^31 bytes.
+    pub fn hash_lock_secret(
+        &self,
+        account: u32,
+        hash: LockHash,
+        purpose: &str,
+        index: u32,
+    ) -> Result<Zeroizing<[u8; 32]>, KeyError> {
+        let path = [
+            &[account, 2, hash.code()][..],
+            &purpose_components(purpose),
+            &[index],
+        ]
+        .concat();
+
+        self.descendant_key(&path)
+    }
+
+    /// The key of the node below this one at the hardened indices `path`.
+    fn descendant_key(&self, path: &[u32]) -> Result<Zeroizing<[u8; 32]>, KeyError> {
+        let mut node = self.0.clone();
+        for &index in path {
+            node = node.hardened_child(index)?;
+        }
+
+        Ok(Zeroizing::new(node.key))
+    }
+
+    /// Account `account`'s viewing node, the node `account' / 1'` below this
+    /// one.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `account` is not below 2^31.
+    pub fn viewing_node(&self, account: u32) -> Result<ViewingNode, KeyError> {
+        self.0
+            .hardened_child(account)?
+            .hardened_child(1)
+            .map(ViewingNode)
+    }
+}
+
+/// An account's viewing node, `m/44'/C'/a'/1'`, from which the viewing
+/// entropy follows. A hardware wallet hands it out; it authorizes no spending.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewingNode(Bip32Node);
+
+impl ViewingNode {
+    /// The viewing entropy `Tip5::hash_varlen(l_0, …, l_7)`, where `l_m` is
+    /// the little-endian `u32` of bytes `4m` to `4m + 3` of the node's key.
+    pub fn viewing_entropy(&self) -> ViewingEntropy {
+        let limbs = self
+            .0
+            .key
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&bytes| BFieldElement::new(u32::from_le_bytes(bytes).into()))
+            .collect::<Vec<_>>();
+
+        ViewingEntropy(Tip5::hash_varlen(&limbs))
+    }
+}
+
+/// The scalar whose big-endian encoding is `bytes`, if it is below the order
+/// of secp256k1.
+fn scalar(bytes: &[u8]) -> Option<Scalar> {
+    Option::from(Scalar::from_repr(*FieldBytes::from_slice(bytes)))
+}
+
+/// HMAC-SHA512 under `key` of the concatenation of `parts`.
+fn hmac_sha512(key: &[u8], parts: &[&[u8]]) -> [u8; 64] {
+    let mut mac =
+        <Hmac<Sha512> as Mac>::new_from_slice(key).expect("HMAC takes keys of any length");
+    for part in parts {
+        mac.update(part);
+    }
+
+    mac.finalize().into_bytes().into()
+}
+
+/// The viewing entropy of one account of a 24-word phrase, from which the
+/// seed manager derives keys that receive and recognize UTXOs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ViewingEntropy(Digest);
+
+impl Zeroize for ViewingEntropy {
+    fn zeroize(&mut self) {
+        self.0 = Digest::default();
+    }
+}
+
+impl Drop for ViewingEntropy {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl fmt::Debug for ViewingEntropy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ViewingEntropy(..)")
+    }
+}
+
+/// The source of the wallet's keys, except its signing keys.
+#[derive(Debug)]
+pub struct SeedManager {
+    entropy: Entropy,
+}
+
+#[derive(Debug)]
+enum Entropy {
+    /// The entropy of an 18-word phrase, `neptune-core`'s.
+    Legacy(Zeroizing<SecretKeyMaterial>),
+
+    /// The viewing entropy of an account of a 24-word phrase.
+    Viewing(ViewingEntropy),
+}
+
+impl SeedManager {
+    /// The seed manager of `neptune-core`'s wallet, whose `wallet.dat` is in
+    /// `wallet_directory`.
+    pub fn from_wallet_dat(wallet_directory: &Path) -> Result<Self, KeyError> {
+        let path = WalletFileContext::wallet_secret_path(wallet_directory);
+        let wallet_file = WalletFile::read_from_file(&path)
+            .map_err(|error| KeyError::WalletFile(format!("{error:#}")))?;
+
+        Ok(Self::legacy(wallet_file.secret_key()))
+    }
+
+    /// The seed manager of an 18-word phrase, whose entropy is `secret`.
+    pub fn legacy(secret: SecretKeyMaterial) -> Self {
+        Self {
+            entropy: Entropy::Legacy(Zeroizing::new(secret)),
+        }
+    }
+
+    /// The seed manager of an account of a 24-word phrase, whose viewing
+    /// entropy is `entropy`.
+    pub fn viewing(entropy: ViewingEntropy) -> Self {
+        Self {
+            entropy: Entropy::Viewing(entropy),
+        }
+    }
+
+    /// The spending key of type `key_type` at `index`, which `neptune-core`
+    /// knows, for an 18-word phrase: `neptune-core`'s key of that type and
+    /// index, by `WalletEntropy`'s own functions.
+    ///
+    /// None for an account of a 24-word phrase. Its keys spend only with an
+    /// ML-DSA-44 signing key, which the viewing entropy cannot give.
+    pub fn spending_key(&self, key_type: KeyType, index: u64) -> Option<SpendingKey> {
+        match &self.entropy {
+            Entropy::Legacy(secret) => {
+                Some(WalletEntropy::new(**secret).nth_spending_key(key_type, index))
+            }
+            Entropy::Viewing(_) => None,
+        }
+    }
+
+    /// The key seed at `index` of a key type of the defi wallet's own, one
+    /// that `neptune-core` does not know, with flag `flag`.
+    ///
+    /// It is `H(e ‖ flag ‖ index)`, the formula of generation and symmetric
+    /// keys, with `H` Tip5's variable-length hash and `e` the encoding of the
+    /// entropy. The flag must differ from those of the key types
+    /// `neptune-core` knows.
+    pub fn key_seed(&self, flag: BFieldElement, index: u64) -> Digest {
+        key_seed(&self.encoding(), flag, index)
+    }
+
+    /// The encoding of the entropy, from which the formulas derive keys.
+    fn encoding(&self) -> Vec<BFieldElement> {
+        match &self.entropy {
+            Entropy::Legacy(secret) => secret.0.encode(),
+            Entropy::Viewing(entropy) => entropy.0.encode(),
+        }
+    }
+}
+
+/// `H(e ‖ flag ‖ index)`, the key seed of a generation or a symmetric key.
+fn key_seed(entropy: &[BFieldElement], flag: BFieldElement, index: u64) -> Digest {
+    Tip5::hash_varlen(&[entropy, &[flag, BFieldElement::new(index)]].concat())
+}
+
+/// The node a key file holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoredNode {
+    /// The node `m/44'/C'`, for a phrase typed in.
+    CoinType(CoinTypeNode),
+
+    /// The viewing node of account 0, for a hardware wallet.
+    Viewing(ViewingNode),
+}
+
+impl StoredNode {
+    fn content_byte(&self) -> u8 {
+        match self {
+            Self::CoinType(_) => KEY_FILE_COIN_TYPE_NODE,
+            Self::Viewing(_) => KEY_FILE_VIEWING_NODE,
+        }
+    }
+
+    fn node(&self) -> &Bip32Node {
+        match self {
+            Self::CoinType(CoinTypeNode(node)) | Self::Viewing(ViewingNode(node)) => node,
+        }
+    }
+}
+
+/// The key file's bytes for `stored` under `passphrase`, the empty string for
+/// none, with `salt` and `nonce` used only if there is a passphrase.
+///
+/// The bytes are a version byte, 1, a flag byte and a content byte, 0 for the
+/// node `m/44'/C'` and 1 for a viewing node. If there is no passphrase, the
+/// flag is 0, and the node's key and chain code follow in plaintext. Otherwise
+/// the flag is 1, and the salt, the nonce, and the AES-256-GCM encryption of
+/// the key and chain code follow, with its tag, under the key that
+/// PBKDF2-HMAC-SHA512 derives from the passphrase and the salt, and with the
+/// version, flag, content and salt bytes as associated data.
+fn encode_key_file(
+    stored: &StoredNode,
+    passphrase: &str,
+    salt: [u8; KEY_FILE_SALT_LEN],
+    nonce: [u8; KEY_FILE_NONCE_LEN],
+) -> Zeroizing<Vec<u8>> {
+    let node = stored.node();
+    let mut node_bytes = Zeroizing::new(Vec::with_capacity(NODE_LEN));
+    node_bytes.extend_from_slice(&node.key);
+    node_bytes.extend_from_slice(&node.chain_code);
+    if passphrase.is_empty() {
+        let mut bytes = Zeroizing::new(vec![
+            KEY_FILE_VERSION,
+            KEY_FILE_PLAINTEXT,
+            stored.content_byte(),
+        ]);
+        bytes.extend_from_slice(&node_bytes);
+        return bytes;
+    }
+
+    let mut bytes = vec![KEY_FILE_VERSION, KEY_FILE_ENCRYPTED, stored.content_byte()];
+    bytes.extend_from_slice(&salt);
+    let ciphertext = key_file_cipher(passphrase, &salt)
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: &node_bytes,
+                aad: &bytes,
+            },
+        )
+        .expect("AES-GCM encrypts a 64-byte message");
+    bytes.extend_from_slice(&nonce);
+    bytes.extend_from_slice(&ciphertext);
+
+    Zeroizing::new(bytes)
+}
+
+/// The node in the key file whose bytes are `bytes`, under `passphrase`, the
+/// empty string for none.
+///
+/// Refuses a passphrase that is not the one the file was written with,
+/// including a passphrase for a file written without one, so that a mistyped
+/// passphrase never opens other accounts.
+fn decode_key_file(bytes: &[u8], passphrase: &str) -> Result<StoredNode, KeyError> {
+    const HEADER_LEN: usize = 3;
+    const ENCRYPTED_LEN: usize =
+        HEADER_LEN + KEY_FILE_SALT_LEN + KEY_FILE_NONCE_LEN + NODE_LEN + KEY_FILE_TAG_LEN;
+
+    let content = match bytes {
+        [KEY_FILE_VERSION, _, content @ (KEY_FILE_COIN_TYPE_NODE | KEY_FILE_VIEWING_NODE), ..] => {
+            *content
+        }
+        _ => return Err(KeyError::MalformedKeyFile),
+    };
+    let node_bytes = match bytes[1] {
+        KEY_FILE_PLAINTEXT if bytes.len() == HEADER_LEN + NODE_LEN => {
+            if !passphrase.is_empty() {
+                return Err(KeyError::WrongPassphrase);
+            }
+            Zeroizing::new(bytes[HEADER_LEN..].to_vec())
+        }
+        KEY_FILE_ENCRYPTED if bytes.len() == ENCRYPTED_LEN => {
+            let (header, rest) = bytes.split_at(HEADER_LEN + KEY_FILE_SALT_LEN);
+            let (nonce, ciphertext) = rest.split_at(KEY_FILE_NONCE_LEN);
+            let salt = &header[HEADER_LEN..];
+            Zeroizing::new(
+                key_file_cipher(passphrase, salt)
+                    .decrypt(
+                        Nonce::from_slice(nonce),
+                        Payload {
+                            msg: ciphertext,
+                            aad: header,
+                        },
+                    )
+                    .map_err(|_| KeyError::WrongPassphrase)?,
+            )
+        }
+        _ => return Err(KeyError::MalformedKeyFile),
+    };
+
+    let (key, chain_code) = node_bytes.split_at(32);
+    scalar(key)
+        .filter(|key| !bool::from(key.is_zero()))
+        .ok_or(KeyError::MalformedKeyFile)?;
+    let node = Bip32Node {
+        key: key.try_into().expect("32 bytes"),
+        chain_code: chain_code.try_into().expect("32 bytes"),
+    };
+
+    Ok(match content {
+        KEY_FILE_COIN_TYPE_NODE => StoredNode::CoinType(CoinTypeNode(node)),
+        _ => StoredNode::Viewing(ViewingNode(node)),
+    })
+}
+
+/// The cipher under the key that PBKDF2-HMAC-SHA512 derives from `passphrase`
+/// and `salt`.
+fn key_file_cipher(passphrase: &str, salt: &[u8]) -> Aes256Gcm {
+    let mut key = Zeroizing::new([0u8; 32]);
+    pbkdf2::pbkdf2::<Hmac<Sha512>>(
+        passphrase.as_bytes(),
+        salt,
+        KEY_FILE_PBKDF2_ROUNDS,
+        key.as_mut(),
+    );
+
+    Aes256Gcm::new_from_slice(key.as_ref()).expect("AES-256 takes 32-byte keys")
+}
+
+/// Write the key file at `path`, holding `stored` under `passphrase`, the
+/// empty string for none. Refuses to overwrite a file. On Unix, only the user
+/// may read or write the file.
+pub fn write_key_file(path: &Path, stored: &StoredNode, passphrase: &str) -> Result<(), KeyError> {
+    let bytes = encode_key_file(stored, passphrase, rand::random(), rand::random());
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(path)
+        .and_then(|mut file| file.write_all(&bytes))
+        .map_err(|error| KeyError::KeyFileIo(error.to_string()))
+}
+
+/// The node in the key file at `path`, under `passphrase`, the empty string
+/// for none.
+pub fn read_key_file(path: &Path, passphrase: &str) -> Result<StoredNode, KeyError> {
+    let bytes =
+        Zeroizing::new(fs::read(path).map_err(|error| KeyError::KeyFileIo(error.to_string()))?);
+    decode_key_file(&bytes, passphrase)
+}
+
+#[cfg(test)]
+mod tests {
+    use neptune_wallet::address::elliptic_curve_hybrid::EcHybridKey;
+    use neptune_wallet::address::elliptic_curve_hybrid::ELLIPTIC_CURVE_HYBRID_ADDRESS_FLAG;
+    use neptune_wallet::address::generation_address::GenerationSpendingKey;
+    use neptune_wallet::address::generation_address::GENERATION_FLAG;
+    use neptune_wallet::address::symmetric_key::SymmetricKey;
+    use neptune_wallet::address::symmetric_key::SYMMETRIC_KEY_FLAG;
+    use neptune_wallet::address::viewing_address::ViewingAddressKey;
+    use neptune_wallet::address::viewing_address::VIEWING_ADDRESS_FLAG;
+    use neptune_wallet::wallet_file::WalletFile;
+    use proptest::prelude::*;
+    use proptest_arbitrary_interop::arb;
+    use sha2::Digest as _;
+    use sha2::Sha256;
+    use tasm_lib::twenty_first::math::x_field_element::XFieldElement;
+    use test_strategy::proptest;
+
+    use super::*;
+
+    /// The key types `neptune-core` knows.
+    const KNOWN_KEY_TYPES: [KeyType; 4] = [
+        KeyType::Generation,
+        KeyType::Symmetric,
+        KeyType::EcHybrid,
+        KeyType::ViewingAddress,
+    ];
+
+    /// The 24-word phrase of 256 zero bits of entropy.
+    const ZERO_PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon \
+        abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
+        abandon abandon abandon abandon abandon art";
+
+    fn secret_key_material(limbs: [u64; 3]) -> SecretKeyMaterial {
+        SecretKeyMaterial(XFieldElement::new(limbs.map(BFieldElement::new)))
+    }
+
+    fn coin_type_node(passphrase: &str) -> CoinTypeNode {
+        Phrase::parse(ZERO_PHRASE)
+            .unwrap()
+            .coin_type_node(passphrase)
+            .unwrap()
+    }
+
+    fn account(passphrase: &str, account: u32) -> SeedManager {
+        let entropy = coin_type_node(passphrase)
+            .viewing_node(account)
+            .unwrap()
+            .viewing_entropy();
+        SeedManager::viewing(entropy)
+    }
+
+    /// `H(encode(m) ‖ flag ‖ index)` with the master key `m = H(e ‖ flag)`, the
+    /// key seed of an elliptic-curve hybrid or a viewing key.
+    fn key_seed_via_master(entropy: &[BFieldElement], flag: BFieldElement, index: u64) -> Digest {
+        let master = Tip5::hash_varlen(&[entropy, &[flag]].concat());
+        key_seed(&master.encode(), flag, index)
+    }
+
+    /// The key of type `key_type` at `index`, which `neptune-core` knows, derived
+    /// from the entropy encoded as `entropy` by `WalletEntropy`'s formulas.
+    fn known_key(entropy: &[BFieldElement], key_type: KeyType, index: u64) -> SpendingKey {
+        match key_type {
+            KeyType::Generation => {
+                GenerationSpendingKey::derive_from_seed(key_seed(entropy, GENERATION_FLAG, index))
+                    .into()
+            }
+            KeyType::Symmetric => {
+                SymmetricKey::from_seed(key_seed(entropy, SYMMETRIC_KEY_FLAG, index)).into()
+            }
+            KeyType::EcHybrid => EcHybridKey::from_seed(key_seed_via_master(
+                entropy,
+                ELLIPTIC_CURVE_HYBRID_ADDRESS_FLAG,
+                index,
+            ))
+            .into(),
+            KeyType::ViewingAddress => ViewingAddressKey::from_seed(key_seed_via_master(
+                entropy,
+                VIEWING_ADDRESS_FLAG,
+                index,
+            ))
+            .into(),
+            other => panic!("the seed manager has no formula for key type {other:?}"),
+        }
+    }
+
+    /// The bytes that the Base58Check string `encoded` encodes, after
+    /// checking its checksum.
+    fn base58check(encoded: &str) -> Vec<u8> {
+        const ALPHABET: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+        let mut bytes: Vec<u8> = vec![];
+        for character in encoded.chars() {
+            let mut carry = ALPHABET.find(character).unwrap() as u32;
+            for byte in bytes.iter_mut().rev() {
+                carry += u32::from(*byte) * 58;
+                *byte = carry as u8;
+                carry >>= 8;
+            }
+            while carry > 0 {
+                bytes.insert(0, carry as u8);
+                carry >>= 8;
+            }
+        }
+        let leading_zeros = encoded.chars().take_while(|&c| c == '1').count();
+        let mut bytes = [vec![0; leading_zeros], bytes].concat();
+        let checksum = bytes.split_off(bytes.len() - 4);
+        assert_eq!(checksum, Sha256::digest(Sha256::digest(&bytes))[..4]);
+        bytes
+    }
+
+    /// The node that BIP-32's extended private key `xprv` serializes.
+    fn node_of_xprv(xprv: &str) -> Bip32Node {
+        let bytes = base58check(xprv);
+        assert_eq!(78, bytes.len());
+        assert_eq!(
+            0, bytes[45],
+            "a private key is serialized after a zero byte"
+        );
+        Bip32Node {
+            chain_code: bytes[13..45].try_into().unwrap(),
+            key: bytes[46..78].try_into().unwrap(),
+        }
+    }
+
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// BIP-32's test vectors 1 and 4, for the chains of hardened children
+    /// they list. Vector 4 checks that leading zero bytes of a key are kept.
+    #[test]
+    fn hardened_derivation_matches_bip32_test_vectors() {
+        let vector_1 = Bip32Node::master(&hex("000102030405060708090a0b0c0d0e0f")).unwrap();
+        assert_eq!(
+            node_of_xprv(
+                "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi"
+            ),
+            vector_1
+        );
+        assert_eq!(
+            node_of_xprv(
+                "xprv9uHRZZhk6KAJC1avXpDAp4MDc3sQKNxDiPvvkX8Br5ngLNv1TxvUxt4cV1rGL5hj6KCesnDYUhd7oWgT11eZG7XnxHrnYeSvkzY7d2bhkJ7"
+            ),
+            vector_1.hardened_child(0).unwrap()
+        );
+
+        let vector_4 = Bip32Node::master(&hex(
+            "3ddd5602285899a946114506157c7997e5444528f3003f6134712147db19b678",
+        ))
+        .unwrap();
+        assert_eq!(
+            node_of_xprv(
+                "xprv9s21ZrQH143K48vGoLGRPxgo2JNkJ3J3fqkirQC2zVdk5Dgd5w14S7fRDyHH4dWNHUgkvsvNDCkvAwcSHNAQwhwgNMgZhLtQC63zxwhQmRv"
+            ),
+            vector_4
+        );
+        assert_eq!(
+            node_of_xprv(
+                "xprv9vB7xEWwNp9kh1wQRfCCQMnZUEG21LpbR9NPCNN1dwhiZkjjeGRnaALmPXCX7SgjFTiCTT6bXes17boXtjq3xLpcDjzEuGLQBM5ohqkao9G"
+            ),
+            vector_4.hardened_child(0).unwrap()
+        );
+        assert_eq!(
+            node_of_xprv(
+                "xprv9xJocDuwtYCMNAo3Zw76WENQeAS6WGXQ55RCy7tDJ8oALr4FWkuVoHJeHVAcAqiZLE7Je3vZJHxspZdFHfnBEjHqU5hG1Jaj32dVoS6XLT1"
+            ),
+            vector_4.hardened_child(0).unwrap().hardened_child(1).unwrap()
+        );
+    }
+
+    /// For an 18-word phrase, read from `wallet.dat`, every key of a type
+    /// `neptune-core` knows is `WalletEntropy`'s key of that type and index.
+    /// The formulas, given the encoding of the `SecretKeyMaterial`, give the
+    /// same keys, so they are `WalletEntropy`'s formulas.
+    #[proptest(cases = 4)]
+    fn eighteen_words_give_neptune_cores_keys(
+        #[strategy(arb())] limbs: [u64; 3],
+        #[strategy(0u64..1 << 20)] index: u64,
+    ) {
+        let secret = secret_key_material(limbs);
+        let directory = std::env::temp_dir().join(format!(
+            "neptune-defi-keys-tests-{}-{}",
+            std::process::id(),
+            limbs[0]
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let wallet_dat = WalletFileContext::wallet_secret_path(&directory);
+        WalletFile::new(secret).save_to_disk(&wallet_dat).unwrap();
+        let seed_manager = SeedManager::from_wallet_dat(&directory).unwrap();
+        fs::remove_dir_all(&directory).unwrap();
+
+        let wallet_entropy = WalletEntropy::new(secret);
+        for key_type in KNOWN_KEY_TYPES {
+            for index in [0, 1, index] {
+                let key = wallet_entropy.nth_spending_key(key_type, index);
+                prop_assert_eq!(
+                    Some(key.clone()),
+                    seed_manager.spending_key(key_type, index)
+                );
+                prop_assert_eq!(&key, &known_key(&secret.0.encode(), key_type, index));
+            }
+        }
+    }
+
+    /// Distinct accounts give distinct viewing entropies, signing seeds and
+    /// hash-lock secrets, and so do distinct passphrases of one 24-word
+    /// phrase; distinct indices give distinct signing seeds and hash-lock
+    /// secrets. The viewing entropy gives no spending key.
+    #[test]
+    fn accounts_passphrases_and_indices_give_distinct_secrets() {
+        let mut viewing = vec![];
+        let mut signing = vec![];
+        for (passphrase, account) in [("", 0), ("", 1), ("passphrase", 0)] {
+            let node = coin_type_node(passphrase);
+            viewing.push(node.viewing_node(account).unwrap().viewing_entropy());
+            for index in 0..3 {
+                signing.push(node.signing_seed(account, index).unwrap());
+                signing.push(
+                    node.hash_lock_secret(account, LockHash::Sha3_256, "sofun", index)
+                        .unwrap(),
+                );
+            }
+        }
+        for (i, entropy) in viewing.iter().enumerate() {
+            assert!(!viewing[i + 1..].contains(entropy));
+        }
+        for (i, seed) in signing.iter().enumerate() {
+            assert!(!signing[i + 1..].contains(seed));
+        }
+
+        for key_type in KNOWN_KEY_TYPES {
+            assert_eq!(None, account("", 0).spending_key(key_type, 0));
+        }
+    }
+
+    /// A purpose is encoded injectively, and distinct purposes give distinct
+    /// hash-lock secrets, also where zero padding would make their bytes
+    /// agree.
+    #[test]
+    fn distinct_purposes_give_distinct_hash_lock_secrets() {
+        assert_eq!(vec![5, 0x736f66, 0x756e00], purpose_components("sofun"));
+        assert_eq!(vec![0], purpose_components(""));
+
+        let purposes = ["", "\0", "a", "a\0", "a\0\0", "a\0\0\0", "sofun", "sofun2"];
+        let node = coin_type_node("");
+        let secrets = purposes
+            .iter()
+            .map(|purpose| {
+                node.hash_lock_secret(0, LockHash::Sha3_256, purpose, 0)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        for (i, secret) in secrets.iter().enumerate() {
+            assert!(!secrets[i + 1..].contains(secret));
+        }
+    }
+
+    /// A key type of the defi wallet's own gives key seeds distinct from
+    /// those of every type `neptune-core` knows, for either phrase length.
+    #[test]
+    fn own_key_types_give_distinct_key_seeds() {
+        let own_flag = BFieldElement::new(1_000_003);
+        for seed_manager in [
+            SeedManager::legacy(secret_key_material([1, 2, 3])),
+            account("", 0),
+        ] {
+            let entropy = seed_manager.encoding();
+            let known_seeds = (0..4)
+                .flat_map(|index| {
+                    [
+                        key_seed(&entropy, GENERATION_FLAG, index),
+                        key_seed(&entropy, SYMMETRIC_KEY_FLAG, index),
+                        key_seed_via_master(&entropy, ELLIPTIC_CURVE_HYBRID_ADDRESS_FLAG, index),
+                        key_seed_via_master(&entropy, VIEWING_ADDRESS_FLAG, index),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            for index in 0..4 {
+                assert!(!known_seeds.contains(&seed_manager.key_seed(own_flag, index)));
+            }
+        }
+    }
+
+    /// A passphrase gives BIP-39's seed for its NFKD form, and a phrase typed
+    /// with capitals or extra spaces gives the seed of the phrase written
+    /// plainly.
+    #[test]
+    fn phrase_and_passphrase_are_normalized() {
+        let phrase = Phrase::parse(ZERO_PHRASE).unwrap();
+        let composed = "p\u{e4}ssphrase";
+        let decomposed = "pa\u{308}ssphrase";
+        assert_eq!(
+            phrase.seed(composed).as_bytes(),
+            phrase.seed(decomposed).as_bytes()
+        );
+        assert_ne!(
+            phrase.seed(composed).as_bytes(),
+            phrase.seed("passphrase").as_bytes()
+        );
+
+        let untidy = format!(
+            "  {}\t",
+            ZERO_PHRASE
+                .to_uppercase()
+                .split(' ')
+                .collect::<Vec<_>>()
+                .join("   ")
+        );
+        assert_eq!(
+            phrase.seed("").as_bytes(),
+            Phrase::parse(&untidy).unwrap().seed("").as_bytes()
+        );
+    }
+
+    /// A typed 18-word phrase is refused with a message naming
+    /// `import-seed-phrase`, and so is every length but 24.
+    #[test]
+    fn only_24_words_may_be_typed_in() {
+        let eighteen_words = secret_key_material([1, 2, 3]).to_phrase().join(" ");
+        let refusal = Phrase::parse(&eighteen_words).err().unwrap();
+        assert_eq!(KeyError::EighteenWords, refusal);
+        assert!(refusal.to_string().contains("import-seed-phrase"));
+
+        let words = ZERO_PHRASE.split_whitespace().collect::<Vec<_>>();
+        for count in (0..30).filter(|&count| count != 18 && count != 24) {
+            let typed = words
+                .iter()
+                .cycle()
+                .take(count)
+                .copied()
+                .collect::<Vec<_>>();
+            assert_eq!(
+                KeyError::WordCount(count),
+                Phrase::parse(&typed.join(" ")).err().unwrap()
+            );
+        }
+
+        let bad_checksum = ZERO_PHRASE.replace("art", "abandon");
+        assert_eq!(
+            KeyError::InvalidPhrase,
+            Phrase::parse(&bad_checksum).err().unwrap()
+        );
+    }
+
+    /// The key file, holding either node, without a passphrase gives the
+    /// phrase's secrets and refuses any passphrase; with one, it gives them
+    /// under that passphrase and refuses any other. A file whose version or
+    /// flag was altered is refused, and so is an encrypted one whose content
+    /// byte or salt was altered.
+    #[test]
+    fn key_file_gives_the_phrases_secrets() {
+        for passphrase in ["", "passphrase"] {
+            let node = coin_type_node(passphrase);
+            for stored in [
+                StoredNode::CoinType(node.clone()),
+                StoredNode::Viewing(node.viewing_node(0).unwrap()),
+            ] {
+                let bytes = encode_key_file(&stored, passphrase, [7; 16], [9; 12]);
+                let decoded = decode_key_file(&bytes, passphrase).unwrap();
+                match &decoded {
+                    StoredNode::CoinType(read) => {
+                        for account in [0, 1] {
+                            assert_eq!(node.viewing_node(account), read.viewing_node(account));
+                            assert_eq!(
+                                node.signing_seed(account, 1),
+                                read.signing_seed(account, 1)
+                            );
+                            assert_eq!(
+                                node.hash_lock_secret(account, LockHash::Sha3_256, "sofun", 1),
+                                read.hash_lock_secret(account, LockHash::Sha3_256, "sofun", 1)
+                            );
+                        }
+                    }
+                    StoredNode::Viewing(read) => assert_eq!(
+                        node.viewing_node(0).unwrap().viewing_entropy(),
+                        read.viewing_entropy()
+                    ),
+                }
+                assert_eq!(stored, decoded);
+
+                for wrong in ["", "passphrase", "Passphrase"] {
+                    if wrong != passphrase {
+                        assert_eq!(
+                            KeyError::WrongPassphrase,
+                            decode_key_file(&bytes, wrong).unwrap_err()
+                        );
+                    }
+                }
+                for (position, value) in [(0, 2), (1, bytes[1] ^ 1)] {
+                    let mut altered = bytes.to_vec();
+                    altered[position] = value;
+                    assert_eq!(
+                        KeyError::MalformedKeyFile,
+                        decode_key_file(&altered, passphrase).unwrap_err()
+                    );
+                }
+                if !passphrase.is_empty() {
+                    for position in [2, 3] {
+                        let mut altered = bytes.to_vec();
+                        altered[position] ^= 1;
+                        assert_eq!(
+                            KeyError::WrongPassphrase,
+                            decode_key_file(&altered, passphrase).unwrap_err()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The key file is written once, read back as written, and on Unix is
+    /// readable by the user only.
+    #[test]
+    fn key_file_is_written_once_and_read_back() {
+        let directory =
+            std::env::temp_dir().join(format!("neptune-defi-key-file-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("keys");
+        let _ = fs::remove_file(&path);
+
+        let node = StoredNode::CoinType(coin_type_node("passphrase"));
+        write_key_file(&path, &node, "passphrase").unwrap();
+        assert!(matches!(
+            write_key_file(&path, &node, "passphrase"),
+            Err(KeyError::KeyFileIo(_))
+        ));
+        assert_eq!(node, read_key_file(&path, "passphrase").unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(0o600, mode & 0o777);
+        }
+
+        fs::remove_dir_all(&directory).unwrap();
+    }
+}
