@@ -6550,8 +6550,7 @@ dependencies = [
 [[package]]
 name = "tasm-lib"
 version = "9.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa2d007356c2d5fc995baa3f3c46179086cc68b9f3dc4c5ab19b6542148a54bb"
+source = "git+https://github.com/TritonVM/tasm-lib.git?rev=860b7e34#860b7e348c2e30d915600a36e633e584c21c2723"
 dependencies = [
  "anyhow",
  "arbitrary",
@@ -6573,8 +6572,7 @@ dependencies = [
 [[package]]
 name = "tasm-object-derive"
 version = "9.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1da4dd24977ea1f412c65676175a43f2f8301202351fcc44f2e865c552a4b6f"
+source = "git+https://github.com/TritonVM/tasm-lib.git?rev=860b7e34#860b7e348c2e30d915600a36e633e584c21c2723"
 dependencies = [
  "proc-macro2",
  "quote",
