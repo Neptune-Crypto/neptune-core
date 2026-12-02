@@ -15,11 +15,11 @@ Last updated: 2026-11-09.
 
 Consensus requires that, in any transaction bearing a coinbase, **at least half
 of the total output** be time-locked for
-`MINING_REWARD_TIME_LOCK_PERIOD = 3 years` (`block/mod.rs:97`; the check is
+`MINING_REWARD_TIME_LOCK_PERIOD = 3 years` (`block/mod.rs:112`; the check is
 `assert_half_output_amount_timelocked`, `native_currency.rs:180-209`, with the
 reference implementation at `:925-931`). Guesser rewards are split the same way
 — exactly half, time-locked three years from the block header timestamp
-(`block_kernel.rs:54-73`). A miner therefore cannot be paid entirely in liquid
+(`block_kernel.rs:60-78`). A miner therefore cannot be paid entirely in liquid
 NPT. Every block hands them a three-year position whether they want one or not.
 
 The rule counts the transaction's total output, not its coinbase, and the two
@@ -275,7 +275,7 @@ not appear on-chain; the composer's choice is visible only as which of the `K`
 records the block pays. Write `D_max = D₀ + (K−1)·G` for the last grid point.
 
 **`Y` is not a free parameter either.** Write `C` for the block subsidy,
-`Block::block_subsidy(h)` (`block/mod.rs:427`). A coinbase transaction that
+`Block::block_subsidy(h)` (`block/mod.rs:696`). A coinbase transaction that
 fills an order and pays no fee has a total output of `C`, because the order
 input carries no NPT, and the time-lock rule requires `⌊C/2⌋` of it to be
 time-locked. An order demands exactly that:
@@ -378,7 +378,7 @@ soundness problem.
 
 `authenticate_txk_field` already exists
 (`neptune-consensus/src/transaction/validity/tasm/authenticate_txk_field.rs`);
-the field is `TransactionKernelField::Outputs` (`transaction_kernel.rs:329`).
+the field is `TransactionKernelField::Outputs` (`transaction_kernel.rs:364`).
 The grid needs no additional field authentication. The membership check is a
 linear scan, so path (b) costs O(outputs), which dominates everything else here.
 
@@ -736,7 +736,7 @@ per-order comes from one derivation index.** The proposer takes a key at index
 `WalletEntropy` for an 18-word phrase and the standard derivation's account
 entropy for a 24-word one (`wallet-design.md`). The key is derived the ordinary
 way — `Tip5::hash_varlen(entropy ‖ [FLAG, i])`, as
-`neptune-wallet/src/wallet_entropy.rs:98-110` does, with a flag of its own — and
+`neptune-wallet/src/wallet_entropy.rs:101-113` does, with a flag of its own — and
 that one key supplies both secrets an order needs and the public seed of §4.3:
 
 ```
@@ -850,7 +850,7 @@ Without the fill they would hold `C/2` liquid and `C/2` time-locked, so the
 fill gains them `X` vNPT and costs them `C/2` time-locked. Paying any part of it as the transaction's fee
 instead would send that part to whoever guesses the block, since a block's fee
 is the guesser's reward (`block_body.rs:204-210`), and half of the guesser's
-reward is time-locked (`block_kernel.rs:54-73`). A composer who guesses their
+reward is time-locked (`block_kernel.rs:60-78`). A composer who guesses their
 own block would get that part back half time-locked; any other composer would
 not get it at all.
 
@@ -957,7 +957,7 @@ fill, and composes again if the fill comes later (§4.9).
 a reorganization happened, which it does because the new block's parent is not
 its tip, and roll back to the last block the two branches share. Closed entries stay in the book for that
 reason (§4.10). The mempool's answer to a reorg is to clear itself
-(`neptune-mempool/src/mempool.rs:1746-1753`), which is fine for transactions that will be
+(`neptune-mempool/src/mempool.rs:1997-2006`), which is fine for transactions that will be
 re-broadcast, and wrong here: nothing re-broadcasts an order, and a book does
 not replay history to find it again.
 
@@ -1018,7 +1018,7 @@ about orders. Only the hard fork of §5 makes such a transaction valid.
 **The plugin supplies vNPT's type script witness.** The transaction builder of
 `neptune-consensus` generates type script witnesses only for `NativeCurrency`
 and `TimeLock`, and panics on any other type script
-(`known_type_scripts.rs:15-31`, `primitive_witness.rs:199`), and a fill now
+(`known_type_scripts.rs:15-31`, `primitive_witness.rs:174`), and a fill now
 has a vNPT input and a vNPT output. So the builder must take the type scripts
 it does not know, with their witnesses, from its caller.
 
@@ -1049,7 +1049,7 @@ larger. The `X` vNPT pass from the order input to the composer's token, and
 vNPT's type script (§4.11) checks that they all arrive.
 
 **The defi wallet holds vNPT.** The node's wallet refuses to register a UTXO
-carrying a coin of a type script it does not know (`state/mod.rs:2211`) and
+carrying a coin of a type script it does not know (`state/mod.rs:2241-2245`) and
 considers one unspendable (`utxo.rs:199-203`), and it stays that way: the node
 knows nothing of overlay protocols. The defi wallet holds the composer's token,
 and `neptune-sofun`, which plugs into it and holds the vaults, builds the
@@ -1584,7 +1584,7 @@ backed, and every vault is announced. The fill pays the composer the order's
 `X` vNPT, which they withdraw from any vault, trade, or keep.
 
 **No consensus change.** Consensus runs every type script the inputs and
-outputs name, whether or not the node knows it (`proof_collection.rs:176`), and
+outputs name, whether or not the node knows it (`proof_collection.rs:448-453`), and
 the time-lock rule counts only `NativeCurrency` coins (`native_currency.rs:857`,
 `:888`). vNPT is defined in `neptune-defi`.
 
@@ -1617,7 +1617,7 @@ sense they cannot help a composer escape it.
 release date is at least `timestamp + 3 years`. The `TimeLock` type script lets a
 transaction spend a time-locked input only if the input's release date is
 earlier than the transaction's timestamp (`time_lock.rs`, reference
-implementation at `:1076`). So every time-locked input is already released, its
+implementation at `:1090`). So every time-locked input is already released, its
 release date lies before `timestamp`, and a fortiori before
 `timestamp + 3 years`. A rule that counted inputs by the same test would find
 none of them time-locked: counting them adds nothing to the time-locked side. A
