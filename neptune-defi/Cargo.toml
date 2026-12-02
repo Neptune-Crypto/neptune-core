@@ -34,6 +34,7 @@ required-features = ["test-stand-in"]
 
 [dependencies]
 arbitrary = { version = "1.4.1", features = ["derive"], optional = true }
+aes-gcm = "0.10"
 tasm-lib = "9.0.0"
 
 neptune-consensus = { version = "0.20.1", path = "../neptune-consensus" }
@@ -44,10 +45,18 @@ neptune-rpc-client = { version = "0.20.1", path = "../neptune-rpc/client" }
 neptune-wallet = { version = "0.20.1", path = "../neptune-wallet" }
 num-traits = "0.2"
 clap = { version = "4.5", features = ["derive"] }
+# `hmac` and `pbkdf2` are pinned: they derive the wallet's keys and the key
+# file's encryption key, which an update must not change silently.
+hmac = "=0.12.1"
+k256 = "0.13"
+pbkdf2 = "=0.11.0"
 rand = "0.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
+tiny-bip39 = "1.0"
 tokio = { version = "1.47", features = ["macros", "net", "process", "rt-multi-thread", "signal", "time"] }
+zeroize = { version = "1.8.1", features = ["derive"] }
 
 [dev-dependencies]
 async-trait = "0.1.83"
