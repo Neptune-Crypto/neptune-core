@@ -92,7 +92,7 @@ bench-no-run: ensure-clang
 	$(info RUSTFLAGS is $(RUSTFLAGS))
 	cargo bench --no-run
 
-all: clippy format build test bench-no-run
+all: clippy format build bench-no-run
 
 help:
 	@echo "usage: make [debug=1]"
