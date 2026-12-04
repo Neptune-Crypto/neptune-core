@@ -59,6 +59,7 @@ use neptune_p2p::peer::PeerSanction;
 use neptune_p2p::peer::PeerStanding;
 use neptune_p2p::peer::PositivePeerSanction;
 use neptune_p2p::peer::SyncChallenge;
+use neptune_p2p::peer::SyncChallengeResponse;
 use neptune_p2p::peer::TransferConnectionStatus;
 use neptune_p2p::peer::ValidatedBlockRequestByHeight;
 use neptune_primitives::block_height::BlockHeight;
@@ -1117,6 +1118,196 @@ impl PeerLoopHandler {
         Ok(Some(new_block_height))
     }
 
+    /// Respond to a sync challenge issued by this peer.
+    async fn handle_sync_challenge<S>(
+        &mut self,
+        sync_challenge: SyncChallenge,
+        peer: &mut S,
+    ) -> Result<bool>
+    where
+        S: Sink<PeerMessage> + TryStream<Ok = PeerMessage> + Unpin,
+        <S as Sink<PeerMessage>>::Error: std::error::Error + Sync + Send + 'static,
+        <S as TryStream>::Error: std::error::Error,
+    {
+        let response = {
+            log_slow_scope!(fn_name!() + "::PeerMessage::SyncChallenge");
+
+            info!("Got sync challenge from {}", self.peer_id);
+
+            // Sync challenges are *always* punished to prevent a
+            // malicious peer from spamming these, as they are expensive
+            // to respond to.
+            self.punish(NegativePeerSanction::ReceivedSyncChallenge)
+                .await?;
+
+            let response = self
+                .global_state_lock
+                .lock_guard()
+                .await
+                .response_to_sync_challenge(sync_challenge)
+                .await;
+
+            match response {
+                Ok(resp) => resp,
+                Err(e) => {
+                    warn!("could not generate sync challenge response:\n{e}");
+                    self.punish(NegativePeerSanction::InvalidSyncChallenge)
+                        .await?;
+                    return Ok(KEEP_CONNECTION_ALIVE);
+                }
+            }
+        };
+
+        debug!("Responding to sync challenge from {} ...", self.peer_id);
+        peer.send(PeerMessage::SyncChallengeResponse(Box::new(response)))
+            .await?;
+        info!("Responded to sync challenge from {}", self.peer_id);
+
+        Ok(KEEP_CONNECTION_ALIVE)
+    }
+
+    /// Handle a response to a sync challenge issued to this peer.
+    async fn handle_sync_challenge_response(
+        &mut self,
+        challenge_response: Box<SyncChallengeResponse>,
+        peer_state_info: &mut MutablePeerState,
+    ) -> Result<bool> {
+        const SYNC_RESPONSE_TIMEOUT: Timestamp = Timestamp::seconds(200);
+
+        log_slow_scope!(fn_name!() + "::PeerMessage::SyncChallengeResponse");
+        info!("Got sync challenge response from {}", self.peer_id);
+
+        // The purpose of the sync challenge and sync challenge response
+        // is to avoid going into sync mode based on a malicious target
+        // fork. Instead of verifying that the claimed proof-of-work
+        // number is correct (which would require sending and verifying,
+        // at least, all blocks between luca (whatever that is) and the
+        // claimed tip), we use a heuristic that requires less
+        // communication and less verification work. The downside of
+        // using a heuristic here is a nonzero false positive and false
+        // negative rate. Note that the false negative event
+        // (maliciously sending someone into sync mode based on a bogus
+        // fork) still requires a significant amount of work from the
+        // attacker, *in addition* to being lucky. Also, down the line
+        // succinctness (and more specifically, recursive block
+        // validation) obviates this entire subprotocol.
+
+        // Did we issue a challenge?
+        let Some(issued_challenge) = peer_state_info.sync_challenge else {
+            warn!("Sync challenge response was not prompted.");
+            self.punish(NegativePeerSanction::UnexpectedSyncChallengeResponse)
+                .await?;
+            return Ok(KEEP_CONNECTION_ALIVE);
+        };
+
+        // Decrement the display counter.
+        let mut global_state_mut = self.global_state_lock.lock_guard_mut().await;
+        let sync_anchor = global_state_mut.net.sync_anchor.clone();
+        if let SyncStatus::Challenges(number) = global_state_mut.net.sync_status {
+            global_state_mut.net.sync_status = SyncStatus::Challenges(number.saturating_sub(1));
+        }
+        drop(global_state_mut);
+
+        // Reset the challenge, regardless of the response's success.
+        peer_state_info.sync_challenge = None;
+
+        // Does response match issued challenge?
+        let network = self.global_state_lock.cli().network;
+        if !challenge_response.matches(network, issued_challenge) {
+            self.punish(NegativePeerSanction::InvalidSyncChallengeResponse)
+                .await?;
+            return Ok(KEEP_CONNECTION_ALIVE);
+        }
+
+        let Ok(challenge_response_tip_hash) =
+            Block::try_from(challenge_response.tip.clone()).map(|block| block.hash())
+        else {
+            self.punish(NegativePeerSanction::InvalidSyncChallengeResponse)
+                .await?;
+            return Ok(KEEP_CONNECTION_ALIVE);
+        };
+
+        // Does response verify?
+        let claimed_tip_height = challenge_response.tip.header.height;
+        let now = self.now();
+        if !challenge_response.is_valid(now, network).await {
+            self.punish(NegativePeerSanction::InvalidSyncChallengeResponse)
+                .await?;
+            return Ok(KEEP_CONNECTION_ALIVE);
+        }
+
+        // If we are already syncing, then most likely another peer
+        // activated the sync loop. That's great, now we can sync from
+        // multiple peers simultaneously! At this point we know that we
+        // are not at risk of being tricked into entering sync mode
+        // maliciously. So we can proceed to inform the sync loop of the
+        // extra available peer. (Otherwise we need to do more
+        // scrutiny.)
+        if sync_anchor.is_some() {
+            self.to_main_tx
+                .send(PeerTaskToMain::NewPeer(self.peer_id))
+                .await?;
+            info!("Informing sync loop of new available peer.");
+            return Ok(KEEP_CONNECTION_ALIVE);
+        }
+
+        // Does cumulative proof-of-work evolve reasonably?
+        let own_tip_header = *self
+            .global_state_lock
+            .lock_guard()
+            .await
+            .chain
+            .tip()
+            .header();
+        if !challenge_response.check_pow(network, own_tip_header.height) {
+            self.punish(NegativePeerSanction::FishyPowEvolutionChallengeResponse)
+                .await?;
+            return Ok(KEEP_CONNECTION_ALIVE);
+        }
+
+        // Is there some specific (*i.e.*, not aggregate) proof of work?
+        if network.is_main() && !challenge_response.check_difficulty(own_tip_header.difficulty) {
+            self.punish(NegativePeerSanction::FishyDifficultiesChallengeResponse)
+                .await?;
+            return Ok(KEEP_CONNECTION_ALIVE);
+        }
+
+        // Did it come in time?
+        let time_delta = now - issued_challenge.issued_at;
+        if time_delta > SYNC_RESPONSE_TIMEOUT {
+            warn!(
+                "Response from {} to sync challenge came in {} ms but timeout period is {}.",
+                self.peer_id,
+                time_delta.to_millis(),
+                SYNC_RESPONSE_TIMEOUT.to_millis()
+            );
+            self.punish(NegativePeerSanction::TimedOutSyncChallengeResponse)
+                .await?;
+            return Ok(KEEP_CONNECTION_ALIVE);
+        }
+
+        info!("Successful sync challenge response; relaying peer tip info to main loop.");
+        peer_state_info.successful_sync_challenge_response_time = Some(now);
+
+        let mut sync_mmra_anchor = challenge_response.tip.body.block_mmr_accumulator;
+        sync_mmra_anchor.append(issued_challenge.challenge.tip_digest);
+
+        // Inform main loop
+        self.to_main_tx
+            .send(PeerTaskToMain::AddPeerMaxBlockHeight {
+                peer_id: self.peer_id,
+                peer_address: self.peer_address.clone(),
+                claimed_height: claimed_tip_height,
+                claimed_cumulative_pow: issued_challenge.accumulated_pow,
+                claimed_block_mmra: sync_mmra_anchor,
+                claimed_tip_header: Box::new(challenge_response.tip.header),
+                claimed_block_digest: challenge_response_tip_hash,
+            })
+            .await?;
+
+        Ok(KEEP_CONNECTION_ALIVE)
+    }
+
     /// Handle peer messages and returns Ok(true) if connection should be closed.
     /// Connection should also be closed if an error is returned.
     /// Otherwise, returns OK(false).
@@ -1587,180 +1778,11 @@ impl PeerLoopHandler {
                 Ok(KEEP_CONNECTION_ALIVE)
             }
             PeerMessage::SyncChallenge(sync_challenge) => {
-                let response = {
-                    log_slow_scope!(fn_name!() + "::PeerMessage::SyncChallenge");
-
-                    info!("Got sync challenge from {}", self.peer_id);
-
-                    // Sync challenges are *always* punished to prevent a
-                    // malicious peer from spamming these, as they are expensive
-                    // to respond to.
-                    self.punish(NegativePeerSanction::ReceivedSyncChallenge)
-                        .await?;
-
-                    let response = self
-                        .global_state_lock
-                        .lock_guard()
-                        .await
-                        .response_to_sync_challenge(sync_challenge)
-                        .await;
-
-                    match response {
-                        Ok(resp) => resp,
-                        Err(e) => {
-                            warn!("could not generate sync challenge response:\n{e}");
-                            self.punish(NegativePeerSanction::InvalidSyncChallenge)
-                                .await?;
-                            return Ok(KEEP_CONNECTION_ALIVE);
-                        }
-                    }
-                };
-
-                debug!("Responding to sync challenge from {} ...", self.peer_id);
-                peer.send(PeerMessage::SyncChallengeResponse(Box::new(response)))
-                    .await?;
-                info!("Responded to sync challenge from {}", self.peer_id);
-
-                Ok(KEEP_CONNECTION_ALIVE)
+                self.handle_sync_challenge(sync_challenge, peer).await
             }
             PeerMessage::SyncChallengeResponse(challenge_response) => {
-                const SYNC_RESPONSE_TIMEOUT: Timestamp = Timestamp::seconds(200);
-
-                log_slow_scope!(fn_name!() + "::PeerMessage::SyncChallengeResponse");
-                info!("Got sync challenge response from {}", self.peer_id);
-
-                // The purpose of the sync challenge and sync challenge response
-                // is to avoid going into sync mode based on a malicious target
-                // fork. Instead of verifying that the claimed proof-of-work
-                // number is correct (which would require sending and verifying,
-                // at least, all blocks between luca (whatever that is) and the
-                // claimed tip), we use a heuristic that requires less
-                // communication and less verification work. The downside of
-                // using a heuristic here is a nonzero false positive and false
-                // negative rate. Note that the false negative event
-                // (maliciously sending someone into sync mode based on a bogus
-                // fork) still requires a significant amount of work from the
-                // attacker, *in addition* to being lucky. Also, down the line
-                // succinctness (and more specifically, recursive block
-                // validation) obviates this entire subprotocol.
-
-                // Did we issue a challenge?
-                let Some(issued_challenge) = peer_state_info.sync_challenge else {
-                    warn!("Sync challenge response was not prompted.");
-                    self.punish(NegativePeerSanction::UnexpectedSyncChallengeResponse)
-                        .await?;
-                    return Ok(KEEP_CONNECTION_ALIVE);
-                };
-
-                // Decrement the display counter.
-                let mut global_state_mut = self.global_state_lock.lock_guard_mut().await;
-                let sync_anchor = global_state_mut.net.sync_anchor.clone();
-                if let SyncStatus::Challenges(number) = global_state_mut.net.sync_status {
-                    global_state_mut.net.sync_status =
-                        SyncStatus::Challenges(number.saturating_sub(1));
-                }
-                drop(global_state_mut);
-
-                // Reset the challenge, regardless of the response's success.
-                peer_state_info.sync_challenge = None;
-
-                // Does response match issued challenge?
-                let network = self.global_state_lock.cli().network;
-                if !challenge_response.matches(network, issued_challenge) {
-                    self.punish(NegativePeerSanction::InvalidSyncChallengeResponse)
-                        .await?;
-                    return Ok(KEEP_CONNECTION_ALIVE);
-                }
-
-                let Ok(challenge_response_tip_hash) =
-                    Block::try_from(challenge_response.tip.clone()).map(|block| block.hash())
-                else {
-                    self.punish(NegativePeerSanction::InvalidSyncChallengeResponse)
-                        .await?;
-                    return Ok(KEEP_CONNECTION_ALIVE);
-                };
-
-                // Does response verify?
-                let claimed_tip_height = challenge_response.tip.header.height;
-                let now = self.now();
-                if !challenge_response.is_valid(now, network).await {
-                    self.punish(NegativePeerSanction::InvalidSyncChallengeResponse)
-                        .await?;
-                    return Ok(KEEP_CONNECTION_ALIVE);
-                }
-
-                // If we are already syncing, then most likely another peer
-                // activated the sync loop. That's great, now we can sync from
-                // multiple peers simultaneously! At this point we know that we
-                // are not at risk of being tricked into entering sync mode
-                // maliciously. So we can proceed to inform the sync loop of the
-                // extra available peer. (Otherwise we need to do more
-                // scrutiny.)
-                if sync_anchor.is_some() {
-                    self.to_main_tx
-                        .send(PeerTaskToMain::NewPeer(self.peer_id))
-                        .await?;
-                    info!("Informing sync loop of new available peer.");
-                    return Ok(KEEP_CONNECTION_ALIVE);
-                }
-
-                // Does cumulative proof-of-work evolve reasonably?
-                let own_tip_header = *self
-                    .global_state_lock
-                    .lock_guard()
+                self.handle_sync_challenge_response(challenge_response, peer_state_info)
                     .await
-                    .chain
-                    .tip()
-                    .header();
-                if !challenge_response.check_pow(network, own_tip_header.height) {
-                    self.punish(NegativePeerSanction::FishyPowEvolutionChallengeResponse)
-                        .await?;
-                    return Ok(KEEP_CONNECTION_ALIVE);
-                }
-
-                // Is there some specific (*i.e.*, not aggregate) proof of work?
-                if network.is_main()
-                    && !challenge_response.check_difficulty(own_tip_header.difficulty)
-                {
-                    self.punish(NegativePeerSanction::FishyDifficultiesChallengeResponse)
-                        .await?;
-                    return Ok(KEEP_CONNECTION_ALIVE);
-                }
-
-                // Did it come in time?
-                let time_delta = now - issued_challenge.issued_at;
-                if time_delta > SYNC_RESPONSE_TIMEOUT {
-                    warn!(
-                        "Response from {} to sync challenge came in {} ms but timeout period is {}.",
-                        self.peer_id,
-                        time_delta.to_millis(),
-                        SYNC_RESPONSE_TIMEOUT.to_millis()
-                    );
-                    self.punish(NegativePeerSanction::TimedOutSyncChallengeResponse)
-                        .await?;
-                    return Ok(KEEP_CONNECTION_ALIVE);
-                }
-
-                info!("Successful sync challenge response; relaying peer tip info to main loop.");
-                peer_state_info.successful_sync_challenge_response_time = Some(now);
-
-                let mut sync_mmra_anchor = challenge_response.tip.body.block_mmr_accumulator;
-                sync_mmra_anchor.append(issued_challenge.challenge.tip_digest);
-
-                // Inform main loop
-                self.to_main_tx
-                    .send(PeerTaskToMain::AddPeerMaxBlockHeight {
-                        peer_id: self.peer_id,
-                        peer_address: self.peer_address.clone(),
-                        claimed_height: claimed_tip_height,
-                        claimed_cumulative_pow: issued_challenge.accumulated_pow,
-                        claimed_block_mmra: sync_mmra_anchor,
-                        claimed_tip_header: Box::new(challenge_response.tip.header),
-                        claimed_block_digest: challenge_response_tip_hash,
-                    })
-                    .await?;
-
-                Ok(KEEP_CONNECTION_ALIVE)
             }
             PeerMessage::BlockRequestByHash(block_digest) => {
                 if !self.may_serve_blocks(1).await? {

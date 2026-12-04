@@ -336,7 +336,7 @@ impl Widget for OverviewScreen {
             .render(vrecter.next(2 + lines.len() as u16), buf);
 
         // blockchain
-        lines = vec![];
+        lines.clear();
 
         lines.push(format!("network: {}", data.network));
 
@@ -421,7 +421,7 @@ impl Widget for OverviewScreen {
             .render(side_by_side[1], buf);
 
         // network
-        lines = vec![];
+        lines.clear();
         lines.push(format!(
             "own peer id: {}",
             dashifnotset!(data.network_overview.as_ref().map(|no| no.peer_id))
@@ -494,7 +494,7 @@ impl Widget for OverviewScreen {
             .render(vrecter.next(2 + lines.len() as u16), buf);
 
         // machine
-        lines = vec![];
+        lines.clear();
         let uptime_string = if let Some(upsince) = data.up_since {
             let now = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)

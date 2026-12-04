@@ -962,7 +962,7 @@ impl SyncChallenge {
 pub struct SyncChallengeResponse {
     /// (parent, child) blocks. blocks are assumed to be ordered from small to
     /// big block height.
-    pub blocks: [(TransferBlock, TransferBlock); SYNC_CHALLENGE_NUM_BLOCK_PAIRS],
+    pub blocks: Box<[(TransferBlock, TransferBlock); SYNC_CHALLENGE_NUM_BLOCK_PAIRS]>,
 
     /// Membership proof of the child blocks, relative to the tip-MMR (after
     /// appending digest of tip). Must match ordering of blocks.
@@ -974,7 +974,7 @@ pub struct SyncChallengeResponse {
     /// Pow-witnesses from tip and X blocks back, in reverse-chronological
     /// order. So a witness to the `tip` hash should be the 1st element in this
     /// array.
-    pub pow_witnesses: [BlockHeaderWithBlockHashWitness; SYNC_CHALLENGE_POW_WITNESS_LENGTH],
+    pub pow_witnesses: Box<[BlockHeaderWithBlockHashWitness; SYNC_CHALLENGE_POW_WITNESS_LENGTH]>,
 }
 
 impl SyncChallengeResponse {
@@ -1587,11 +1587,11 @@ mod tests {
             HeaderToBlockHashWitness::from(&genesis),
         );
         let mut response = SyncChallengeResponse {
-            blocks: std::array::from_fn(|_| (block.clone(), block.clone())),
+            blocks: Box::new(std::array::from_fn(|_| (block.clone(), block.clone()))),
             membership_proofs: std::array::from_fn(|_| MmrMembershipProof::new(vec![])),
             tip_parent: block.clone(),
             tip: block.clone(),
-            pow_witnesses: std::array::from_fn(|_| witness.clone()),
+            pow_witnesses: Box::new(std::array::from_fn(|_| witness.clone())),
         };
         response.blocks[0].0.header.cumulative_proof_of_work =
             block.header.cumulative_proof_of_work + [1u32];

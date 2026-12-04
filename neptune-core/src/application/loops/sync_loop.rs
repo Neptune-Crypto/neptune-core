@@ -539,7 +539,7 @@ impl SyncLoop {
                                 Self::request_random_blocks(moved_coverage, moved_peers, moved_channel_to_main, moved_pending_block_requests)
                             ));
 
-                            pending_block_requests = vec![];
+                            pending_block_requests.clear();
                         }
 
                         // If there are timeouts warranting punishments, tell
