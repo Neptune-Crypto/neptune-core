@@ -1,5 +1,7 @@
 // The parser that clap derives for `Args` has a large stack frame in
 // unoptimized builds. An `allow` on the struct does not reach the derived code.
+// Older toolchains do not know this lint.
+#![allow(unknown_lints)]
 #![allow(clippy::large_unopt_stack_frames)]
 
 use std::net::IpAddr;
