@@ -1,5 +1,26 @@
 Note: (!) indicates a breaking change.
 
+## [0.21.0](https://github.com/Neptune-Crypto/neptune-core/compare/v0.20.1..v0.21.0) - 2026-12-04
+
+### ✨ Features
+
+- (!) Bump the fee of a proof-backed transaction in the mempool, paid by the own wallet: `neptune-cli bump-fee`, also available over RPC. Adds the variant `UpgradeJob::BumpFee` ([6b9f8592](https://github.com/Neptune-Crypto/neptune-core/commit/6b9f8592))
+- *(composer)* Cap the number of SWBF update leaves a recomposition may add, set by `--max-num-recomposition-leaves` ([6604c0b4](https://github.com/Neptune-Crypto/neptune-core/commit/6604c0b4))
+- *(composer)* Pick up more transactions in the second block proposal on the same tip ([8644b487](https://github.com/Neptune-Crypto/neptune-core/commit/8644b487))
+
+### 🐛 Bug Fixes
+
+- *(wallet)* Count premine UTXOs paid to a key with a non-zero derivation index towards the balance ([a410dcc1](https://github.com/Neptune-Crypto/neptune-core/commit/a410dcc1))
+- *(mempool)* Don't resync primitive-witness-backed transactions, and drop them after ten minutes ([48c6e98e](https://github.com/Neptune-Crypto/neptune-core/commit/48c6e98e))
+
+### 🚀 Performance
+
+- Upgrade Triton VM for a faster prover ([4aff2cae](https://github.com/Neptune-Crypto/neptune-core/commit/4aff2cae))
+
+### ♻️ Refactor
+
+- (!) *(p2p)* Box the arrays in `SyncChallengeResponse`; the wire encoding is unchanged ([b6fa1558](https://github.com/Neptune-Crypto/neptune-core/commit/b6fa1558))
+
 ## [0.20.1](https://github.com/Neptune-Crypto/neptune-core/compare/v0.20.0..v0.20.1) - 2026-11-06
 
 ### ⚙️ Miscellaneous
