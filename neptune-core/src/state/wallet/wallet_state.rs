@@ -385,10 +385,14 @@ impl WalletState {
         // wallet-DB recovery will include genesis block outputs.
         if sync_label == Digest::default() {
             // Check if we are premine recipients, and add expected UTXOs if so.
-            for premine_key in premine_keys {
+            for (derivation_index, premine_key) in premine_keys.into_iter().enumerate() {
                 let own_receiving_address = premine_key.to_address();
                 for utxo in Block::premine_utxos() {
                     if utxo.lock_script_hash() == own_receiving_address.lock_script_hash() {
+                        // Register key as known if it receives something.
+                        wallet_state
+                            .bump_derivation_index(KeyType::Generation, derivation_index as u64)
+                            .await;
                         wallet_state
                             .add_expected_utxo(ExpectedUtxo::new(
                                 utxo,
@@ -4459,7 +4463,7 @@ pub(crate) mod tests {
             let genesis = Block::genesis(network);
             let guesser_address = alice_wallet.guesser_fee_key().to_address();
 
-            let guesser_fraction = 0.6f64;
+            let guesser_fraction = 1f64;
             let (block_1a, composer_expected_utxos_1a) =
                 make_mock_block_with_puts_and_guesser_preimage_and_guesser_fraction(
                     &genesis,
