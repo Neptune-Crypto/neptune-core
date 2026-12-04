@@ -60,6 +60,32 @@ pub async fn sync_with_validated_blocks() {
         .unwrap();
     info!("Alice reached block height 15");
 
+    // While Bob processes the downloaded blocks, his main loop must retain
+    // each processed block's authentication path — the enabler for serving
+    // his processed blocks to other syncing peers. The retained path is only
+    // observable while the sync process is running. Start observing before
+    // Alice shares any block, so that the sync cannot finish unobserved.
+    let bob_gsl = bob.gsl.clone();
+    let retained_auth_path_observer = tokio::spawn(async move {
+        let start = std::time::Instant::now();
+        let timeout = std::time::Duration::from_secs(timeout_secs.into());
+        loop {
+            if bob_gsl
+                .lock_guard()
+                .await
+                .net
+                .sync_tip_auth_path_is_retained()
+            {
+                break;
+            }
+            assert!(
+                start.elapsed() < timeout,
+                "Bob must retain a tip authentication path while syncing"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    });
+
     // Start sharing blocks again
     alice.gsl.api_mut().regtest_mut().unfreeze().await;
 
@@ -72,28 +98,7 @@ pub async fn sync_with_validated_blocks() {
         .await
         .unwrap();
 
-    // While Bob processes the downloaded blocks, his main loop must retain
-    // each processed block's authentication path — the enabler for serving
-    // his processed blocks to other syncing peers. The retained path is only
-    // observable while the sync process is running.
-    let start = std::time::Instant::now();
-    let timeout = std::time::Duration::from_secs(timeout_secs.into());
-    loop {
-        if bob
-            .gsl
-            .lock_guard()
-            .await
-            .net
-            .sync_tip_auth_path_is_retained()
-        {
-            break;
-        }
-        assert!(
-            start.elapsed() < timeout,
-            "Bob must retain a tip authentication path while syncing"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-    }
+    retained_auth_path_observer.await.unwrap();
     info!("Bob retained the tip's authentication path during sync");
 
     bob.wait_until_synced(timeout_secs).await.unwrap();

@@ -56,6 +56,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::io::BufReader;
 use tokio::io::BufWriter;
 use tracing::debug;
+use tracing::error;
 use tracing::info;
 use tracing::trace;
 use tracing::warn;
@@ -384,10 +385,14 @@ impl WalletState {
         // wallet-DB recovery will include genesis block outputs.
         if sync_label == Digest::default() {
             // Check if we are premine recipients, and add expected UTXOs if so.
-            for premine_key in premine_keys {
+            for (derivation_index, premine_key) in premine_keys.into_iter().enumerate() {
                 let own_receiving_address = premine_key.to_address();
                 for utxo in Block::premine_utxos() {
                     if utxo.lock_script_hash() == own_receiving_address.lock_script_hash() {
+                        // Register key as known if it receives something.
+                        wallet_state
+                            .bump_derivation_index(KeyType::Generation, derivation_index as u64)
+                            .await;
                         wallet_state
                             .add_expected_utxo(ExpectedUtxo::new(
                                 utxo,
@@ -2171,7 +2176,22 @@ impl WalletState {
         let monitored_utxos = self.wallet_db.monitored_utxos();
         let stream = monitored_utxos.stream().await;
         pin_mut!(stream); // needed for iteration
+
+        // UTXOs without a known spending key cannot be spent, so they must not
+        // count towards the balance or be selected as transaction inputs.
+        let known_lock_script_hashes: HashSet<Digest> = self
+            .get_all_known_spending_keys()
+            .map(|key| key.lock_script_hash())
+            .collect();
         while let Some((_i, mutxo)) = stream.next().await {
+            if !known_lock_script_hashes.contains(&mutxo.utxo.lock_script_hash()) {
+                error!(
+                    "Ignoring monitored UTXO without known spending key; AOCL leaf index {}.",
+                    mutxo.aocl_leaf_index
+                );
+                continue;
+            }
+
             let mutxo_status = validator.mutxo_state(&mutxo).await;
 
             let MonitoredUtxo {
@@ -4443,7 +4463,7 @@ pub(crate) mod tests {
             let genesis = Block::genesis(network);
             let guesser_address = alice_wallet.guesser_fee_key().to_address();
 
-            let guesser_fraction = 0.6f64;
+            let guesser_fraction = 1f64;
             let (block_1a, composer_expected_utxos_1a) =
                 make_mock_block_with_puts_and_guesser_preimage_and_guesser_fraction(
                     &genesis,
