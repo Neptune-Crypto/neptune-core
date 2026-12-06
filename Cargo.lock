@@ -4029,6 +4029,8 @@ dependencies = [
  "aes-gcm",
  "arbitrary",
  "async-trait",
+ "bech32",
+ "bincode",
  "clap",
  "fips204",
  "hex",
