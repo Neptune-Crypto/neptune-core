@@ -21,6 +21,8 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
+use super::signing::MlDsaKey;
+use super::signing::PublicKey;
 use aes_gcm::aead::Aead;
 use aes_gcm::aead::Payload;
 use aes_gcm::Aes256Gcm;
@@ -34,6 +36,14 @@ use hmac::Mac;
 use k256::elliptic_curve::PrimeField;
 use k256::FieldBytes;
 use k256::Scalar;
+use neptune_wallet::address::elliptic_curve_hybrid::EcHybridKey;
+use neptune_wallet::address::elliptic_curve_hybrid::ELLIPTIC_CURVE_HYBRID_ADDRESS_FLAG;
+use neptune_wallet::address::generation_address::GenerationSpendingKey;
+use neptune_wallet::address::generation_address::GENERATION_FLAG;
+use neptune_wallet::address::symmetric_key::SymmetricKey;
+use neptune_wallet::address::symmetric_key::SYMMETRIC_KEY_FLAG;
+use neptune_wallet::address::viewing_address::ViewingAddressKey;
+use neptune_wallet::address::viewing_address::VIEWING_ADDRESS_FLAG;
 use neptune_wallet::address::KeyType;
 use neptune_wallet::address::SpendingKey;
 use neptune_wallet::secret_key_material::SecretKeyMaterial;
@@ -481,12 +491,33 @@ impl SeedManager {
     /// The key seed at `index` of a key type of the defi wallet's own, one
     /// that `neptune-core` does not know, with flag `flag`.
     ///
-    /// It is `H(e ‖ flag ‖ index)`, the formula of generation and symmetric
-    /// keys, with `H` Tip5's variable-length hash and `e` the encoding of the
+    /// It is `H(e ‖ flag ‖ index)`, the formula of receiving-address and
+    /// symmetric keys, with `H` Tip5's variable-length hash and `e` the encoding of the
     /// entropy. The flag must differ from those of the key types
     /// `neptune-core` knows.
     pub fn key_seed(&self, flag: BFieldElement, index: u64) -> Digest {
         key_seed(&self.encoding(), flag, index)
+    }
+
+    /// The ML-DSA variant of the key of type `key_type` at `index`, whose lock
+    /// script asks for a signature under `public_key`: the key that
+    /// `WalletEntropy`'s formulas derive from the entropy, with the ML-DSA-44
+    /// lock script in place of its own.
+    ///
+    /// For a 24-word phrase, `public_key` is that of the signing key at
+    /// `index`, which a hardware wallet hands out.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `key_type` is neither a receiving-address nor a
+    /// viewing-address key, the two types that have an ML-DSA variant.
+    pub fn ml_dsa_key(&self, key_type: KeyType, index: u64, public_key: &PublicKey) -> MlDsaKey {
+        assert!(
+            matches!(key_type, KeyType::Generation | KeyType::ViewingAddress),
+            "a {key_type:?} key has no ML-DSA variant"
+        );
+
+        MlDsaKey::new(known_key(&self.encoding(), key_type, index), public_key)
     }
 
     /// The encoding of the entropy, from which the formulas derive keys.
@@ -498,7 +529,44 @@ impl SeedManager {
     }
 }
 
-/// `H(e ‖ flag ‖ index)`, the key seed of a generation or a symmetric key.
+/// `H(encode(m) ‖ flag ‖ index)` with the master key `m = H(e ‖ flag)`, the
+/// key seed of an elliptic-curve hybrid or a viewing key.
+fn key_seed_via_master(entropy: &[BFieldElement], flag: BFieldElement, index: u64) -> Digest {
+    let master = Tip5::hash_varlen(&[entropy, &[flag]].concat());
+    key_seed(&master.encode(), flag, index)
+}
+
+/// The key of type `key_type` at `index`, which `neptune-core` knows, derived
+/// from the entropy encoded as `entropy` by `WalletEntropy`'s formulas.
+///
+/// # Panics
+///
+/// Panics if `neptune-core` does not know `key_type`.
+fn known_key(entropy: &[BFieldElement], key_type: KeyType, index: u64) -> SpendingKey {
+    match key_type {
+        KeyType::Generation => {
+            GenerationSpendingKey::derive_from_seed(key_seed(entropy, GENERATION_FLAG, index))
+                .into()
+        }
+        KeyType::Symmetric => {
+            SymmetricKey::from_seed(key_seed(entropy, SYMMETRIC_KEY_FLAG, index)).into()
+        }
+        KeyType::EcHybrid => EcHybridKey::from_seed(key_seed_via_master(
+            entropy,
+            ELLIPTIC_CURVE_HYBRID_ADDRESS_FLAG,
+            index,
+        ))
+        .into(),
+        KeyType::ViewingAddress => {
+            ViewingAddressKey::from_seed(key_seed_via_master(entropy, VIEWING_ADDRESS_FLAG, index))
+                .into()
+        }
+        other => panic!("the seed manager has no formula for key type {other:?}"),
+    }
+}
+
+/// `H(e ‖ flag ‖ index)`, the key seed of a receiving-address or a symmetric
+/// key.
 fn key_seed(entropy: &[BFieldElement], flag: BFieldElement, index: u64) -> Digest {
     Tip5::hash_varlen(&[entropy, &[flag, BFieldElement::new(index)]].concat())
 }
@@ -675,14 +743,6 @@ pub fn read_key_file(path: &Path, passphrase: &str) -> Result<StoredNode, KeyErr
 
 #[cfg(test)]
 mod tests {
-    use neptune_wallet::address::elliptic_curve_hybrid::EcHybridKey;
-    use neptune_wallet::address::elliptic_curve_hybrid::ELLIPTIC_CURVE_HYBRID_ADDRESS_FLAG;
-    use neptune_wallet::address::generation_address::GenerationSpendingKey;
-    use neptune_wallet::address::generation_address::GENERATION_FLAG;
-    use neptune_wallet::address::symmetric_key::SymmetricKey;
-    use neptune_wallet::address::symmetric_key::SYMMETRIC_KEY_FLAG;
-    use neptune_wallet::address::viewing_address::ViewingAddressKey;
-    use neptune_wallet::address::viewing_address::VIEWING_ADDRESS_FLAG;
     use neptune_wallet::wallet_file::WalletFile;
     use proptest::prelude::*;
     use proptest_arbitrary_interop::arb;
@@ -723,40 +783,6 @@ mod tests {
             .unwrap()
             .viewing_entropy();
         SeedManager::viewing(entropy)
-    }
-
-    /// `H(encode(m) ‖ flag ‖ index)` with the master key `m = H(e ‖ flag)`, the
-    /// key seed of an elliptic-curve hybrid or a viewing key.
-    fn key_seed_via_master(entropy: &[BFieldElement], flag: BFieldElement, index: u64) -> Digest {
-        let master = Tip5::hash_varlen(&[entropy, &[flag]].concat());
-        key_seed(&master.encode(), flag, index)
-    }
-
-    /// The key of type `key_type` at `index`, which `neptune-core` knows, derived
-    /// from the entropy encoded as `entropy` by `WalletEntropy`'s formulas.
-    fn known_key(entropy: &[BFieldElement], key_type: KeyType, index: u64) -> SpendingKey {
-        match key_type {
-            KeyType::Generation => {
-                GenerationSpendingKey::derive_from_seed(key_seed(entropy, GENERATION_FLAG, index))
-                    .into()
-            }
-            KeyType::Symmetric => {
-                SymmetricKey::from_seed(key_seed(entropy, SYMMETRIC_KEY_FLAG, index)).into()
-            }
-            KeyType::EcHybrid => EcHybridKey::from_seed(key_seed_via_master(
-                entropy,
-                ELLIPTIC_CURVE_HYBRID_ADDRESS_FLAG,
-                index,
-            ))
-            .into(),
-            KeyType::ViewingAddress => ViewingAddressKey::from_seed(key_seed_via_master(
-                entropy,
-                VIEWING_ADDRESS_FLAG,
-                index,
-            ))
-            .into(),
-            other => panic!("the seed manager has no formula for key type {other:?}"),
-        }
     }
 
     /// The bytes that the Base58Check string `encoded` encodes, after

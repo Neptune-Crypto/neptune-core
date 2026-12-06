@@ -1,3 +1,4 @@
 //! The defi wallet, `neptune-defi-wallet`, as `wallet-design.md` describes it.
 
 pub mod keys;
+pub mod signing;

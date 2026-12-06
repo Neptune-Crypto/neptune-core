@@ -1,8 +1,8 @@
 # The defi wallet, `neptune-defi-wallet`
 
-Status: steps 1 and 2 of the implementation plan (§8) are implemented, in
-`neptune-wallet` and `neptune-defi/src/wallet/keys.rs`.
-Last updated: 2026-12-03.
+Status: steps 1 to 3 of the implementation plan (§8) are implemented, in
+`neptune-wallet` and `neptune-defi/src/wallet/`.
+Last updated: 2026-12-06.
 
 ---
 
@@ -110,7 +110,7 @@ as a sequence of base-field elements, and `flag_t` for the flag of key type
 (`GenerationSpendingKey::derive_from_seed`, `SymmetricKey::from_seed`,
 `EcHybridKey::from_seed`, `ViewingAddressKey::from_seed`) from the *key seed*
 
-- `H(e ‖ flag_t ‖ i)` for generation and symmetric keys;
+- `H(e ‖ flag_t ‖ i)` for receiving-address and symmetric keys;
 - `H(encode(m_t) ‖ flag_t ‖ i)` with the master key `m_t = H(e ‖ flag_t)` for
   elliptic-curve hybrid and viewing keys.
 
@@ -129,15 +129,15 @@ of entropy. `neptune-core` uses 192 bits because its secret is an
 `u64`s, the phrase's *limbs*, and reduces each modulo `p = 2^64 − 2^32 + 1`.
 The result is the `SecretKeyMaterial` of a `WalletEntropy`
 (`neptune-wallet/src/wallet_entropy.rs`). The key types of the built-in wallet
-are generation, symmetric, elliptic-curve hybrid and viewing keys. No
+are receiving-address, symmetric, elliptic-curve hybrid and viewing keys. No
 passphrase enters, and no BIP-32 or SLIP-44 derivation.
 
 For these key types the seed manager calls `WalletEntropy`'s own functions, so
 compatibility holds by construction and not by a second implementation. For the
 others it applies the formulas above to the `SecretKeyMaterial`'s encoding.
 
-Generation key 0 receives `neptune-core`'s composer and guesser rewards, which
-is why §3.1 recovers those rewards for an 18-word phrase only.
+Receiving-address key 0 receives `neptune-core`'s composer and guesser
+rewards, which is why §3.1 recovers those rewards for an 18-word phrase only.
 
 **An 18-word phrase takes no passphrase,** as in `neptune-core`, so that it
 alone restores everything.
@@ -233,15 +233,18 @@ that deep is open (§9).
 **The seed manager derives no key that authorizes spending.** From the viewing
 entropy it derives, by the formulas of §2, what receiving and recognizing UTXOs
 takes: notification keys, receiver preimages and receiver identifiers. A
-24-word account has generation and viewing-address keys in their *ML-DSA
-variant* only. The variant of a key is derived as the key is, except that its
-lock script is the *ML-DSA-44 lock script* of the signing key at the same
-index. That lock script takes the transaction kernel's MAST hash as public
-input and an ML-DSA-44 signature on it, with the public key, as secret input;
-its program holds the Tip5 hash of the public key, and it halts if and only if
-the public key has that hash and the signature verifies. Its proof shows that
-a valid signature exists, and reveals neither the signature nor the public
-key. An implementation of ML-DSA-44 verification in Triton assembly exists.
+24-word account has receiving-address and viewing-address keys in their
+*ML-DSA variant* only. The variant of a key is derived as the key is, except
+that its lock script is the *ML-DSA-44 lock script* of the signing key at the
+same index. That lock script takes the transaction kernel's MAST hash as public
+input and an ML-DSA-44 signature on it, with the public key, as secret input.
+The signed message is the MAST hash's five elements in order, each as eight
+little-endian bytes, and the context string is empty. The program holds the
+digest of the public key's expansion, as tasm-lib's ML-DSA-44 verification
+defines it, and halts if and only if the public key has that digest and the
+signature verifies. Its proof shows that a valid signature exists, and reveals
+neither the signature nor the public key. Measured, the lock script is 971,574
+cycles and a program of 140,300 words, at padded height 2^20.
 The unlock-key preimage that the variant's constructor still computes
 authorizes nothing, since the variant's lock script does not ask for it. So the
 viewing entropy receives and recognizes UTXOs, and only a signing key spends
@@ -309,9 +312,21 @@ phrase comes from the user.
 
 ### 2.3 Which keys it hands out
 
-The wallet hands out generation addresses to receive payments from others, and
+The wallet hands out receiving addresses to receive payments from others, and
 pays change to viewing-address keys, as `neptune-core` does; it never hands out
 a symmetric key. For a 24-word phrase these are the ML-DSA variants (§2.2).
+
+**Only `neptune-defi` knows an ML-DSA receiving address,** the address of a
+receiving-address key's ML-DSA variant. An address carries the post-image of
+its hash lock, and a sender builds the lock script from it, so an address that
+asks for the ML-DSA-44 lock script must carry the key's digest and say that it
+is the variant. The ML-DSA receiving address is defined in `neptune-defi`, and
+`neptune-wallet`'s address types are not changed. A sender pays to it as to
+the key's receiving address, with the variant's lock script hash. Until other
+wallets know the format, they cannot pay a 24-word account. It leaves out the
+post-image of the key's hash lock, which no lock script reads. A
+viewing-address key's variant has no address: the wallet pays change to it
+and hands it out to no one.
 
 With an 18-word phrase these are `neptune-core`'s keys too, and each wallet
 advances its own index, so the two wallets can hand out the same address. A
@@ -667,7 +682,7 @@ The methods are `balance`, `receive`, `send`, `consolidate`, `history`,
 `send` and `consolidate` take an optional fee, which overrides the default fee
 (§5.1). Depositing into a vault and withdrawing from one are `neptune-sofun`'s
 operations (§4.1), not the wallet's; how a graphical wallet reaches a contract's
-operations is open (§9). `receive` hands out the next unused generation address,
+operations is open (§9). `receive` hands out the next unused receiving address,
 the key type for payments from others. The daemon itself takes
 `--guesser-fraction`, the fraction of a composed block's reward that the user's
 composer gave the guesser, for recovering composer rewards (§3.1).
@@ -745,14 +760,15 @@ Each phase ends with its tests passing and is committed separately.
      byte or salt was altered;
    - account `a` derived from the stored node `m/44'/C'` equals account `a`
      derived from the phrase, for `a` = 0 and 1.
-3. **Signing keys.** ML-DSA-44 key generation from `ξ` and signing, by FIPS
-   204, and the ML-DSA-44 lock script from the existing implementation in
-   Triton assembly; the ML-DSA variants of generation and viewing-address keys
-   (§2.2). Tests: key generation and signing match FIPS 204's published test
+3. **Signing keys.** ML-DSA-44 `KeyGen` from `ξ` and signing, by FIPS 204,
+   and the ML-DSA-44 lock script from the existing implementation in Triton
+   assembly; the ML-DSA variants of receiving-address and viewing-address
+   keys (§2.2). Tests: `KeyGen` and signing match FIPS 204's published test
    vectors; a transaction spending a UTXO under an ML-DSA variant validates as
    a primitive witness, and fails with a signature on another kernel or under
-   another key; the variant's address differs from the plain key's only in
-   the lock script; the lock script's cost, measured.
+   another key; a variant differs from the plain key only in the lock script;
+   an ML-DSA receiving address pays the key under that lock script; the lock
+   script's cost, measured.
 4. **Scanner.** First, `ObservedBlock` gains the height, `was_guessed_by`
    and the guesser's outputs with their leaf indices; test: on a RegTest
    block, they equal the block's own. Then, given a block update and the seed
@@ -814,8 +830,10 @@ Each phase ends with its tests passing and is committed separately.
 - Whether importing `incoming_randomness.dat` is enough, or whether the wallet
   should read `neptune-core`'s wallet database for UTXOs notified off-chain.
 - What the ML-DSA-44 lock script (§2.2) does to a proof collection's proving
-  time and memory. Verification takes about 971,000 cycles by tasm-lib's
-  benchmark, which puts the lock script at padded height 2^20.
+  time and memory. It is 971,574 cycles at padded height 2^20.
+- How an ML-DSA receiving address (§2.3) is encoded as a string. Its
+  human-readable part is `nmdga` with the network's character appended, as
+  `neptune-wallet` appends it to `nolga`; the payload is open.
 - The interface between the wallet and a hardware wallet: how the hardware
   wallet hands over the viewing node, public keys and hash-lock images, signs a
   kernel MAST hash and reveals a hash-lock secret, over which transport, and
