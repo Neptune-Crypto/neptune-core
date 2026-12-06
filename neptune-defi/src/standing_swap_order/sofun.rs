@@ -14,7 +14,9 @@ use neptune_consensus::type_scripts::time_lock::TimeLock;
 use neptune_primitives::timestamp::Timestamp;
 use num_traits::CheckedAdd;
 use tasm_lib::prelude::Digest;
+use tasm_lib::prelude::Tip5;
 use tasm_lib::triton_vm::prelude::BFieldCodec;
+use tasm_lib::triton_vm::prelude::BFieldElement;
 
 use super::order_book::Order;
 use super::order_book::OrderBook;
@@ -41,6 +43,38 @@ pub const NUM_GRID_POINTS: u32 = 26;
 /// `D_0 + k * G` is the same number in `u64` as it is in the field, and a
 /// release date is never a wrapped-around one.
 const RELEASE_DATE_BOUND: u64 = 1 << 63;
+
+/// The domain separator of an order's cancel secret, the ASCII bytes of
+/// `cancel` read as a big-endian integer.
+const CANCEL_SECRET_DOMAIN: u64 = 0x63616e63656c;
+
+/// The cancel secret of the order whose order key is `order_key`, for an
+/// 18-word phrase: the 32 bytes of the first four elements of
+/// `H(order_key ‖ CANCEL_SECRET_DOMAIN)`, each element as eight little-endian
+/// bytes, where `H` is `Tip5::hash_varlen`.
+///
+/// The order's cancel post-image and its reward's lock script are the
+/// [`Sha3HashLock`] on this secret. For a 24-word phrase the hardware wallet
+/// holds the secret, and the post-image follows from the SHA3-256 image it
+/// hands out, by [`Sha3HashLock::from_image`].
+///
+/// [`Sha3HashLock`]: super::sso_lock_script::Sha3HashLock
+/// [`Sha3HashLock::from_image`]: super::sso_lock_script::Sha3HashLock::from_image
+pub fn cancel_secret(order_key: Digest) -> [u8; 32] {
+    let input = [
+        order_key.values().to_vec(),
+        vec![BFieldElement::new(CANCEL_SECRET_DOMAIN)],
+    ]
+    .concat();
+    let elements = Tip5::hash_varlen(&input).values();
+
+    let mut secret = [0; 32];
+    for (bytes, element) in secret.as_chunks_mut::<8>().0.iter_mut().zip(elements) {
+        *bytes = element.value().to_le_bytes();
+    }
+
+    secret
+}
 
 /// Why a [`SofunBody`] is not a valid SOFuN order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,8 +216,8 @@ impl StandingSwapOrder<Sofun> {
             .collect()
     }
 
-    /// The order's lock script: cancelled by the proposer's preimage, filled by
-    /// any transaction paying one of [`Self::rewards`].
+    /// The order's lock script: cancelled by the proposer's cancel secret,
+    /// filled by any transaction paying one of [`Self::rewards`].
     ///
     /// The grid is a rule for constructing the admissible set, and this is
     /// where the rule is applied. Everything below this point is the general
@@ -394,7 +428,6 @@ impl<'a> arbitrary::Arbitrary<'a> for StandingSwapOrder<Sofun> {
 
 #[cfg(test)]
 mod tests {
-    use tasm_lib::triton_vm::prelude::BFieldElement;
 
     use std::collections::HashMap;
     use std::collections::HashSet;
@@ -420,6 +453,7 @@ mod tests {
     use crate::standing_swap_order::order_book::OrderId;
     use crate::standing_swap_order::sso_lock_script::tests::public_input;
     use crate::standing_swap_order::sso_lock_script::tests::with_outputs;
+    use crate::standing_swap_order::sso_lock_script::Sha3HashLock;
     use crate::standing_swap_order::v1::StandingSwapOrderV1;
     use crate::standing_swap_order::AssetPair;
     use crate::standing_swap_order::UnrecognizedOrder;
@@ -589,6 +623,44 @@ mod tests {
     ) {
         let body = SofunBody { padding, ..body };
         assert!(StandingSwapOrder::<Sofun>::try_from(body).is_err());
+    }
+
+    /// One secret opens both the order's cancel path and the reward's lock,
+    /// and its bytes are the hash's elements in little-endian order.
+    #[proptest(cases = 5)]
+    fn the_cancel_secret_opens_the_cancel_path_and_the_reward(
+        #[strategy(arb())] order: StandingSwapOrder<Sofun>,
+        #[strategy(arb())] order_key: Digest,
+        #[strategy(arb())] kernel: TransactionKernel,
+    ) {
+        let secret = cancel_secret(order_key);
+        let hash = Tip5::hash_varlen(
+            &[
+                order_key.values().to_vec(),
+                vec![BFieldElement::new(CANCEL_SECRET_DOMAIN)],
+            ]
+            .concat(),
+        );
+        prop_assert_eq!(&hash.values()[0].value().to_le_bytes()[..], &secret[..8]);
+        prop_assert_eq!(&hash.values()[3].value().to_le_bytes()[..], &secret[24..]);
+
+        let reward_lock = Sha3HashLock::from_secret(&secret);
+        let order = StandingSwapOrder::<Sofun>::new(
+            order.offered_amount,
+            order.params,
+            order.seed,
+            reward_lock.post_image,
+            reward_lock.lock_script().hash(),
+            order.reward_receiver_digest,
+        )
+        .unwrap();
+
+        let public_input = public_input(&kernel);
+        prop_assert!(order
+            .lock_script()
+            .cancel(&secret)
+            .halts_gracefully(public_input.clone()));
+        prop_assert!(reward_lock.unlock(&secret).halts_gracefully(public_input));
     }
 
     #[proptest]
