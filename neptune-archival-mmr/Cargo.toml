@@ -18,7 +18,7 @@ test-helpers = []
 [dependencies]
 neptune-database = { version = "0.20.1", path = "../neptune-database" }
 itertools = "0.14"
-tasm-lib = "9.0.0"
+tasm-lib = "9.1.1"
 
 [dev-dependencies]
 futures = "0.3"

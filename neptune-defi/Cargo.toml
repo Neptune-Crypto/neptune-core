@@ -35,7 +35,7 @@ required-features = ["test-stand-in"]
 [dependencies]
 arbitrary = { version = "1.4.1", features = ["derive"], optional = true }
 aes-gcm = "0.10"
-tasm-lib = "9.0.0"
+tasm-lib = "9.1.1"
 
 neptune-consensus = { version = "0.20.1", path = "../neptune-consensus" }
 neptune-mutator-set = { version = "0.20.1", path = "../neptune-mutator-set" }
