@@ -356,7 +356,7 @@ impl SpendingKey {
             })
             // ... that are of this key's type, can be decrypted, and whose
             // UTXO this key can spend
-            .filter_map(|pa| self.incoming_utxo_from_announcement(pa))
+            .filter_map(|pa| self.incoming_utxo_from_announcement(pa, self.lock_script_hash()))
             .collect()
     }
 
@@ -375,13 +375,38 @@ impl SpendingKey {
         announcements: &[Announcement],
         keys: impl IntoIterator<Item = SpendingKey>,
     ) -> Vec<IncomingUtxo> {
+        let keys = keys.into_iter().map(|key| {
+            let lock_script_hash = key.lock_script_hash();
+            (key, lock_script_hash, ())
+        });
+
+        Self::scan_announcements_for_locked_keys(announcements, keys)
+            .into_iter()
+            .map(|((), incoming_utxo)| incoming_utxo)
+            .collect()
+    }
+
+    /// Scan a transaction's announcements for UTXOs decryptable by any of the
+    /// given keys and locked by the lock script hash given with that key, each
+    /// with the tag given with the key.
+    ///
+    /// A key's lock script hash is its own for a key that spends with its own
+    /// lock script, and another's for a key whose UTXOs another lock script
+    /// guards. Like [`Self::scan_announcements_for_keys`], this runs in
+    /// `O(keys + announcements)` and does not verify that the announced UTXOs
+    /// are outputs of the transaction.
+    pub fn scan_announcements_for_locked_keys<T: Clone>(
+        announcements: &[Announcement],
+        keys: impl IntoIterator<Item = (SpendingKey, Digest, T)>,
+    ) -> Vec<(T, IncomingUtxo)> {
         // Index the keys by receiver identifier. A single identifier mapping to
         // more than one key is astronomically unlikely but handled for
         // correctness.
-        let mut keys_by_receiver_id: HashMap<BFieldElement, Vec<SpendingKey>> = HashMap::new();
+        let mut keys_by_receiver_id: HashMap<BFieldElement, Vec<(SpendingKey, Digest, T)>> =
+            HashMap::new();
         for key in keys {
             keys_by_receiver_id
-                .entry(key.receiver_identifier())
+                .entry(key.0.receiver_identifier())
                 .or_default()
                 .push(key);
         }
@@ -396,9 +421,11 @@ impl SpendingKey {
             let Some(candidate_keys) = keys_by_receiver_id.get(&receiver_identifier) else {
                 continue;
             };
-            for key in candidate_keys {
-                if let Some(incoming_utxo) = key.incoming_utxo_from_announcement(announcement) {
-                    incoming_utxos.push(incoming_utxo);
+            for (key, lock_script_hash, tag) in candidate_keys {
+                if let Some(incoming_utxo) =
+                    key.incoming_utxo_from_announcement(announcement, *lock_script_hash)
+                {
+                    incoming_utxos.push((tag.clone(), incoming_utxo));
                     // An announcement encrypts a UTXO to a single key.
                     break;
                 }
@@ -409,7 +436,7 @@ impl SpendingKey {
     }
 
     /// Decrypt a single announcement with this key, if it is of this key's type
-    /// and decryptable.
+    /// and decryptable, and its UTXO is locked by `lock_script_hash`.
     ///
     /// The caller is responsible for verifying that the announced UTXO is
     /// actually present in the handled transaction.
@@ -417,14 +444,18 @@ impl SpendingKey {
     /// The caller is responsible for having matched the announcement's receiver
     /// identifier to this key (see [`Self::scan_announcements_for_keys`]); this
     /// method only checks the key-type flag and attempts decryption.
-    fn incoming_utxo_from_announcement(&self, announcement: &Announcement) -> Option<IncomingUtxo> {
+    fn incoming_utxo_from_announcement(
+        &self,
+        announcement: &Announcement,
+        lock_script_hash: Digest,
+    ) -> Option<IncomingUtxo> {
         if !self.matches_announcement_key_type(announcement) {
             return None;
         }
         let ciphertext = self.ok_warn(common::ciphertext_from_announcement(announcement))?;
         let (utxo, sender_randomness) = self.ok_warn(self.decrypt(&ciphertext))?;
 
-        if utxo.lock_script_hash() != self.lock_script_hash() {
+        if utxo.lock_script_hash() != lock_script_hash {
             return None;
         }
 

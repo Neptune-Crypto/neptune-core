@@ -1,10 +1,13 @@
 //! Finding the wallet's UTXOs, and their spends, in the blocks the driver
 //! applies.
 //!
-//! The scanner finds what `neptune-core`'s wallet finds when it recovers from
-//! a phrase: UTXOs announced to its keys, the guesser's UTXOs of blocks one of
-//! its keys guessed, and, given the guesser fraction, the composer's UTXOs of
-//! blocks it composed. It calls `neptune-wallet`'s scanning functions, which
+//! For an 18-word phrase, the scanner finds what `neptune-core`'s wallet finds
+//! when it recovers from the phrase: UTXOs announced to its keys, the
+//! guesser's UTXOs of blocks one of its keys guessed, and, given the guesser
+//! fraction, the composer's UTXOs of blocks it composed. For an account of a
+//! 24-word phrase, it finds the UTXOs announced to the ML-DSA variants of its
+//! receiving-address and viewing-address keys, locked by their signing keys'
+//! lock scripts. It calls `neptune-wallet`'s scanning functions, which
 //! `neptune-core`'s wallet calls too.
 
 use std::collections::HashMap;
@@ -16,19 +19,28 @@ use neptune_wallet::address::KeyType;
 use neptune_wallet::address::SpendingKey;
 use neptune_wallet::incoming_utxo::IncomingUtxo;
 use neptune_wallet::scan;
+use tasm_lib::prelude::Digest;
 use tasm_lib::prelude::Tip5;
 
 use super::keys::SeedManager;
+use super::signing::PublicKey;
 use crate::chain::ObservedBlock;
 
-/// The key types whose keys the scanner derives, those `neptune-core`'s
-/// wallet scans with.
+/// The key types whose keys the scanner derives for an 18-word phrase, those
+/// `neptune-core`'s wallet scans with.
 const KEY_TYPES: [KeyType; 4] = [
     KeyType::Generation,
     KeyType::Symmetric,
     KeyType::EcHybrid,
     KeyType::ViewingAddress,
 ];
+
+/// The key types whose ML-DSA variants the scanner derives for an account of
+/// a 24-word phrase, the only ones such an account has.
+const ML_DSA_KEY_TYPES: [KeyType; 2] = [KeyType::Generation, KeyType::ViewingAddress];
+
+/// The public key of an account's signing key at an index.
+pub type PublicKeys = Box<dyn Fn(u64) -> PublicKey + Send + Sync>;
 
 /// A UTXO of the wallet's, and the AOCL leaf it became.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -65,35 +77,85 @@ pub struct ScannedBlock {
 /// Of every key type it scans with the keys up to the highest index at which
 /// a UTXO was found, and `num_future_keys` more, as `neptune-core`'s recovery
 /// does.
-#[derive(Debug)]
 pub struct Scanner {
     seed_manager: SeedManager,
     num_future_keys: u64,
     guesser_fraction: Option<f64>,
 
+    /// For an account of a 24-word phrase, the public keys of its signing
+    /// keys; the key at an index is the ML-DSA variant under the signing key
+    /// at that index.
+    public_keys: Option<PublicKeys>,
+
     /// Per key type, the number of indices at which a UTXO may have been
     /// found: one more than the highest such index, or 0.
     used: HashMap<KeyType, u64>,
 
-    /// The keys derived so far, with their types and indices.
-    keys: Vec<(KeyType, u64, SpendingKey)>,
+    /// The keys derived so far, with their types and indices, each with the
+    /// lock script hash of the UTXOs it receives.
+    keys: Vec<(KeyType, u64, SpendingKey, Digest)>,
+
+    /// The lock script hash of the signing key at each index, for an account
+    /// of a 24-word phrase. Hashing the program is the costly part of
+    /// deriving a key, and the receiving-address and viewing-address keys at
+    /// an index share it.
+    lock_script_hashes: HashMap<u64, Digest>,
+}
+
+impl std::fmt::Debug for Scanner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Scanner")
+            .field("num_future_keys", &self.num_future_keys)
+            .field("guesser_fraction", &self.guesser_fraction)
+            .field("ml_dsa", &self.public_keys.is_some())
+            .field("used", &self.used)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Scanner {
-    /// A scanner of the keys of `seed_manager`, which looks `num_future_keys`
-    /// indices ahead and, if `guesser_fraction` is given, finds the composer's
-    /// UTXOs of the blocks composed with that fraction.
+    /// A scanner of the keys of `seed_manager`, those of an 18-word phrase,
+    /// which looks `num_future_keys` indices ahead and, if `guesser_fraction`
+    /// is given, finds the composer's UTXOs of the blocks composed with that
+    /// fraction.
     pub fn new(
         seed_manager: SeedManager,
         num_future_keys: u64,
         guesser_fraction: Option<f64>,
     ) -> Self {
+        Self::with_public_keys(seed_manager, num_future_keys, guesser_fraction, None)
+    }
+
+    /// A scanner of the ML-DSA variants of the keys of `seed_manager`, those
+    /// of an account of a 24-word phrase, under the signing keys whose public
+    /// keys `public_keys` gives, which looks `num_future_keys` indices ahead.
+    ///
+    /// Such an account composes no block, so the scanner looks for no
+    /// composer's UTXOs. It looks for no guesser's either: a guesser names
+    /// the lock script hash of its reward in the block, and a node is told
+    /// whom to reward by an address of its own kind, which a variant has not.
+    pub fn ml_dsa(
+        seed_manager: SeedManager,
+        public_keys: PublicKeys,
+        num_future_keys: u64,
+    ) -> Self {
+        Self::with_public_keys(seed_manager, num_future_keys, None, Some(public_keys))
+    }
+
+    fn with_public_keys(
+        seed_manager: SeedManager,
+        num_future_keys: u64,
+        guesser_fraction: Option<f64>,
+        public_keys: Option<PublicKeys>,
+    ) -> Self {
         let mut scanner = Self {
             seed_manager,
             num_future_keys,
             guesser_fraction,
+            public_keys,
             used: HashMap::new(),
             keys: vec![],
+            lock_script_hashes: HashMap::new(),
         };
         scanner.derive_keys();
         scanner
@@ -101,19 +163,42 @@ impl Scanner {
 
     /// Derive the keys that come into the window.
     fn derive_keys(&mut self) {
-        for key_type in KEY_TYPES {
+        let key_types: &[KeyType] = match self.public_keys {
+            Some(_) => &ML_DSA_KEY_TYPES,
+            None => &KEY_TYPES,
+        };
+        for &key_type in key_types {
             let end = self.used.get(&key_type).copied().unwrap_or(0) + self.num_future_keys;
             let start = self
                 .keys
                 .iter()
-                .filter(|(derived_type, _, _)| *derived_type == key_type)
+                .filter(|(derived_type, ..)| *derived_type == key_type)
                 .count() as u64;
             for index in start..end {
-                if let Some(key) = self.seed_manager.spending_key(key_type, index) {
-                    self.keys.push((key_type, index, key));
+                if let Some((key, lock_script_hash)) = self.key(key_type, index) {
+                    self.keys.push((key_type, index, key, lock_script_hash));
                 }
             }
         }
+    }
+
+    /// The key of type `key_type` at `index`, and the lock script hash of the
+    /// UTXOs it receives.
+    fn key(&mut self, key_type: KeyType, index: u64) -> Option<(SpendingKey, Digest)> {
+        let Some(public_keys) = &self.public_keys else {
+            let key = self.seed_manager.spending_key(key_type, index)?;
+            let lock_script_hash = key.lock_script_hash();
+            return Some((key, lock_script_hash));
+        };
+
+        let public_key = public_keys(index);
+        let variant = self.seed_manager.ml_dsa_key(key_type, index, &public_key);
+        let lock_script_hash = *self
+            .lock_script_hashes
+            .entry(index)
+            .or_insert_with(|| variant.lock().lock_script().hash());
+
+        Some((variant.key().clone(), lock_script_hash))
     }
 
     /// The wallet's UTXOs that `block` creates, and those among `tracked`
@@ -125,7 +210,7 @@ impl Scanner {
         block: &ObservedBlock,
         tracked: &HashSet<AbsoluteIndexSet>,
     ) -> ScannedBlock {
-        let announced = scan::utxos_announced_to_indexed_keys(
+        let announced = scan::utxos_announced_to_locked_keys(
             &block.announcements,
             &block.outputs,
             self.keys.iter().cloned(),
@@ -134,11 +219,16 @@ impl Scanner {
             let used = self.used.entry(*key_type).or_default();
             *used = (*used).max(index + 1);
         }
+        let guessing_keys = self
+            .keys
+            .iter()
+            .filter(|_| self.public_keys.is_none())
+            .map(|(_, _, key, _)| key.clone());
         let guessed = scan::guesser_fee_utxos(
             &block.guesser_receiver_data,
             block.id.hash,
             block.guesser_utxos.clone(),
-            self.keys.iter().map(|(_, _, key)| key.clone()),
+            guessing_keys,
         );
         let composed = self
             .guesser_fraction
@@ -193,5 +283,149 @@ impl Scanner {
             .collect();
 
         ScannedBlock { found, spent }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use neptune_consensus::block::guesser_receiver_data::GuesserReceiverData;
+    use neptune_consensus::transaction::announcement::Announcement;
+    use neptune_consensus::transaction::utxo::Utxo;
+    use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
+    use neptune_mutator_set::commit;
+    use neptune_primitives::block_height::BlockHeight;
+    use neptune_primitives::timestamp::Timestamp;
+    use neptune_wallet::utxo_notification::UtxoNotificationPayload;
+
+    use super::*;
+    use crate::chain::BlockId;
+    use crate::wallet::keys::Phrase;
+
+    const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon \
+        abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
+        abandon abandon abandon abandon abandon art";
+
+    /// The seed manager of account 0 of the phrase, and the public keys of its
+    /// signing keys.
+    fn account() -> (SeedManager, PublicKeys) {
+        let node = Phrase::parse(PHRASE).unwrap().coin_type_node("").unwrap();
+        let entropy = node.viewing_node(0).unwrap().viewing_entropy();
+        let public_keys: PublicKeys = Box::new(move |index| {
+            node.signing_key(0, index.try_into().unwrap())
+                .unwrap()
+                .public_key()
+        });
+
+        (SeedManager::viewing(entropy), public_keys)
+    }
+
+    /// A UTXO paid to the key of type `key_type` at `index`, announced to it,
+    /// and locked by its ML-DSA variant's lock script if `variant`, and by
+    /// the key's own hash lock otherwise.
+    fn pay(key_type: KeyType, index: u64, variant: bool) -> (AdditionRecord, Announcement) {
+        let (seed_manager, public_keys) = account();
+        let ml_dsa_key = seed_manager.ml_dsa_key(key_type, index, &public_keys(index));
+        let lock_script_hash = if variant {
+            ml_dsa_key.lock().lock_script().hash()
+        } else {
+            ml_dsa_key.key().lock_script_hash()
+        };
+        let utxo = Utxo::new_native_currency(lock_script_hash, NativeCurrencyAmount::coins(1));
+        let payload = UtxoNotificationPayload::new(utxo.clone(), rand::random());
+        let address = ml_dsa_key.key().to_address();
+
+        (
+            commit(
+                Tip5::hash(&utxo),
+                payload.sender_randomness,
+                address.privacy_digest(),
+            ),
+            address.generate_announcement(payload),
+        )
+    }
+
+    /// The block at `height` with these outputs, the first of them leaf
+    /// `first_leaf_index`, announcements and spends, and no guesser reward.
+    fn block(
+        height: u64,
+        first_leaf_index: u64,
+        payments: Vec<(AdditionRecord, Announcement)>,
+        spent: Vec<AbsoluteIndexSet>,
+    ) -> ObservedBlock {
+        let (outputs, announcements) = payments.into_iter().unzip();
+        ObservedBlock {
+            id: BlockId {
+                height: BlockHeight::new(height.into()),
+                hash: rand::random(),
+            },
+            parent: rand::random(),
+            timestamp: Timestamp::default(),
+            first_leaf_index,
+            announcements,
+            outputs,
+            spent,
+            guesser_receiver_data: GuesserReceiverData {
+                receiver_digest: Digest::default(),
+                lock_script_hash: Digest::default(),
+            },
+            guesser_utxos: vec![],
+        }
+    }
+
+    /// An account of a 24-word phrase finds the UTXOs paid to the ML-DSA
+    /// variants of its receiving-address and viewing-address keys, at their
+    /// leafs, and not one locked by a key's own hash lock, which its keys
+    /// cannot spend; it widens its window as it finds UTXOs; and it notices
+    /// the spend of a UTXO it tracks.
+    #[test]
+    fn a_24_word_account_finds_the_utxos_of_its_ml_dsa_variants() {
+        let (seed_manager, public_keys) = account();
+        let mut scanner = Scanner::ml_dsa(seed_manager, public_keys, 3);
+
+        let receiving = pay(KeyType::Generation, 2, true);
+        let viewing = pay(KeyType::ViewingAddress, 0, true);
+        let own_lock = pay(KeyType::Generation, 1, false);
+        let beyond_window = pay(KeyType::Generation, 5, true);
+        let first = block(
+            1,
+            10,
+            vec![receiving.clone(), own_lock, viewing.clone(), beyond_window],
+            vec![],
+        );
+        let scanned = scanner.scan(&first, &HashSet::new());
+        let found: Vec<_> = scanned
+            .found
+            .iter()
+            .map(|found| (found.aocl_leaf_index, found.incoming.addition_record()))
+            .collect();
+        assert_eq!(vec![(10, receiving.0), (12, viewing.0)], found);
+        assert!(scanned.spent.is_empty());
+
+        // Index 2 was used, so index 5 is now within 3 of it, and index 9 is
+        // not.
+        let tracked: HashSet<_> = scanned
+            .found
+            .iter()
+            .map(FoundUtxo::absolute_index_set)
+            .collect();
+        let spent = scanned.found[0].absolute_index_set();
+        let within_window = pay(KeyType::Generation, 5, true);
+        let second = block(
+            2,
+            20,
+            vec![within_window.clone(), pay(KeyType::Generation, 9, true)],
+            vec![
+                AbsoluteIndexSet::compute(rand::random(), rand::random(), rand::random(), 0),
+                spent,
+            ],
+        );
+        let scanned = scanner.scan(&second, &tracked);
+        let found: Vec<_> = scanned
+            .found
+            .iter()
+            .map(|found| (found.aocl_leaf_index, found.incoming.addition_record()))
+            .collect();
+        assert_eq!(vec![(20, within_window.0)], found);
+        assert_eq!(vec![spent], scanned.spent);
     }
 }

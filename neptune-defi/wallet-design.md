@@ -415,11 +415,17 @@ whole block, so that both wallets call them. The guesser fraction is the
 wallet's `--guesser-fraction` option (§6), as it is in `neptune-core`'s
 recovery.
 
-The scanner derives its keys from the seed manager, which gives no spending
-keys for an account of a 24-word phrase. Scanning such an account takes the
-keys' ML-DSA variants, whose lock script hashes come from the signing keys'
-public keys; until the wallet has those, it finds nothing announced to a
-24-word account.
+For an account of a 24-word phrase, the wallet finds the UTXOs announced to
+the ML-DSA variants of its receiving-address and viewing-address keys (§2.2).
+A variant decrypts and recognizes as its key does, but accepts a UTXO only if
+the UTXO is locked by the variant's lock script, the signing key's at the
+same index; a UTXO locked by the key's own hash lock is not the account's,
+since nothing it holds spends it. `neptune-wallet`'s announcement scan takes,
+with each key, the lock script hash it accepts, for that. The signing keys'
+public keys come from the stored node `m/44'/C'` for a phrase typed in, and
+from the hardware wallet otherwise (§9). Such an account composes no block,
+and no node can be told to pay it a guesser's reward, since a node takes an
+address of its own kind, so the wallet looks for neither reward.
 
 This logic lives in `neptune-core`'s `wallet_state.rs`. The library of
 `neptune-defi` depends on no part of the node, so the logic moves to
