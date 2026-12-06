@@ -330,6 +330,16 @@ the format, they cannot pay a 24-word account. A viewing-address key's
 variant has no address: the wallet pays change to it and hands it out to no
 one.
 
+**A lock-script-hash address is a bech32m string.** Its human-readable part
+is `nolsa`, Neptune Oxfoi-lattice lock-script address, with the network's
+character appended as `neptune-wallet` appends it to `nolga`. Its payload is a
+version byte, 0, followed by the receiver identifier, the encryption key, the
+receiver post-image and the lock script hash as bincode serializes them:
+2,169 bytes, about 3,480 characters. Every address has exactly one string. A
+string is refused unless encoding the address it decodes to gives back its
+payload, which refuses trailing bytes and field elements that are not
+reduced: `BFieldElement` deserializes a `u64` and reduces it modulo `p`.
+
 With an 18-word phrase these are `neptune-core`'s keys too, and each wallet
 advances its own index, so the two wallets can hand out the same address. A
 payment to it reaches both wallets, and is spendable by both; what it costs is
@@ -833,11 +843,6 @@ Each phase ends with its tests passing and is committed separately.
   should read `neptune-core`'s wallet database for UTXOs notified off-chain.
 - What the ML-DSA-44 lock script (§2.2) does to a proof collection's proving
   time and memory. It is 971,574 cycles at padded height 2^20.
-- How a lock-script-hash address (§2.3) is encoded as a string. Its
-  human-readable part is `nolsa`, Neptune Oxfoi-lattice lock-script address,
-  with the network's character appended as `neptune-wallet` appends it to
-  `nolga`. Its payload is a receiving address's, with the lock script hash in
-  place of the hash lock's post-image; the serialization is open.
 - The interface between the wallet and a hardware wallet: how the hardware
   wallet hands over the viewing node, public keys and hash-lock images, signs a
   kernel MAST hash and reveals a hash-lock secret, over which transport, and
