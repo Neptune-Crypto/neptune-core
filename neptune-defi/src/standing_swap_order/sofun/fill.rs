@@ -23,7 +23,6 @@ use neptune_wallet::unlocked_utxo::UnlockedUtxo;
 use neptune_wallet::utxo_notification::UtxoNotificationMethod;
 use num_traits::CheckedSub;
 use num_traits::Zero;
-use tasm_lib::prelude::Digest;
 
 use super::super::order_book::Order;
 use super::Sofun;
@@ -147,7 +146,7 @@ pub fn fill_witness(
     let details = TransactionDetails::new(
         UnlockedUtxo::unlock(
             order_utxo.utxo,
-            lock_script.cancel(Digest::default()),
+            lock_script.cancel(&[0; 32]),
             terms.membership_proof.clone(),
         ),
         vec![
@@ -187,6 +186,7 @@ mod tests {
     use neptune_consensus::block::Block;
     use neptune_primitives::block_height::BLOCKS_PER_GENERATION;
     use neptune_wallet::address::generation_address::GenerationReceivingAddress;
+    use tasm_lib::prelude::Digest;
     use tasm_lib::prelude::Tip5;
 
     use super::*;

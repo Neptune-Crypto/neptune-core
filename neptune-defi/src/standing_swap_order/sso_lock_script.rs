@@ -5,23 +5,145 @@ use neptune_consensus::transaction::transaction_kernel::TransactionKernelField;
 use neptune_consensus::transaction::validity::tasm::authenticate_txk_field::AuthenticateTxkField;
 use neptune_mutator_set::addition_record::AdditionRecord;
 use neptune_primitives::mast_hash::MastHash;
+use sha3::Digest as _;
 use tasm_lib::data_type::DataType;
+use tasm_lib::hashing::algebraic_hasher::hash_varlen::HashVarlen;
+use tasm_lib::hashing::keccak::hash::Sha3_256StaticSize;
+use tasm_lib::hashing::keccak::keccak_f1600::KeccakF1600;
+use tasm_lib::hashing::keccak::tables::insert_tables;
+use tasm_lib::hashing::keccak::tables::CheckKeccakTables;
 use tasm_lib::memory::encode_to_memory;
 use tasm_lib::memory::FIRST_NON_DETERMINISTICALLY_INITIALIZED_MEMORY_ADDRESS;
 use tasm_lib::prelude::Digest;
 use tasm_lib::prelude::Library;
 use tasm_lib::triton_vm::prelude::*;
 
+/// The number of bytes of a hash-lock secret, and of its SHA3-256 image.
+const SECRET_LEN: usize = 32;
+
+/// The eight `u32`s of `bytes`, each read little-endian from four consecutive
+/// bytes, as field elements. This is how tasm-lib's SHA3-256 holds a byte
+/// string.
+fn words(bytes: &[u8; SECRET_LEN]) -> Vec<BFieldElement> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&word| BFieldElement::new(u32::from_le_bytes(word).into()))
+        .collect()
+}
+
+/// The SHA3-256 image `c` of a hash-lock secret `s`.
+pub fn sha3_256(secret: &[u8; SECRET_LEN]) -> [u8; SECRET_LEN] {
+    sha3::Sha3_256::digest(secret).into()
+}
+
+/// A lock script that opens if and only if the spender knows a 32-byte secret
+/// `s` with `H(c) = post_image`, where `c = SHA3-256(s)` is read as eight
+/// little-endian `u32`s and `H` is `Tip5::hash_varlen`.
+///
+/// It locks a SOFuN order's reward, and its code is the cancel path of
+/// [`SsoLockScript`], so that one secret opens either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sha3HashLock {
+    pub post_image: Digest,
+}
+
+impl Sha3HashLock {
+    /// The secret does not hash to the post-image.
+    const WRONG_SECRET_ERROR: i128 = 1_000_582;
+
+    /// Where the witness places the secret: in non-deterministic memory, and
+    /// past any encoding of the outputs that [`SsoLockScript`]'s fill path
+    /// places at its start.
+    const SECRET_ADDRESS: BFieldElement = BFieldElement::new(1 << 31);
+
+    /// The hash lock whose secret has SHA3-256 image `image`.
+    pub fn from_image(image: &[u8; SECRET_LEN]) -> Self {
+        Self {
+            post_image: Tip5::hash_varlen(&words(image)),
+        }
+    }
+
+    /// The hash lock whose secret is `secret`.
+    pub fn from_secret(secret: &[u8; SECRET_LEN]) -> Self {
+        Self::from_image(&sha3_256(secret))
+    }
+
+    /// `_ → _`, crashing unless the secret in memory opens the lock.
+    fn check(&self, library: &mut Library) -> Vec<LabelledInstruction> {
+        let keccak = KeccakF1600::allocate(library);
+        let check_tables = library.import(Box::new(CheckKeccakTables));
+        let sha3_256 = library.import(Box::new(Sha3_256StaticSize::new(keccak, SECRET_LEN)));
+        let hash_varlen = library.import(Box::new(HashVarlen));
+
+        triton_asm!(
+            call {check_tables}
+            push {Self::SECRET_ADDRESS}
+            call {sha3_256}
+            // _ *image
+
+            push {SECRET_LEN / 4}
+            call {hash_varlen}
+            // _ [H(image)]
+
+            {&push_digest(self.post_image)}
+            assert_vector error_id {Self::WRONG_SECRET_ERROR}
+            pop 5
+        )
+    }
+
+    pub fn lock_script(&self) -> LockScript {
+        let mut library = Library::new();
+        let check = self.check(&mut library);
+        [triton_asm!(read_io 5 {&check} halt), library.all_imports()]
+            .concat()
+            .into()
+    }
+
+    /// The memory that holds `secret` for [`Self::check`], and the tables
+    /// SHA3-256 reads.
+    fn memory(
+        secret: &[u8; SECRET_LEN],
+    ) -> std::collections::HashMap<BFieldElement, BFieldElement> {
+        let mut ram = std::collections::HashMap::new();
+        insert_tables(&mut ram);
+        for (address, word) in (0..).zip(words(secret)) {
+            ram.insert(Self::SECRET_ADDRESS + bfe!(address), word);
+        }
+
+        ram
+    }
+
+    /// The witness for opening the lock with `secret`.
+    pub fn unlock(&self, secret: &[u8; SECRET_LEN]) -> LockScriptAndWitness {
+        LockScriptAndWitness::new_with_nondeterminism(
+            self.lock_script().program,
+            NonDeterminism::default().with_ram(Self::memory(secret)),
+        )
+    }
+}
+
+/// The instructions that push `digest`, its first element on top.
+fn push_digest(digest: Digest) -> Vec<LabelledInstruction> {
+    digest
+        .values()
+        .iter()
+        .rev()
+        .map(|elem| triton_instr!(push elem.value()))
+        .collect()
+}
+
 /// The lock script of a standing swap order, which admits two spending paths.
 ///
-///  - **Cancel.** The five divined words hash to `cancel_post_image`. This is
-///    the standard hash lock.
+///  - **Cancel.** The [`Sha3HashLock`] on `cancel_post_image` opens.
 ///  - **Fill.** Some element of `admissible_outputs` is among the
 ///    transaction's outputs, as authenticated against the kernel MAST hash.
 ///
-/// There is no path selector. The script halts if and only if the divined
-/// words hash to `cancel_post_image` or an output of the transaction is
-/// admissible, and the fill check is skipped only when the first holds.
+/// A divined word selects the path: zero selects the fill and every other
+/// word the cancel. The script halts if and only if the selected path's
+/// condition holds. The fill path never computes SHA3-256, which costs some
+/// hundred times as much as the fill itself.
 ///
 /// The admissible set is hard-coded, one member per possible payment. A
 /// configuration with a fully determined demanded UTXO has one member. SOFuN
@@ -42,20 +164,25 @@ impl SsoLockScript {
     /// Where the fill witness places the encoding of the outputs field.
     const OUTPUTS_ADDRESS: BFieldElement = FIRST_NON_DETERMINISTICALLY_INITIALIZED_MEMORY_ADDRESS;
 
+    /// The selector that chooses the cancel path. Every nonzero word does.
+    const CANCEL: u64 = 1;
+
+    /// The selector that chooses the fill path.
+    const FILL: u64 = 0;
+
+    fn hash_lock(&self) -> Sha3HashLock {
+        Sha3HashLock {
+            post_image: self.cancel_post_image,
+        }
+    }
+
     pub fn lock_script(&self) -> LockScript {
         let mut library = Library::new();
         let authenticate_outputs = library.import(Box::new(AuthenticateTxkField(
             TransactionKernelField::Outputs,
         )));
+        let check_secret = self.hash_lock().check(&mut library);
 
-        let push_digest = |digest: Digest| {
-            digest
-                .values()
-                .iter()
-                .rev()
-                .map(|elem| triton_instr!(push elem.value()))
-                .collect::<Vec<_>>()
-        };
         let compare_digests = DataType::Digest.compare();
 
         // _ [ar] matches -> _ [ar] (matches + [ar == member])
@@ -76,25 +203,21 @@ impl SsoLockScript {
         let outputs_address = Self::OUTPUTS_ADDRESS;
         let last_word_of_first_output = outputs_address + bfe!(Digest::LEN as u64);
 
-        // The comparison below is a value rather than an assertion, so it
-        // takes nine words off of the op stack. The five zeros keep the stack
-        // above its minimum depth of 16, and they do not change the hash,
-        // because the words they cover are zeros at program start.
         let dispatch = triton_asm!(
-            push 0 push 0 push 0 push 0 push 0
-            divine 5
-            hash
-            {&push_digest(self.cancel_post_image)}
-            {&compare_digests}
-            // _ opened
-
             read_io 5
-            pick 5
-            // _ [txkmh] opened
+            // _ [txkmh]
 
-            push 0 eq
-            skiz call fill
+            divine 1
+            skiz call cancel
+            call fill
             halt
+        );
+
+        let cancel = triton_asm!(
+            // _ [txkmh] -> halts or crashes
+            cancel:
+                {&check_secret}
+                halt
         );
 
         let fill = triton_asm!(
@@ -132,14 +255,16 @@ impl SsoLockScript {
                 return
         );
 
-        [dispatch, fill, library.all_imports()].concat().into()
+        [dispatch, cancel, fill, library.all_imports()]
+            .concat()
+            .into()
     }
 
-    /// The witness for cancelling the order.
-    pub fn cancel(&self, preimage: Digest) -> LockScriptAndWitness {
+    /// The witness for cancelling the order with the hash-lock secret.
+    pub fn cancel(&self, secret: &[u8; SECRET_LEN]) -> LockScriptAndWitness {
         LockScriptAndWitness::new_with_nondeterminism(
             self.lock_script().program,
-            NonDeterminism::new(preimage.reversed().values()),
+            NonDeterminism::new(bfe_vec![Self::CANCEL]).with_ram(Sha3HashLock::memory(secret)),
         )
     }
 
@@ -151,34 +276,35 @@ impl SsoLockScript {
             .iter()
             .position(|output| self.admissible_outputs.contains(output))?;
 
-        // Any 5-tuple that does not hash to the post-image will do. Even a
-        // 5-tuple that does hash to the post-image will do: it generates a
-        // Cancel instead of a Fill but either is a valid spend. Harmless. So:
-        // no need to take a special argument or check anything; zeros is fine.
-        let divined_preimage = Digest::default();
-        self.fill_at(kernel, output_index, divined_preimage)
+        self.fill_at(kernel, output_index)
     }
 
     /// The fill witness pointing at `kernel.outputs[output_index]`, or `None`
     /// if that output does not exist. The witness exists whether or not the
-    /// output is admissible; it halts if and only if it is, or if `divined`
-    /// happens to be the cancel preimage.
+    /// output is admissible; it halts if and only if it is.
     fn fill_at(
         &self,
         kernel: &TransactionKernel,
         output_index: usize,
-        divined: Digest,
+    ) -> Option<LockScriptAndWitness> {
+        self.witness(kernel, Self::FILL, output_index)
+    }
+
+    /// The witness with `selector` that points the fill path at
+    /// `kernel.outputs[output_index]`, or `None` if that output does not
+    /// exist.
+    fn witness(
+        &self,
+        kernel: &TransactionKernel,
+        selector: u64,
+        output_index: usize,
     ) -> Option<LockScriptAndWitness> {
         if output_index >= kernel.outputs.len() {
             return None;
         }
 
         let outputs_size = kernel.outputs.encode().len();
-        let tokens = [
-            divined.reversed().values().to_vec(),
-            bfe_vec![outputs_size as u64, output_index as u64],
-        ]
-        .concat();
+        let tokens = bfe_vec![selector, outputs_size as u64, output_index as u64];
 
         let mut ram = std::collections::HashMap::new();
         encode_to_memory(&mut ram, Self::OUTPUTS_ADDRESS, &kernel.outputs);
@@ -219,36 +345,92 @@ pub(crate) mod tests {
             .modify(kernel.clone())
     }
 
-    #[proptest(cases = 20)]
-    fn cancel_with_preimage_halts(
-        #[strategy(arb())] preimage: Digest,
+    /// `Ok` if the run halts, and otherwise the error ID of the assertion it
+    /// fails, or `None` if it fails otherwise.
+    fn outcome(
+        program: Program,
+        public_input: PublicInput,
+        nondeterminism: NonDeterminism,
+    ) -> Result<(), Option<i128>> {
+        let Err(error) = VM::run(program, public_input, nondeterminism) else {
+            return Ok(());
+        };
+        match error.source {
+            InstructionError::AssertionFailed(assertion)
+            | InstructionError::VectorAssertionFailed(_, assertion) => Err(assertion.id),
+            _ => Err(None),
+        }
+    }
+
+    #[proptest(cases = 10)]
+    fn hash_lock_opens_iff_the_secret_is_right(
+        #[strategy(arb())] secret: [u8; SECRET_LEN],
+        #[strategy(arb())] wrong_secret: [u8; SECRET_LEN],
+        #[strategy(arb())] kernel: TransactionKernel,
+    ) {
+        prop_assume!(secret != wrong_secret);
+        let lock = Sha3HashLock::from_secret(&secret);
+        prop_assert!(lock.unlock(&secret).halts_gracefully(public_input(&kernel)));
+
+        let outcome = outcome(
+            lock.lock_script().program,
+            public_input(&kernel),
+            NonDeterminism::default().with_ram(Sha3HashLock::memory(&wrong_secret)),
+        );
+        prop_assert_eq!(Err(Some(Sha3HashLock::WRONG_SECRET_ERROR)), outcome);
+    }
+
+    /// The script hashes with SHA3-256 as the `sha3` crate does, on 32 zero
+    /// bytes, whose image is a known test vector.
+    #[test]
+    fn hash_lock_agrees_with_the_sha3_crate() {
+        let image = sha3_256(&[0; SECRET_LEN]);
+        assert_eq!(
+            "9e6291970cb44dd94008c79bcaf9d86f18b4b49ba5b2a04781db7199ed3b9e4e",
+            image
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+        );
+        assert_eq!(
+            Sha3HashLock::from_secret(&[0; SECRET_LEN]),
+            Sha3HashLock::from_image(&image)
+        );
+        assert!(Sha3HashLock::from_image(&image)
+            .unlock(&[0; SECRET_LEN])
+            .halts_gracefully(PublicInput::new(bfe_vec![0; Digest::LEN])));
+    }
+
+    #[proptest(cases = 10)]
+    fn cancel_with_secret_halts(
+        #[strategy(arb())] secret: [u8; SECRET_LEN],
         #[strategy(arb())] admissible_outputs: Vec<AdditionRecord>,
         #[strategy(arb())] kernel: TransactionKernel,
     ) {
         let order = SsoLockScript {
-            cancel_post_image: preimage.hash(),
+            cancel_post_image: Sha3HashLock::from_secret(&secret).post_image,
             admissible_outputs,
         };
         prop_assert!(order
-            .cancel(preimage)
+            .cancel(&secret)
             .halts_gracefully(public_input(&kernel)));
     }
 
-    #[proptest(cases = 20)]
-    fn cancel_with_wrong_preimage_and_no_fill_crashes(
-        #[strategy(arb())] preimage: Digest,
-        #[strategy(arb())] wrong_preimage: Digest,
+    #[proptest(cases = 10)]
+    fn cancel_with_wrong_secret_and_no_fill_crashes(
+        #[strategy(arb())] secret: [u8; SECRET_LEN],
+        #[strategy(arb())] wrong_secret: [u8; SECRET_LEN],
         #[strategy(arb())] admissible_outputs: Vec<AdditionRecord>,
         #[strategy(arb())] kernel: TransactionKernel,
     ) {
-        prop_assume!(preimage != wrong_preimage);
+        prop_assume!(secret != wrong_secret);
         let order = SsoLockScript {
-            cancel_post_image: preimage.hash(),
+            cancel_post_image: Sha3HashLock::from_secret(&secret).post_image,
             admissible_outputs,
         };
         let kernel = with_outputs(&kernel, vec![]);
         prop_assert!(!order
-            .cancel(wrong_preimage)
+            .cancel(&wrong_secret)
             .halts_gracefully(public_input(&kernel)));
     }
 
@@ -269,14 +451,10 @@ pub(crate) mod tests {
         let unpaid = with_outputs(&kernel, other_outputs.clone());
         prop_assert!(order.fill(&unpaid).is_none());
         for output_index in 0..other_outputs.len() {
-            let witness = order
-                .fill_at(&unpaid, output_index, Digest::default())
-                .unwrap();
+            let witness = order.fill_at(&unpaid, output_index).unwrap();
             prop_assert!(!witness.halts_gracefully(public_input(&unpaid)));
         }
-        prop_assert!(order
-            .fill_at(&unpaid, other_outputs.len(), Digest::default())
-            .is_none());
+        prop_assert!(order.fill_at(&unpaid, other_outputs.len()).is_none());
 
         let mut outputs = other_outputs;
         outputs.insert(position, order.admissible_outputs[member]);
@@ -288,37 +466,59 @@ pub(crate) mod tests {
         prop_assert!(!witness.halts_gracefully(public_input(&unpaid)));
     }
 
-    /// A cancel attempted with the wrong preimage does not fail as a
-    /// cancel. It falls through to the fill path, where the same five words
-    /// spend the order if the reward is present and fail if it is not.
-    #[proptest(cases = 20)]
-    fn wrong_preimage_fails_cancel_and_can_pass_fill(
-        #[strategy(arb())] preimage: Digest,
-        #[strategy(arb())] wrong_preimage: Digest,
+    /// The selector alone chooses the path. A zero selector fails without the
+    /// reward even though memory holds the right secret, and a nonzero one
+    /// fails with a wrong secret even though the witness points the fill path
+    /// at the reward.
+    #[proptest(cases = 10)]
+    fn the_selector_alone_chooses_the_path(
+        #[strategy(arb())] secret: [u8; SECRET_LEN],
+        #[strategy(arb())] wrong_secret: [u8; SECRET_LEN],
         #[strategy(arb())] admissible_output: AdditionRecord,
-        #[strategy(arb())] other_outputs: Vec<AdditionRecord>,
+        #[strategy(vec(arb(), 1..4))] other_outputs: Vec<AdditionRecord>,
         #[strategy(arb())] kernel: TransactionKernel,
     ) {
-        prop_assume!(preimage != wrong_preimage);
+        prop_assume!(secret != wrong_secret);
         prop_assume!(!other_outputs.contains(&admissible_output));
         let order = SsoLockScript {
-            cancel_post_image: preimage.hash(),
+            cancel_post_image: Sha3HashLock::from_secret(&secret).post_image,
             admissible_outputs: vec![admissible_output],
         };
 
-        // fill fails
-        let unpaid = with_outputs(&kernel, other_outputs.clone());
-        prop_assert!(!order
-            .cancel(wrong_preimage)
-            .halts_gracefully(public_input(&unpaid)));
+        // The fill path's witness, with `selector`, pointing at the last
+        // output of `kernel`, and memory that also holds `secret`.
+        let run = |kernel: &TransactionKernel, selector, secret| {
+            let outputs_size = kernel.outputs.encode().len();
+            let index = kernel.outputs.len() - 1;
+            let mut ram = Sha3HashLock::memory(secret);
+            encode_to_memory(&mut ram, SsoLockScript::OUTPUTS_ADDRESS, &kernel.outputs);
+            let nondeterminism =
+                NonDeterminism::new(bfe_vec![selector, outputs_size as u64, index as u64])
+                    .with_digests(kernel.mast_path(TransactionKernelField::Outputs))
+                    .with_ram(ram);
 
-        // fill passes
+            outcome(
+                order.lock_script().program,
+                public_input(kernel),
+                nondeterminism,
+            )
+        };
+
+        let unpaid = with_outputs(&kernel, other_outputs.clone());
+        prop_assert_eq!(
+            Err(Some(SsoLockScript::FILL_ERROR)),
+            run(&unpaid, SsoLockScript::FILL, &secret)
+        );
+
         let paid = with_outputs(&kernel, [other_outputs, vec![admissible_output]].concat());
-        let index = paid.outputs.len() - 1;
-        prop_assert!(order
-            .fill_at(&paid, index, wrong_preimage)
-            .unwrap()
-            .halts_gracefully(public_input(&paid)));
+        prop_assert_eq!(
+            Err(Some(Sha3HashLock::WRONG_SECRET_ERROR)),
+            run(&paid, SsoLockScript::CANCEL, &wrong_secret)
+        );
+
+        // The same witnesses with the other selector halt.
+        prop_assert_eq!(Ok(()), run(&unpaid, SsoLockScript::CANCEL, &secret));
+        prop_assert_eq!(Ok(()), run(&paid, SsoLockScript::FILL, &wrong_secret));
     }
 
     /// One output fills two orders whose admissible sets meet. The lock
@@ -379,13 +579,17 @@ pub(crate) mod tests {
     /// The output count is the cheaper one. The membership check reads one
     /// output, which is constant, but authenticating the outputs field hashes
     /// it in full, so the trace grows by about one and a half cycles per
-    /// output: 254 at one output, 638 at 128.
+    /// output: 226 at one output, 610 at 128.
     ///
     /// The admissible set is the expensive one, at 25 cycles per member. SOFuN's
-    /// 26-point grid costs 879 cycles where a one-member general swap order
-    /// costs 254, and that carries the padded height from 4096 to 16384 — four
-    /// times the proving work. The grid dominates the output count until a
-    /// transaction has some four hundred outputs.
+    /// 26-point grid costs 851 cycles where a one-member general swap order
+    /// costs 226. The grid dominates the output count until a transaction has
+    /// some four hundred outputs.
+    ///
+    /// Neither sets the padded height, which is 2^16 for every fill here. The
+    /// program table has one row per word of the program, and the cancel
+    /// path's SHA3-256 makes the program some 26,800 words long. The cancel
+    /// path itself is at 2^18.
     ///
     /// Run with `--ignored --nocapture` to read the table.
     #[proptest(cases = 1)]
@@ -403,7 +607,7 @@ pub(crate) mod tests {
             };
             let program = order.lock_script().program;
 
-            println!("{num_admissible} admissible;  outputs  cycles  padded height");
+            println!("{num_admissible} admissible;  outputs  cycles  program table  padded height");
             for log2_num_outputs in 0..8 {
                 let num_outputs = 1 << log2_num_outputs;
                 let mut outputs = vec![AdditionRecord::new(Digest::default()); num_outputs];
@@ -418,12 +622,35 @@ pub(crate) mod tests {
                 )
                 .unwrap();
                 println!(
-                    "               {num_outputs:7}  {:6}  {:13}",
+                    "               {num_outputs:7}  {:6}  {:13}  {:13}",
                     aet.processor_trace.nrows(),
+                    aet.height_of_table(TableId::Program),
                     aet.padded_height()
                 );
             }
         }
+
+        let secret = [0; SECRET_LEN];
+        let order = SsoLockScript {
+            cancel_post_image: Sha3HashLock::from_secret(&secret).post_image,
+            admissible_outputs: vec![
+                AdditionRecord::new(Digest::default());
+                NUM_GRID_POINTS as usize
+            ],
+        };
+        let witness = order.cancel(&secret);
+        let (aet, _) = VM::trace_execution(
+            order.lock_script().program,
+            public_input(&kernel),
+            witness.nondeterminism(),
+        )
+        .unwrap();
+        println!(
+            "cancel: {} cycles, {} u32 table rows, padded height {}",
+            aet.processor_trace.nrows(),
+            aet.height_of_table(TableId::U32),
+            aet.padded_height()
+        );
     }
 
     /// A spender who points one past the last output, at an admissible record
@@ -443,11 +670,7 @@ pub(crate) mod tests {
 
         let num_outputs = kernel.outputs.len();
         let outputs_size = kernel.outputs.encode().len();
-        let tokens = [
-            vec![BFieldElement::new(0); Digest::LEN],
-            bfe_vec![outputs_size as u64, num_outputs as u64],
-        ]
-        .concat();
+        let tokens = bfe_vec![SsoLockScript::FILL, outputs_size as u64, num_outputs as u64];
 
         let mut ram = std::collections::HashMap::new();
         encode_to_memory(&mut ram, SsoLockScript::OUTPUTS_ADDRESS, &kernel.outputs);

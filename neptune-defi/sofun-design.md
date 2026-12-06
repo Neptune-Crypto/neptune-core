@@ -327,9 +327,10 @@ assert matches ≠ 0
 halt
 
 cancel:
-    divine 8                          // the secret s, 32 bytes as 8 u32 words
-    sha3_256                          // c = SHA3-256(s), 8 u32 words
-    hash_varlen                       // H(c), 5 words
+    check_keccak_tables               // SHA3-256's lookup tables, in memory
+    sha3_256(*s)                      // c = SHA3-256(s), 8 u32 words; s in
+                                      // non-deterministic memory
+    hash_varlen(*c, 8)                // H(c), 5 words
     push <post-image>                 // 5 words, hard-coded
     assert_vector
     halt
@@ -346,8 +347,8 @@ For a 24-word phrase the wallet holds no secret that authorizes spending; the
 hardware wallet derives `s`, hands out `c`, and reveals `s` only when the
 proposer cancels (`wallet-design.md`). A hardware wallet that runs ML-DSA has
 Keccak, which SHA3-256 is, and has no Tip5. The wallet computes `H(c)` from
-`c`. SHA3-256 costs about 101,000 cycles and 151,000 rows of the u32 table,
-which puts the cancel path at padded height 2^18. SHA-256 replaces it once
+`c`. Measured (`fill_cost_by_output_count`), the cancel path is 101,615
+cycles and 143,048 rows of the u32 table, which puts it at padded height 2^18. SHA-256 replaces it once
 tasm-lib implements it, at an estimated 2^16 to 2^17; until the first release
 the replacement changes nothing else, and after it an order states its hash
 through the version element of its prefix (§4.3), because an accepter
@@ -370,13 +371,18 @@ by choosing which of the `K` records to pay, not by transmitting a number.
 
 What this buys is that the script has no arithmetic to get wrong. What it costs
 is `K` hard-coded digests and `K` comparisons in the fill path, and that cost is
-not negligible. Measured (`fill_cost_by_output_count`), a fill against a
-one-element set is 254 cycles and against the 26-element grid is 879 — 25 cycles
-per extra member — which carries the padded height from 4096 to 16384, so the
-grid costs about 4× the proving work of a general swap order. Output count is the
-other axis and the cheaper one: authenticating the outputs field hashes it in
-full, about 1.5 cycles per output, so 128 outputs adds 384. The grid dominates
-until a transaction has some four hundred outputs.
+not negligible in cycles. Measured (`fill_cost_by_output_count`), a fill
+against a one-element set is 226 cycles and against the 26-element grid is
+851 — 25 cycles per extra member. Output count is the other axis and the
+cheaper one: authenticating the outputs field hashes it in full, about 1.5
+cycles per output, so 128 outputs adds 384. The grid dominates until a
+transaction has some four hundred outputs.
+
+Neither axis sets the proving cost, however. The program table has one row per
+word of the program, whichever path runs, and the cancel path's SHA3-256 makes
+the program some 26,800 words long. Every fill is therefore at padded height
+2^16, against 2^14 for the grid without the hash, and stays there until the
+fill's own trace exceeds 2^16 rows, which no realistic output count reaches.
 
 That is the price of `K` payment dates on one order, and it is paid by the
 composer, once per fill, on a proof they are already producing. Recomputing the
@@ -392,11 +398,11 @@ path reaches `halt` only past `assert_vector`, and the fill path only past the
 membership assertion. A prover gains nothing by choosing, since either path is
 open to whoever meets its condition.
 
-The selector exists because of the hash's cost. Without it, every fill would
-hash a candidate secret to find out whether the cancel path opens, and a fill
-costs 879 cycles against the 26-element grid; SHA3-256 would carry it from
-padded height 16,384 to 262,144. With it, a fill pays for one `divine` and one
-`skiz`. A cancel with the wrong secret fails as a cancel.
+The selector exists because of the hash's cost in cycles. Without it, every
+fill would hash a candidate secret to find out whether the cancel path opens,
+which would carry it from padded height 2^16 to 2^18. With it, a fill pays for
+one `divine` and one `skiz`, and for the program's length, which the selector
+cannot avoid. A cancel with the wrong secret fails as a cancel.
 
 `authenticate_txk_field` already exists
 (`neptune-consensus/src/transaction/validity/tasm/authenticate_txk_field.rs`);
@@ -1853,14 +1859,17 @@ any vault.
 ### Phase 1b — SHA3-256 cancel path
 - [x] tasm-lib with SHA3-256, pinned to `860b7e34` until it is released
 - [ ] The pin replaced by tasm-lib's release
-- [ ] Path selector and SHA3-256 cancel path in `SsoLockScript`; the path (a)
+- [x] Path selector and SHA3-256 cancel path in `SsoLockScript`; the path (a)
       tests above rerun with the cancel secret
-- [ ] Unit test: a zero selector with a correct secret fails without the
+- [x] Unit test: a zero selector with a correct secret fails without the
       reward, and a nonzero selector with a wrong secret fails with it
-- [ ] Reward lock script: the SHA3-256 hash lock on the cancel post-image
-- [ ] Cancel secret for an 18-word phrase from `key_i`, and post-images from
+- [x] Reward lock script: the SHA3-256 hash lock on the cancel post-image
+      (`Sha3HashLock`), whose code is the cancel path's
+- [x] Cancel secret for an 18-word phrase from `key_i`, and post-images from
       a hardware wallet's `c_i` for a 24-word one
-- [ ] Fill cost remeasured, which the selector should leave at about 879 cycles
+- [x] Fill cost remeasured: 851 cycles, as the selector keeps the hash out of
+      the fill, but padded height 2^16, set by the program's length (§4.2);
+      accepted
 - [ ] SHA-256 in place of SHA3-256 once tasm-lib has it
 
 ### Phase 2 — announcement and discovery

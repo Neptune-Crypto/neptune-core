@@ -4037,6 +4037,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sha3 0.10.9",
  "tasm-lib",
  "test-strategy 0.3.1",
  "tiny-bip39",
