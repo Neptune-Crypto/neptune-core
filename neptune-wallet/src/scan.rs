@@ -65,11 +65,36 @@ pub fn utxos_announced_to_indexed_keys(
     outputs: &[AdditionRecord],
     keys: impl IntoIterator<Item = (KeyType, u64, SpendingKey)>,
 ) -> Vec<(KeyType, u64, IncomingUtxo)> {
-    keys.into_iter()
-        .flat_map(|(key_type, derivation_index, key)| {
-            utxos_announced_to_keys(announcements, outputs, [key])
-                .into_iter()
-                .map(move |incoming_utxo| (key_type, derivation_index, incoming_utxo))
+    let keys = keys.into_iter().map(|(key_type, derivation_index, key)| {
+        let lock_script_hash = key.lock_script_hash();
+        (key_type, derivation_index, key, lock_script_hash)
+    });
+
+    utxos_announced_to_locked_keys(announcements, outputs, keys)
+}
+
+/// The UTXOs announced to any of `keys` and locked by the lock script hash
+/// given with that key, whose addition records are among `outputs`, each with
+/// the key type and derivation index of the key it was announced to.
+///
+/// A key whose UTXOs another lock script guards than its own, such as the
+/// ML-DSA variant of a key, finds its UTXOs here with that lock script's hash.
+pub fn utxos_announced_to_locked_keys(
+    announcements: &[Announcement],
+    outputs: &[AdditionRecord],
+    keys: impl IntoIterator<Item = (KeyType, u64, SpendingKey, Digest)>,
+) -> Vec<(KeyType, u64, IncomingUtxo)> {
+    let keys = keys
+        .into_iter()
+        .map(|(key_type, derivation_index, key, lock_script_hash)| {
+            (key, lock_script_hash, (key_type, derivation_index))
+        });
+
+    SpendingKey::scan_announcements_for_locked_keys(announcements, keys)
+        .into_iter()
+        .filter(|(_, incoming_utxo)| is_output(incoming_utxo, outputs))
+        .map(|((key_type, derivation_index), incoming_utxo)| {
+            (key_type, derivation_index, incoming_utxo)
         })
         .collect()
 }

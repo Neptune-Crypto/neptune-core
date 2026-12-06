@@ -11,12 +11,20 @@ use neptune_consensus::transaction::utxo::Utxo;
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
 use neptune_database::storage::storage_vec::traits::StorageVecBase;
 use neptune_defi::chain::ObservedBlock;
+use neptune_defi::driver::Chain;
+use neptune_defi::driver::RpcChain;
+use neptune_defi::wallet::keys::CoinTypeNode;
+use neptune_defi::wallet::keys::Phrase;
 use neptune_defi::wallet::keys::SeedManager;
 use neptune_defi::wallet::scan::FoundUtxo;
+use neptune_defi::wallet::scan::PublicKeys;
 use neptune_defi::wallet::scan::Scanner;
+use neptune_defi::wallet::signing::MlDsaKey;
 use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
 use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
 use neptune_primitives::data_directory::DataDirectory;
+use neptune_primitives::mast_hash::MastHash;
+use neptune_primitives::timestamp::Timestamp;
 use neptune_rpc_api::api::rpc::RpcApi;
 use neptune_rpc_api::model::mining::RpcPrimitiveWitness;
 use neptune_rpc_client::http::HttpClient;
@@ -26,12 +34,15 @@ use neptune_wallet::scan_mode_configuration::ScanModeConfiguration;
 use neptune_wallet::transaction_details::TransactionDetails;
 use neptune_wallet::transaction_output::TxOutput;
 use neptune_wallet::unlocked_utxo::UnlockedUtxo;
+use neptune_wallet::utxo_notification::UtxoNotificationMethod;
+use neptune_wallet::utxo_notification::UtxoNotificationPayload;
 use num_traits::CheckedSub;
 use num_traits::Zero;
 use tasm_lib::prelude::Digest;
 use tasm_lib::prelude::Tip5;
 
 use common::mine_block;
+use common::start_node;
 use common::start_node_with_flags;
 use common::NETWORK;
 
@@ -259,4 +270,253 @@ async fn pay_self(
     let block = mine_block(state).await;
     assert_eq!(1, block.body().transaction_kernel.inputs.len());
     block
+}
+
+const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon \
+    abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
+    abandon abandon abandon abandon abandon art";
+
+/// The node `m/44'/C'` of the phrase.
+fn coin_type_node() -> CoinTypeNode {
+    Phrase::parse(PHRASE).unwrap().coin_type_node("").unwrap()
+}
+
+/// The seed manager of account 0 of the phrase, and the public keys of its
+/// signing keys.
+fn account() -> (SeedManager, PublicKeys) {
+    let node = coin_type_node();
+    let entropy = node.viewing_node(0).unwrap().viewing_entropy();
+    let public_keys: PublicKeys = Box::new(move |index| {
+        node.signing_key(0, index.try_into().unwrap())
+            .unwrap()
+            .public_key()
+    });
+
+    (SeedManager::viewing(entropy), public_keys)
+}
+
+/// Account 0's ML-DSA variant of the key of type `key_type` at `index`.
+fn variant(key_type: KeyType, index: u64) -> MlDsaKey {
+    let (seed_manager, public_keys) = account();
+    seed_manager.ml_dsa_key(key_type, index, &public_keys(index))
+}
+
+/// An output paying `amount` to `variant`, and the announcement that notifies
+/// its key on chain: through the variant's lock-script-hash address for a
+/// receiving-address key, and through the key's own address, with the
+/// variant's lock script hash in the UTXO, for a viewing-address key, which
+/// has no address of its own.
+fn pay(variant: &MlDsaKey, amount: NativeCurrencyAmount) -> (TxOutput, Announcement) {
+    let sender_randomness = rand::random();
+    let (lock_script_hash, receiver_digest) = match variant.key() {
+        key if KeyType::from(key) == KeyType::Generation => {
+            let address = variant.to_address();
+            (address.lock_script_hash(), address.receiver_postimage())
+        }
+        key => (
+            variant.lock().lock_script().hash(),
+            key.to_address().privacy_digest(),
+        ),
+    };
+    let utxo = Utxo::new_native_currency(lock_script_hash, amount);
+    let payload = UtxoNotificationPayload::new(utxo.clone(), sender_randomness);
+    let announcement = match variant.key() {
+        key if KeyType::from(key) == KeyType::Generation => {
+            variant.to_address().generate_announcement(&payload)
+        }
+        key => key.to_address().generate_announcement(payload),
+    };
+    let output = TxOutput::new(
+        utxo,
+        sender_randomness,
+        receiver_digest,
+        UtxoNotificationMethod::None,
+        false,
+        false,
+    );
+
+    (output, announcement)
+}
+
+/// An output of `locked` coins, time-locked from `timestamp` on as the
+/// coinbase rules demand, to a lock script no one can unlock.
+fn burnt_and_locked(locked: NativeCurrencyAmount, timestamp: Timestamp) -> TxOutput {
+    TxOutput::no_notification_as_change(
+        Utxo::new_native_currency(Digest::default(), locked)
+            .with_time_lock(timestamp + MINING_REWARD_TIME_LOCK_PERIOD),
+        rand::random(),
+        rand::random(),
+    )
+}
+
+/// On RegTest blocks read over JSON-RPC, an account of a 24-word phrase finds
+/// exactly the UTXOs paid to the ML-DSA variants of its keys, at the leafs
+/// the node knows them by, and the spend of one by a signature of its
+/// signing key.
+///
+/// Block 1 pays a receiving-address variant through its lock-script-hash
+/// address, and a viewing-address variant. Block 2 spends the first UTXO
+/// under the signing key's lock script, and pays the rest to another
+/// viewing-address variant. Both are coinbase transactions, which need no
+/// proof on RegTest; half of each one's total output goes to a time-locked
+/// lock script no one can unlock, as the coinbase rules demand.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_24_word_account_finds_its_utxos_in_regtest_blocks() {
+    let (client, mut state) = start_node().await;
+    let receiving = variant(KeyType::Generation, 0);
+    let viewing = variant(KeyType::ViewingAddress, 0);
+    let change = variant(KeyType::ViewingAddress, 1);
+
+    // Block 1 pays the receiving-address and the first viewing-address
+    // variant.
+    let genesis = state.lock_guard().await.chain.tip().clone();
+    let timestamp = Timestamp::now();
+    let subsidy = Block::block_subsidy(genesis.header().height.next());
+    let paid = NativeCurrencyAmount::coins(3);
+    let (to_receiving, receiving_announcement) = pay(&receiving, paid);
+    let (to_viewing, viewing_announcement) =
+        pay(&viewing, subsidy.half().checked_sub(&paid).unwrap());
+    let payment = TransactionDetails::new_with_coinbase(
+        vec![
+            to_receiving.clone(),
+            to_viewing.clone(),
+            burnt_and_locked(subsidy.half(), timestamp),
+        ],
+        subsidy,
+        NativeCurrencyAmount::zero(),
+        timestamp,
+        genesis.mutator_set_accumulator_after().unwrap(),
+        NETWORK,
+    )
+    .with_announcements([receiving_announcement, viewing_announcement]);
+    client
+        .set_coinbase_tx(Some(RpcPrimitiveWitness::from(
+            &payment.primitive_witness(),
+        )))
+        .await
+        .unwrap();
+    let block_1 = mine_block(&mut state).await;
+
+    let (seed_manager, public_keys) = account();
+    let mut scanner = Scanner::ml_dsa(seed_manager, public_keys, 5);
+    let chain = RpcChain {
+        client: client.clone(),
+    };
+    let scanned = scanner.scan(&chain.block(block_1.hash()).await.unwrap(), &HashSet::new());
+    // A transaction's outputs are shuffled, so their order is not the
+    // payment's.
+    let addition_records: HashSet<_> = scanned
+        .found
+        .iter()
+        .map(|found| found.incoming.addition_record())
+        .collect();
+    assert_eq!(
+        HashSet::from([to_receiving.addition_record(), to_viewing.addition_record()]),
+        addition_records
+    );
+    assert_eq!(2, scanned.found.len());
+    assert!(scanned.spent.is_empty());
+
+    // The node knows each UTXO by its leaf: it restores the membership proof
+    // of the absolute index set that the leaf gives.
+    let restored = client
+        .restore_membership_proof(
+            scanned
+                .found
+                .iter()
+                .map(FoundUtxo::absolute_index_set)
+                .collect(),
+        )
+        .await
+        .unwrap()
+        .snapshot;
+    assert_eq!(block_1.hash(), restored.synced_hash);
+    let found = scanned.found;
+    for (found, proof) in found.iter().zip(&restored.membership_proofs) {
+        proof
+            .clone()
+            .extract_ms_membership_proof(
+                found.aocl_leaf_index,
+                found.incoming.sender_randomness,
+                found.incoming.receiver_preimage,
+            )
+            .unwrap();
+    }
+
+    // Block 2 spends the receiving-address variant's UTXO, signed by the
+    // signing key at index 0, and pays the rest to the second
+    // viewing-address variant.
+    let position = found
+        .iter()
+        .position(|found| found.incoming.addition_record() == to_receiving.addition_record())
+        .unwrap();
+    let spent = &found[position];
+    let membership_proof = restored.membership_proofs[position]
+        .clone()
+        .extract_ms_membership_proof(
+            spent.aocl_leaf_index,
+            spent.incoming.sender_randomness,
+            spent.incoming.receiver_preimage,
+        )
+        .unwrap();
+    let lustrations = Announcement::lustration_announcements(
+        block_1.header().pow.lustration_status().unwrap(),
+        &[TransparentInput {
+            utxo: spent.incoming.utxo.clone(),
+            aocl_leaf_index: spent.aocl_leaf_index,
+            sender_randomness: spent.incoming.sender_randomness,
+            receiver_preimage: spent.incoming.receiver_preimage,
+        }],
+    );
+    let signing_key = coin_type_node().signing_key(0, 0).unwrap();
+    let timestamp = Timestamp::now();
+    let subsidy = Block::block_subsidy(block_1.header().height.next());
+    let total = subsidy + paid;
+    let locked = total.half();
+    let (to_change, change_announcement) = pay(&change, total.checked_sub(&locked).unwrap());
+
+    // The kernel does not depend on the lock script's witness, so a signature
+    // on any message stands in until the kernel is known.
+    let stand_in = receiving
+        .lock()
+        .unlock(
+            &signing_key.public_key(),
+            &signing_key.sign(Digest::default()),
+        )
+        .unwrap();
+    let spend = TransactionDetails::new(
+        UnlockedUtxo::unlock(spent.incoming.utxo.clone(), stand_in, membership_proof),
+        vec![to_change.clone(), burnt_and_locked(locked, timestamp)],
+        NativeCurrencyAmount::zero(),
+        Some(subsidy),
+        timestamp,
+        MutatorSetAccumulator::from(restored.synced_mutator_set),
+        NETWORK,
+    )
+    .with_announcements(lustrations.into_iter().chain([change_announcement]));
+    let mut witness = spend.primitive_witness();
+    witness.lock_scripts_and_witnesses[0] = receiving
+        .lock()
+        .unlock(
+            &signing_key.public_key(),
+            &signing_key.sign(witness.kernel.mast_hash()),
+        )
+        .unwrap();
+    witness.validate().await.unwrap();
+    client
+        .set_coinbase_tx(Some(RpcPrimitiveWitness::from(&witness)))
+        .await
+        .unwrap();
+    let block_2 = mine_block(&mut state).await;
+    assert_eq!(1, block_2.body().transaction_kernel.inputs.len());
+
+    let tracked = found.iter().map(FoundUtxo::absolute_index_set).collect();
+    let scanned = scanner.scan(&chain.block(block_2.hash()).await.unwrap(), &tracked);
+    let addition_records: Vec<_> = scanned
+        .found
+        .iter()
+        .map(|found| found.incoming.addition_record())
+        .collect();
+    assert_eq!(vec![to_change.addition_record()], addition_records);
+    assert_eq!(vec![spent.absolute_index_set()], scanned.spent);
 }

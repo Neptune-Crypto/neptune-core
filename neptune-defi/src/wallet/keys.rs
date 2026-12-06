@@ -23,6 +23,7 @@ use std::path::Path;
 
 use super::signing::MlDsaKey;
 use super::signing::PublicKey;
+use super::signing::SigningKey;
 use aes_gcm::aead::Aead;
 use aes_gcm::aead::Payload;
 use aes_gcm::Aes256Gcm;
@@ -320,6 +321,17 @@ impl CoinTypeNode {
     /// Panics if `account` or `index` is not below 2^31.
     pub fn signing_seed(&self, account: u32, index: u32) -> Result<Zeroizing<[u8; 32]>, KeyError> {
         self.descendant_key(&[account, 0, index])
+    }
+
+    /// Account `account`'s ML-DSA-44 signing key at `index`, generated from
+    /// its seed `ξ`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `account` or `index` is not below 2^31.
+    pub fn signing_key(&self, account: u32, index: u32) -> Result<SigningKey, KeyError> {
+        let seed = self.signing_seed(account, index)?;
+        Ok(SigningKey::from_seed(&seed))
     }
 
     /// Account `account`'s hash-lock secret at `index` for `purpose` under
