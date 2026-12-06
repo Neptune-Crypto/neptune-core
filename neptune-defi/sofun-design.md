@@ -1932,7 +1932,7 @@ any vault.
       and reopened by a rollback abandoning that block, tested against observed
       blocks
 - [x] A fill through the lock script, tested end to end on a RegTest node (§4.9)
-- [ ] A cancel through the lock script, tested against chain data
+- [x] A cancel through the lock script, tested end to end on a RegTest node
 - [x] Book rollback on reorg, and an update that does not extend the tip
       rejected rather than applied (§4.10)
 - [x] Closed entries retained for rollback and pruned once their closing block

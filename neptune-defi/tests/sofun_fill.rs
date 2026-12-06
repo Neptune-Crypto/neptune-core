@@ -1,32 +1,44 @@
-//! A SOFuN order filled in a coinbase transaction, end to end, on RegTest.
+//! A SOFuN order filled in a coinbase transaction, end to end, on RegTest,
+//! and one cancelled.
 //!
-//! The test places an order in a block by hand, and runs the SOFuN plugin
+//! The tests place an order in a block by hand, and run the SOFuN plugin
 //! against a node over JSON-RPC. The plugin finds the order, builds the
 //! coinbase transaction that fills it, and hands that transaction to the
-//! node, which mines it; its wallet picks up the composer's outputs.
+//! node, which mines it; its wallet picks up the composer's outputs. An order
+//! cancelled through its lock script is closed in the plugin's book.
 
 use neptune_cash::api::export::GlobalStateLock;
 use neptune_consensus::block::Block;
 use neptune_consensus::block::MINING_REWARD_TIME_LOCK_PERIOD;
+use neptune_consensus::transaction::announcement::Announcement;
+use neptune_consensus::transaction::primitive_witness::PrimitiveWitness;
+use neptune_consensus::transaction::transparent_input::TransparentInput;
 use neptune_consensus::transaction::utxo::Utxo;
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
 use neptune_defi::plugin::Event;
 use neptune_defi::plugin::Kind;
 use neptune_defi::plugin::Notification;
+use neptune_defi::standing_swap_order::order_book::OrderId;
 use neptune_defi::standing_swap_order::sofun::plugin::Outcome;
 use neptune_defi::standing_swap_order::sofun::plugin::SofunPlugin;
 use neptune_defi::standing_swap_order::sofun::Sofun;
 use neptune_defi::standing_swap_order::sofun::SofunParams;
+use neptune_defi::standing_swap_order::sso_lock_script::Sha3HashLock;
 use neptune_defi::standing_swap_order::StandingSwapOrder;
+use neptune_mutator_set::commit;
+use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
 use neptune_primitives::timestamp::Timestamp;
 use neptune_rpc_api::api::rpc::RpcApi;
 use neptune_rpc_api::model::mining::RpcPrimitiveWitness;
 use neptune_rpc_client::http::HttpClient;
 use neptune_wallet::transaction_details::TransactionDetails;
 use neptune_wallet::transaction_output::TxOutput;
+use neptune_wallet::unlocked_utxo::UnlockedUtxo;
 use neptune_wallet::utxo_notification::UtxoNotificationMethod;
 use num_traits::CheckedSub;
+use num_traits::Zero;
 use tasm_lib::prelude::Digest;
+use tasm_lib::prelude::Tip5;
 
 use common::mine_block;
 use common::start_node;
@@ -55,7 +67,7 @@ async fn the_plugin_fills_a_sofun_order_in_a_coinbase_transaction() {
 
     // Block 1 places the order.
     let offered = NativeCurrencyAmount::coins(10);
-    let (order, block_1) = place_order(&client, &mut state, offered).await;
+    let (order, block_1) = place_order(&client, &mut state, offered, rand::random()).await;
     let subsidy = Block::block_subsidy(block_1.header().height.next());
 
     // Told of block 1, the plugin finds the order and has the node fill it.
@@ -90,7 +102,8 @@ async fn the_plugin_fills_a_sofun_order_in_a_coinbase_transaction() {
 }
 
 /// Have the node mine a block that places a SOFuN order offering `offered`,
-/// and return the order and the block.
+/// cancelled by a secret whose post-image is `cancel_post_image`, and return
+/// the order and the block.
 ///
 /// The block's coinbase transaction pays the offered amount into the order
 /// UTXO and announces the order. The rest of the subsidy goes to a lock script
@@ -99,6 +112,7 @@ async fn place_order(
     client: &HttpClient,
     state: &mut GlobalStateLock,
     offered: NativeCurrencyAmount,
+    cancel_post_image: Digest,
 ) -> (StandingSwapOrder<Sofun>, Block) {
     let tip = state.lock_guard().await.chain.tip().clone();
     let placed_at = Timestamp::now();
@@ -109,7 +123,7 @@ async fn place_order(
             epoch: 0,
         },
         rand::random(),
-        rand::random(),
+        cancel_post_image,
         rand::random(),
         rand::random(),
     )
@@ -161,6 +175,152 @@ fn notified(block: &Block) -> Event {
     })
 }
 
+/// The proposer cancels an order the plugin is about to fill. The node mines
+/// the cancel, which spends the order UTXO through the cancel path of its lock
+/// script with the hash-lock secret, and the plugin closes the order and fills
+/// nothing.
+///
+/// A cancel is an ordinary transaction. Here it is a coinbase transaction,
+/// which RegTest allows to have inputs, so that the node proves it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_order_is_closed_and_not_filled() {
+    let (client, mut state) = start_node().await;
+    let mut plugin = SofunPlugin::new(client.clone(), NETWORK, 10).await.unwrap();
+    plugin.on_event(&Event::Lagged(0)).await.unwrap();
+
+    let secret: [u8; 32] = rand::random();
+    let cancel_post_image = Sha3HashLock::from_secret(&secret).post_image;
+    let offered = NativeCurrencyAmount::coins(10);
+    let (order, block_1) = place_order(&client, &mut state, offered, cancel_post_image).await;
+    let Ok(Outcome::Filling(order_id)) = plugin.on_event(&notified(&block_1)).await else {
+        panic!("the plugin does not fill the order");
+    };
+
+    // The cancel replaces the fill the plugin set.
+    let refund = native_currency(offered, None);
+    let refund_sender_randomness: Digest = rand::random();
+    let refund_receiver_digest: Digest = rand::random();
+    let cancel = cancel_order(
+        &client,
+        &order,
+        order_id,
+        &block_1,
+        &secret,
+        TxOutput::no_notification_as_change(
+            refund.clone(),
+            refund_sender_randomness,
+            refund_receiver_digest,
+        ),
+    )
+    .await;
+    client
+        .set_coinbase_tx(Some(RpcPrimitiveWitness::from(&cancel)))
+        .await
+        .unwrap();
+
+    let block_2 = mine_block(&mut state).await;
+    assert_eq!(
+        Ok(Outcome::NoOrder),
+        plugin.on_event(&notified(&block_2)).await
+    );
+
+    let closed_in = plugin.book().get(order_id).unwrap().closed_in;
+    assert_eq!(Some(block_2.hash()), closed_in.map(|block| block.hash));
+    let outputs = &block_2.body().transaction_kernel.outputs;
+    let refund = commit(
+        Tip5::hash(&refund),
+        refund_sender_randomness,
+        refund_receiver_digest,
+    );
+    assert!(outputs.contains(&refund));
+    assert!(order
+        .rewards()
+        .iter()
+        .all(|reward| !outputs.contains(&reward.addition_record())));
+}
+
+/// The primitive witness of a coinbase transaction for the block after
+/// `parent` that spends `order`, whose ID is `order_id`, through the cancel
+/// path of its lock script with `secret`, and pays `refund`.
+///
+/// The rest of its total output, the subsidy, goes to a lock script no one can
+/// unlock, with half of the total output time-locked, as the coinbase rules
+/// demand.
+async fn cancel_order(
+    client: &HttpClient,
+    order: &StandingSwapOrder<Sofun>,
+    order_id: OrderId,
+    parent: &Block,
+    secret: &[u8; 32],
+    refund: TxOutput,
+) -> PrimitiveWitness {
+    let snapshot = client
+        .restore_membership_proof(vec![order.absolute_index_set(order_id)])
+        .await
+        .unwrap()
+        .snapshot;
+    assert_eq!(parent.hash(), snapshot.synced_hash);
+    let membership_proof = snapshot.membership_proofs[0]
+        .clone()
+        .extract_ms_membership_proof(
+            order_id.0,
+            order.offered_sender_randomness(),
+            order.offered_receiver_preimage(),
+        )
+        .unwrap();
+
+    let order_utxo = order.order_utxo();
+    let lustrations = Announcement::lustration_announcements(
+        parent.header().pow.lustration_status().unwrap(),
+        &[TransparentInput {
+            utxo: order_utxo.utxo.clone(),
+            aocl_leaf_index: order_id.0,
+            sender_randomness: order.offered_sender_randomness(),
+            receiver_preimage: order.offered_receiver_preimage(),
+        }],
+    );
+
+    let timestamp = parent.header().timestamp + NETWORK.minimum_block_time();
+    let subsidy = Block::block_subsidy(parent.header().height.next());
+    let total = subsidy + order.offered_amount();
+    let locked = total.half();
+    let liquid = total
+        .checked_sub(&locked)
+        .unwrap()
+        .checked_sub(&refund.utxo().get_native_currency_amount())
+        .unwrap();
+    let details = TransactionDetails::new(
+        UnlockedUtxo::unlock(
+            order_utxo.utxo,
+            order.lock_script().cancel(secret),
+            membership_proof,
+        ),
+        vec![
+            refund,
+            TxOutput::no_notification_as_change(
+                native_currency(locked, Some(timestamp + MINING_REWARD_TIME_LOCK_PERIOD)),
+                rand::random(),
+                rand::random(),
+            ),
+            TxOutput::no_notification_as_change(
+                native_currency(liquid, None),
+                rand::random(),
+                rand::random(),
+            ),
+        ],
+        NativeCurrencyAmount::zero(),
+        Some(subsidy),
+        timestamp,
+        MutatorSetAccumulator::from(snapshot.synced_mutator_set),
+        NETWORK,
+    )
+    .with_announcements(lustrations);
+
+    let witness = details.primitive_witness();
+    witness.validate().await.unwrap();
+    witness
+}
+
 /// A fill already mined stays set on the node until the plugin hears of the
 /// block, and the node then composes its own coinbase transaction rather than
 /// a block that spends the order twice.
@@ -169,7 +329,13 @@ async fn a_fill_already_mined_is_not_used_again() {
     let (client, mut state) = start_node().await;
     let mut plugin = SofunPlugin::new(client.clone(), NETWORK, 10).await.unwrap();
     plugin.on_event(&Event::Lagged(0)).await.unwrap();
-    let (order, block_1) = place_order(&client, &mut state, NativeCurrencyAmount::coins(10)).await;
+    let (order, block_1) = place_order(
+        &client,
+        &mut state,
+        NativeCurrencyAmount::coins(10),
+        rand::random(),
+    )
+    .await;
     assert!(matches!(
         plugin.on_event(&notified(&block_1)).await,
         Ok(Outcome::Filling(_))
@@ -202,7 +368,13 @@ async fn a_spoofed_notification_changes_nothing() {
     let (client, mut state) = start_node().await;
     let mut plugin = SofunPlugin::new(client.clone(), NETWORK, 10).await.unwrap();
     plugin.on_event(&Event::Lagged(0)).await.unwrap();
-    let (_, block_1) = place_order(&client, &mut state, NativeCurrencyAmount::coins(10)).await;
+    let (_, block_1) = place_order(
+        &client,
+        &mut state,
+        NativeCurrencyAmount::coins(10),
+        rand::random(),
+    )
+    .await;
     plugin.on_event(&notified(&block_1)).await.unwrap();
     let open_before = plugin.book().open_orders().count();
 
