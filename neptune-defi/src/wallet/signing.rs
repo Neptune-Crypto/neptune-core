@@ -9,15 +9,10 @@ use fips204::ml_dsa_44;
 use fips204::traits::KeyGen;
 use fips204::traits::SerDes;
 use fips204::traits::Signer;
-use neptune_consensus::transaction::announcement::Announcement;
 use neptune_consensus::transaction::lock_script::LockScript;
 use neptune_consensus::transaction::lock_script::LockScriptAndWitness;
-use neptune_wallet::address::generation_address::GenerationReceivingAddress;
 use neptune_wallet::address::ReceivingAddress;
 use neptune_wallet::address::SpendingKey;
-use neptune_wallet::utxo_notification::UtxoNotificationPayload;
-use serde::Deserialize;
-use serde::Serialize;
 use tasm_lib::hashing::keccak::tables::insert_tables;
 use tasm_lib::ml_dsa::helper::ExpandedPublicKey;
 use tasm_lib::ml_dsa::helper::SignatureWitness;
@@ -28,7 +23,8 @@ use tasm_lib::ml_dsa::SIGNATURE_LEN;
 use tasm_lib::prelude::Digest;
 use tasm_lib::prelude::Library;
 use tasm_lib::triton_vm::prelude::*;
-use tasm_lib::twenty_first::math::lattice;
+
+use super::address::LockScriptHashAddress;
 
 /// The number of bytes of a signed message: a kernel MAST hash, five
 /// base-field elements of eight bytes each.
@@ -262,74 +258,12 @@ impl MlDsaKey {
     ///
     /// Panics if the key is a viewing-address key. The wallet pays change to
     /// those and hands them out to no one, so they have no address.
-    pub fn to_address(&self) -> MlDsaReceivingAddress {
+    pub fn to_address(&self) -> LockScriptHashAddress {
         let ReceivingAddress::Generation(address) = self.key.to_address() else {
             panic!("only a receiving-address key's variant has an address");
         };
-        let fields: AddressFields =
-            serde_json::from_value(serde_json::to_value(*address).unwrap()).unwrap();
 
-        MlDsaReceivingAddress {
-            receiver_identifier: fields.receiver_identifier,
-            encryption_key: Box::new(fields.encryption_key),
-            receiver_postimage: fields.receiver_postimage,
-            lock: self.lock,
-        }
-    }
-}
-
-/// The address of an [`MlDsaKey`]: the key's receiving address, with the
-/// [`MlDsaLockScript`] in place of the key's hash lock.
-///
-/// Only `neptune-defi` knows it. It leaves out the post-image of the key's
-/// hash lock, which no lock script reads.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MlDsaReceivingAddress {
-    receiver_identifier: BFieldElement,
-    encryption_key: Box<lattice::kem::PublicKey>,
-    receiver_postimage: Digest,
-    lock: MlDsaLockScript,
-}
-
-/// The fields of a receiving address, by name.
-///
-/// ponytail: `neptune-wallet` neither exposes the encryption key nor builds
-/// an address from parts, so the fields go through serde. This breaks if it
-/// renames a field; the tests catch that.
-#[derive(Serialize, Deserialize)]
-struct AddressFields {
-    receiver_identifier: BFieldElement,
-    encryption_key: lattice::kem::PublicKey,
-    receiver_postimage: Digest,
-    lock_postimage: Digest,
-}
-
-impl MlDsaReceivingAddress {
-    pub fn lock_script_hash(&self) -> Digest {
-        self.lock.lock_script().hash()
-    }
-
-    /// The hash of the key's receiver preimage, which a UTXO sent to this
-    /// address commits to.
-    pub fn receiver_postimage(&self) -> Digest {
-        self.receiver_postimage
-    }
-
-    /// The announcement that notifies the key of a UTXO, encrypted as for the
-    /// key's own receiving address.
-    pub fn generate_announcement(&self, payload: &UtxoNotificationPayload) -> Announcement {
-        // Encryption does not read the hash lock's post-image, so any value
-        // stands in for it.
-        let fields = AddressFields {
-            receiver_identifier: self.receiver_identifier,
-            encryption_key: *self.encryption_key,
-            receiver_postimage: self.receiver_postimage,
-            lock_postimage: Digest::default(),
-        };
-        let address: GenerationReceivingAddress =
-            serde_json::from_value(serde_json::to_value(fields).unwrap()).unwrap();
-
-        address.generate_announcement(payload)
+        LockScriptHashAddress::new(&address, self.lock.lock_script().hash())
     }
 }
 
@@ -350,9 +284,11 @@ mod tests {
     use neptune_wallet::transaction_details::TransactionDetails;
     use neptune_wallet::transaction_output::TxOutput;
     use neptune_wallet::unlocked_utxo::UnlockedUtxo;
+    use neptune_wallet::utxo_notification::UtxoNotificationPayload;
     use proptest::prop_assert;
     use proptest::prop_assume;
     use proptest_arbitrary_interop::arb;
+    use serde::Deserialize;
     use sha2::Digest as _;
     use sha2::Sha256;
     use tasm_lib::prelude::Tip5;
@@ -545,11 +481,12 @@ mod tests {
         }
     }
 
-    /// An ML-DSA receiving address has the signing key's lock script hash,
+    /// A receiving-address key's variant address has the signing key's lock
+    /// script hash,
     /// the key's receiver post-image, and notifications that the key
     /// decrypts.
     #[test]
-    fn an_ml_dsa_receiving_address_pays_the_key_under_the_signing_keys_lock() {
+    fn a_variant_address_pays_the_key_under_the_signing_keys_lock() {
         let seed_manager = SeedManager::legacy(SecretKeyMaterial(rand::random()));
         let public_key = SigningKey::from_seed(&rand::random()).public_key();
         let key = seed_manager.spending_key(KeyType::Generation, 3).unwrap();

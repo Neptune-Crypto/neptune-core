@@ -316,17 +316,19 @@ The wallet hands out receiving addresses to receive payments from others, and
 pays change to viewing-address keys, as `neptune-core` does; it never hands out
 a symmetric key. For a 24-word phrase these are the ML-DSA variants (§2.2).
 
-**Only `neptune-defi` knows an ML-DSA receiving address,** the address of a
-receiving-address key's ML-DSA variant. An address carries the post-image of
-its hash lock, and a sender builds the lock script from it, so an address that
-asks for the ML-DSA-44 lock script must carry the key's digest and say that it
-is the variant. The ML-DSA receiving address is defined in `neptune-defi`, and
-`neptune-wallet`'s address types are not changed. A sender pays to it as to
-the key's receiving address, with the variant's lock script hash. Until other
-wallets know the format, they cannot pay a 24-word account. It leaves out the
-post-image of the key's hash lock, which no lock script reads. A
-viewing-address key's variant has no address: the wallet pays change to it
-and hands it out to no one.
+**Only `neptune-defi` knows a lock-script-hash address,** the address of a
+receiving-address key's ML-DSA variant. A receiving address carries the
+post-image of a hash lock, from which a sender builds the lock script and
+hashes it. A lock-script-hash address carries the lock script hash itself,
+and is otherwise a receiving address: a sender pays to it as to one, but
+copies the lock script hash instead of deriving it. The format is agnostic to
+the lock script, and to whether a signature scheme stands behind it; the
+sender can check neither, as it cannot check that a receiving address's
+receiver holds the hash lock's preimage. It is defined in `neptune-defi`, and
+`neptune-wallet`'s address types are not changed. Until other wallets know
+the format, they cannot pay a 24-word account. A viewing-address key's
+variant has no address: the wallet pays change to it and hands it out to no
+one.
 
 With an 18-word phrase these are `neptune-core`'s keys too, and each wallet
 advances its own index, so the two wallets can hand out the same address. A
@@ -767,8 +769,8 @@ Each phase ends with its tests passing and is committed separately.
    vectors; a transaction spending a UTXO under an ML-DSA variant validates as
    a primitive witness, and fails with a signature on another kernel or under
    another key; a variant differs from the plain key only in the lock script;
-   an ML-DSA receiving address pays the key under that lock script; the lock
-   script's cost, measured.
+   a variant's lock-script-hash address pays the key under that lock script;
+   the lock script's cost, measured.
 4. **Scanner.** First, `ObservedBlock` gains the height, `was_guessed_by`
    and the guesser's outputs with their leaf indices; test: on a RegTest
    block, they equal the block's own. Then, given a block update and the seed
@@ -831,9 +833,11 @@ Each phase ends with its tests passing and is committed separately.
   should read `neptune-core`'s wallet database for UTXOs notified off-chain.
 - What the ML-DSA-44 lock script (§2.2) does to a proof collection's proving
   time and memory. It is 971,574 cycles at padded height 2^20.
-- How an ML-DSA receiving address (§2.3) is encoded as a string. Its
-  human-readable part is `nmdga` with the network's character appended, as
-  `neptune-wallet` appends it to `nolga`; the payload is open.
+- How a lock-script-hash address (§2.3) is encoded as a string. Its
+  human-readable part is `nolsa`, Neptune Oxfoi-lattice lock-script address,
+  with the network's character appended as `neptune-wallet` appends it to
+  `nolga`. Its payload is a receiving address's, with the lock script hash in
+  place of the hash lock's post-image; the serialization is open.
 - The interface between the wallet and a hardware wallet: how the hardware
   wallet hands over the viewing node, public keys and hash-lock images, signs a
   kernel MAST hash and reveals a hash-lock secret, over which transport, and
