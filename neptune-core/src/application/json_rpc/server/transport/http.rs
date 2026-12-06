@@ -115,6 +115,12 @@ impl RpcServer {
         static SUBMIT_BLOCK: LazyLock<String> =
             LazyLock::new(|| format!("{}_{}", Namespace::Mining, RpcMethods::SubmitBlock));
 
+        // A coinbase transaction comes as a primitive witness, a transaction
+        // before its proof, which carries every lock script and its witness:
+        // an input under an ML-DSA-44 lock script alone takes about 3 MB.
+        static SET_COINBASE_TX: LazyLock<String> =
+            LazyLock::new(|| format!("{}_{}", Namespace::Mining, RpcMethods::SetCoinbaseTx));
+
         let request: JsonRequest = match serde_json::from_slice(&body) {
             Ok(req) => req,
             Err(_) => {
@@ -122,7 +128,7 @@ impl RpcServer {
             }
         };
 
-        let max_size = if request.method == *SUBMIT_TX {
+        let max_size = if request.method == *SUBMIT_TX || request.method == *SET_COINBASE_TX {
             MAX_REQUEST_SIZE_IN_BYTES
         } else if request.method == *SUBMIT_BLOCK {
             MAX_REQUEST_SIZE_FOR_BLOCK_SUBMISSION_IN_BYTES
@@ -243,6 +249,32 @@ mod tests {
             matches!(too_big, JsonResponse::Error { id: Some(id), error: JsonError::RequestBodyTooBig {..}, .. }
                 if id == json!(4)
             )
+        );
+    }
+
+    /// A coinbase transaction may be as large as a submitted transaction: a
+    /// request to set one is not refused for a size that the default limit
+    /// refuses.
+    #[apply(shared_tokio_runtime)]
+    async fn a_coinbase_transaction_may_exceed_the_default_size() {
+        let router = test_router().await;
+        let request = JsonRequest {
+            jsonrpc: Some("2.0".into()),
+            method: format!("{}_{}", Namespace::Mining, RpcMethods::SetCoinbaseTx),
+            params: json!(["a".repeat(3_000_000)]),
+            id: Some(json!(1)),
+        };
+        let request = Bytes::from(serde_json::to_vec(&request).unwrap());
+        let Json(response) = RpcServer::rpc_handler(State(router), request).await;
+        assert!(
+            !matches!(
+                response,
+                JsonResponse::Error {
+                    error: JsonError::RequestBodyTooBig { .. },
+                    ..
+                }
+            ),
+            "{response:?}"
         );
     }
 }
