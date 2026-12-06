@@ -1,7 +1,7 @@
 # The defi wallet, `neptune-defi-wallet`
 
-Status: steps 1 to 3 of the implementation plan (§8) are implemented, in
-`neptune-wallet` and `neptune-defi/src/wallet/`.
+Status: steps 1 to 4 of the implementation plan (§8) are implemented, in
+`neptune-wallet`, `neptune-defi/src/chain.rs` and `neptune-defi/src/wallet/`.
 Last updated: 2026-12-06.
 
 ---
@@ -405,12 +405,21 @@ from a phrase:
   computing them again from the guesser fraction the composer used
   (`ScanModeConfiguration::maybe_guesser_fraction`).
 
-The last two need what the driver's `ObservedBlock` does not carry today: the
-block's height, its `was_guessed_by` field, and the guesser's outputs with their
-AOCL leaf indices. `ObservedBlock` gains these fields; the driver already
-fetches the whole block, and the fields are added, so other plugins are
-unaffected. The guesser fraction is the wallet's `--guesser-fraction` option
-(§6), as it is in `neptune-core`'s recovery.
+The last two need more of a block than the transaction: its height and
+timestamp, its guesser receiver data, which says who guessed it, and the
+guesser's UTXOs. The driver's `ObservedBlock` carries these. The guesser's
+UTXOs follow the transaction's outputs in the AOCL, so their leaf indices
+follow from the number of outputs; their sender randomness is the block's
+hash. `neptune-wallet`'s scanning functions take these parts rather than a
+whole block, so that both wallets call them. The guesser fraction is the
+wallet's `--guesser-fraction` option (§6), as it is in `neptune-core`'s
+recovery.
+
+The scanner derives its keys from the seed manager, which gives no spending
+keys for an account of a 24-word phrase. Scanning such an account takes the
+keys' ML-DSA variants, whose lock script hashes come from the signing keys'
+public keys; until the wallet has those, it finds nothing announced to a
+24-word account.
 
 This logic lives in `neptune-core`'s `wallet_state.rs`. The library of
 `neptune-defi` depends on no part of the node, so the logic moves to

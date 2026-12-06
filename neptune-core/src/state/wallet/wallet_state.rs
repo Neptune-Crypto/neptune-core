@@ -791,7 +791,16 @@ impl WalletState {
 
     /// Scan the block for guesser fee UTXOs that this wallet can unlock.
     fn scan_for_guesser_fee_utxos(&self, block: &Block) -> impl Iterator<Item = IncomingUtxo> {
-        scan::guesser_fee_utxos(block, self.get_all_known_spending_keys()).into_iter()
+        scan::guesser_fee_utxos(
+            &block.header().guesser_receiver_data,
+            block.hash(),
+            block
+                .kernel
+                .guesser_fee_utxos()
+                .expect("Block argument must have guesser fee UTXOs"),
+            self.get_all_known_spending_keys(),
+        )
+        .into_iter()
     }
 
     /// check if wallet already has the provided `expected_utxo`
@@ -1291,7 +1300,12 @@ impl WalletState {
                 FeeNotificationPolicy::OffChain,
                 overriden_coinbase_distribution,
             );
-            recovered_outputs.extend(scan::composer_reward_utxos(new_block, &composer_parameters));
+            recovered_outputs.extend(scan::composer_reward_utxos(
+                new_block.header().height,
+                new_block.header().timestamp,
+                &new_block.body().transaction_kernel.outputs,
+                &composer_parameters,
+            ));
         }
 
         info!(

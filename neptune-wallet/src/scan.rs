@@ -6,9 +6,14 @@
 //! wherever it keeps its UTXOs.
 
 use itertools::Itertools;
+use neptune_consensus::block::guesser_receiver_data::GuesserReceiverData;
 use neptune_consensus::block::Block;
 use neptune_consensus::transaction::announcement::Announcement;
+use neptune_consensus::transaction::utxo::Utxo;
 use neptune_mutator_set::addition_record::AdditionRecord;
+use neptune_primitives::block_height::BlockHeight;
+use neptune_primitives::timestamp::Timestamp;
+use tasm_lib::prelude::Digest;
 use tracing::info;
 use tracing::warn;
 
@@ -69,40 +74,40 @@ pub fn utxos_announced_to_indexed_keys(
         .collect()
 }
 
-/// The guesser-fee UTXOs of `block` if one of `keys` guessed it, and none
-/// otherwise.
+/// The guesser-fee UTXOs `guesser_utxos` of the block with hash `block_hash`
+/// whose guesser is `guesser_receiver_data`, if one of `keys` guessed it, and
+/// none otherwise.
 ///
 /// A block's guesser fee is locked to the address the guesser chose. That is
 /// the dedicated guesser-fee key by default, but it is any key of the wallet
 /// when a custom mining address is configured, so every given key is checked.
 pub fn guesser_fee_utxos(
-    block: &Block,
+    guesser_receiver_data: &GuesserReceiverData,
+    block_hash: Digest,
+    guesser_utxos: Vec<Utxo>,
     keys: impl IntoIterator<Item = SpendingKey>,
 ) -> Vec<IncomingUtxo> {
     let Some(guessing_key) = keys
         .into_iter()
-        .find(|key| block.header().was_guessed_by(&key.guesser_receiver_data()))
+        .find(|key| key.guesser_receiver_data() == *guesser_receiver_data)
     else {
         return vec![];
     };
 
-    let sender_randomness = block.hash();
     let receiver_preimage = guessing_key.privacy_preimage();
-    block
-        .kernel
-        .guesser_fee_utxos()
-        .expect("Block argument must have guesser fee UTXOs")
+    guesser_utxos
         .into_iter()
         .map(|utxo| IncomingUtxo {
             utxo,
-            sender_randomness,
+            sender_randomness: block_hash,
             receiver_preimage,
             is_guesser_fee: true,
         })
         .collect_vec()
 }
 
-/// The composer-reward UTXOs of `block`, if it was composed with
+/// The composer-reward UTXOs among `outputs`, the outputs of the block at
+/// `height` with timestamp `timestamp`, if it was composed with
 /// `composer_parameters`, and none otherwise.
 ///
 /// Composer rewards carry no announcement. They are found by computing the
@@ -111,17 +116,18 @@ pub fn guesser_fee_utxos(
 /// receiver preimage find nothing, since the wallet could not spend what they
 /// produce.
 pub fn composer_reward_utxos(
-    block: &Block,
+    height: BlockHeight,
+    timestamp: Timestamp,
+    outputs: &[AdditionRecord],
     composer_parameters: &ComposerParameters,
 ) -> Vec<IncomingUtxo> {
     let Some(receiver_preimage) = composer_parameters.maybe_receiver_preimage() else {
         return vec![];
     };
 
-    let coinbase_amount = Block::block_subsidy(block.header().height);
-    let outputs = &block.body().transaction_kernel.outputs;
+    let coinbase_amount = Block::block_subsidy(height);
     composer_parameters
-        .tx_outputs(coinbase_amount, block.header().timestamp)
+        .tx_outputs(coinbase_amount, timestamp)
         .iter()
         .map(|composer_output| IncomingUtxo {
             utxo: composer_output.utxo(),
