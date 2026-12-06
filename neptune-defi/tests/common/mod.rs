@@ -4,6 +4,7 @@ use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use clap::Parser;
 use neptune_cash::api::export::GlobalStateLock;
 use neptune_cash::application::config::cli_args::Args;
 use neptune_consensus::block::Block;
@@ -16,13 +17,21 @@ pub const NETWORK: Network = Network::RegTest;
 
 /// A RegTest node with a fresh wallet, serving the JSON-RPC namespaces
 /// `neptune-defi` enables, with unrestricted access.
+#[allow(dead_code, reason = "not every test binary starts a default node")]
 pub async fn start_node() -> (HttpClient, GlobalStateLock) {
+    start_node_with_flags(&[]).await
+}
+
+/// A node as [`start_node`] starts it, with the command-line flags `flags`
+/// as well.
+pub async fn start_node_with_flags(flags: &[&str]) -> (HttpClient, GlobalStateLock) {
     async fn free_port() -> u16 {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         listener.local_addr().unwrap().port()
     }
 
-    let mut args = Args::default_with_network(NETWORK);
+    let mut args = Args::parse_from(["neptune-core"].iter().chain(flags));
+    args.network = NETWORK;
     args.peer_port = free_port().await;
     args.quic_port = free_port().await;
     args.tcp_port = free_port().await;

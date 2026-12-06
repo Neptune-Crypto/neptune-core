@@ -192,38 +192,8 @@ impl<C: RpcApi> Chain for RpcChain<C> {
             .map_err(ChainError::Rpc)?
             .kernel
             .ok_or(ChainError::Unknown(hash))?;
-        let transaction = kernel.body.transaction_kernel;
 
-        // The body's accumulator counts the transaction's outputs but not the
-        // guesser's, which come after them. It counts fewer leafs than the
-        // transaction has outputs if and only if the node is wrong.
-        let first_leaf_index = kernel
-            .body
-            .mutator_set_accumulator
-            .aocl
-            .leaf_count
-            .checked_sub(transaction.outputs.len() as u64)
-            .ok_or(ChainError::Inconsistent(hash))?;
-
-        Ok(ObservedBlock {
-            id: BlockId {
-                height: kernel.header.height,
-                hash,
-            },
-            parent: kernel.header.prev_block_digest,
-            first_leaf_index,
-            announcements: transaction
-                .announcements
-                .into_iter()
-                .map(Into::into)
-                .collect(),
-            outputs: transaction.outputs.into_iter().map(Into::into).collect(),
-            spent: transaction
-                .inputs
-                .into_iter()
-                .map(|input| input.absolute_indices)
-                .collect(),
-        })
+        ObservedBlock::from_kernel(hash, &kernel.into()).ok_or(ChainError::Inconsistent(hash))
     }
 
     async fn tip(&self) -> Result<Digest, ChainError> {
@@ -240,7 +210,9 @@ impl<C: RpcApi> Chain for RpcChain<C> {
 mod tests {
     use std::collections::HashMap;
 
+    use neptune_consensus::block::guesser_receiver_data::GuesserReceiverData;
     use neptune_primitives::block_height::BlockHeight;
+    use neptune_primitives::timestamp::Timestamp;
 
     use super::*;
 
@@ -264,16 +236,23 @@ mod tests {
         /// Add the block `name` at `height` with parent `parent`, and make it
         /// the tip.
         fn add(&mut self, name: &str, height: u64, parent: &str) {
+            let id = BlockId {
+                height: BlockHeight::new(height.into()),
+                hash: hash(name),
+            };
             let block = ObservedBlock {
-                id: BlockId {
-                    height: BlockHeight::new(height.into()),
-                    hash: hash(name),
-                },
+                id,
                 parent: hash(parent),
+                timestamp: Timestamp::default(),
                 first_leaf_index: 0,
                 announcements: vec![],
                 outputs: vec![],
                 spent: vec![],
+                guesser_receiver_data: GuesserReceiverData {
+                    receiver_digest: Digest::default(),
+                    lock_script_hash: Digest::default(),
+                },
+                guesser_utxos: vec![],
             };
             self.blocks.insert(hash(name), block);
             self.tip = Some(hash(name));

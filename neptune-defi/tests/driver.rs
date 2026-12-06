@@ -59,3 +59,44 @@ async fn a_driver_follows_the_node_over_json_rpc() {
         driver.state().0
     );
 }
+
+/// An observed block's timestamp and guesser are the block's, and so are its
+/// guesser outputs, which follow its transaction's outputs in the AOCL.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_observed_block_has_the_blocks_guesser_outputs() {
+    let (_, mut state) = start_node().await;
+    let mut blocks = vec![];
+    for _ in 0..3 {
+        blocks.push(mine_block(&mut state).await);
+    }
+
+    for (block, next) in blocks.iter().zip(&blocks[1..]) {
+        let observed = ObservedBlock::from(block);
+        assert_eq!(block.header().timestamp, observed.timestamp);
+        assert_eq!(
+            block.header().guesser_receiver_data,
+            observed.guesser_receiver_data
+        );
+        assert_eq!(
+            block.kernel.guesser_fee_utxos().unwrap(),
+            observed.guesser_utxos
+        );
+
+        let (leafs, addition_records): (Vec<_>, Vec<_>) = observed
+            .guesser_outputs()
+            .map(|(leaf, addition_record, _)| (leaf, addition_record))
+            .unzip();
+        assert_eq!(
+            block.guesser_fee_addition_records().unwrap(),
+            addition_records
+        );
+        assert_eq!(2, leafs.len());
+        assert_eq!(
+            observed.first_leaf_index + observed.outputs.len() as u64,
+            leafs[0]
+        );
+        assert_eq!(leafs[0] + 1, leafs[1]);
+        assert_eq!(block.body().max_aocl_leaf_index(), leafs[1]);
+        assert_eq!(ObservedBlock::from(next).first_leaf_index, leafs[1] + 1);
+    }
+}

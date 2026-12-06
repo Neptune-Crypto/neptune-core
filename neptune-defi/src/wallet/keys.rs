@@ -36,6 +36,7 @@ use hmac::Mac;
 use k256::elliptic_curve::PrimeField;
 use k256::FieldBytes;
 use k256::Scalar;
+use neptune_primitives::block_height::BlockHeight;
 use neptune_wallet::address::elliptic_curve_hybrid::EcHybridKey;
 use neptune_wallet::address::elliptic_curve_hybrid::ELLIPTIC_CURVE_HYBRID_ADDRESS_FLAG;
 use neptune_wallet::address::generation_address::GenerationSpendingKey;
@@ -46,6 +47,8 @@ use neptune_wallet::address::viewing_address::ViewingAddressKey;
 use neptune_wallet::address::viewing_address::VIEWING_ADDRESS_FLAG;
 use neptune_wallet::address::KeyType;
 use neptune_wallet::address::SpendingKey;
+use neptune_wallet::composer_parameters::ComposerParameters;
+use neptune_wallet::fee_notification_policy::FeeNotificationPolicy;
 use neptune_wallet::secret_key_material::SecretKeyMaterial;
 use neptune_wallet::wallet_entropy::WalletEntropy;
 use neptune_wallet::wallet_file::WalletFile;
@@ -484,6 +487,28 @@ impl SeedManager {
             Entropy::Legacy(secret) => {
                 Some(WalletEntropy::new(**secret).nth_spending_key(key_type, index))
             }
+            Entropy::Viewing(_) => None,
+        }
+    }
+
+    /// The parameters with which `neptune-core` composed the block at
+    /// `height`, giving the guesser `guesser_fraction` of the reward, for an
+    /// 18-word phrase; `neptune-core`'s recovery derives them the same way.
+    ///
+    /// None for an account of a 24-word phrase, whose keys `neptune-core`
+    /// never composes with.
+    pub fn composer_parameters(
+        &self,
+        height: BlockHeight,
+        guesser_fraction: f64,
+    ) -> Option<ComposerParameters> {
+        match &self.entropy {
+            Entropy::Legacy(secret) => Some(WalletEntropy::new(**secret).composer_parameters(
+                height,
+                guesser_fraction,
+                FeeNotificationPolicy::OffChain,
+                None,
+            )),
             Entropy::Viewing(_) => None,
         }
     }

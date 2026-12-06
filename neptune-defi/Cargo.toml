@@ -72,6 +72,8 @@ hex = "0.4"
 neptune-defi = { path = ".", features = ["arbitrary-impls", "test-stand-in"] }
 
 neptune-cash = { version = "0.20.1", path = "../neptune-core" }
+neptune-database = { version = "0.20.1", path = "../neptune-database" }
+neptune-mempool = { version = "0.20.1", path = "../neptune-mempool" }
 
 proptest = "1.7"
 proptest-arbitrary-interop = "0.1"
