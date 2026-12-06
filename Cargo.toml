@@ -134,9 +134,3 @@ panic = "abort"
 [profile.dist]
 inherits = "release"
 lto = "thin"
-
-# tasm-lib's SHA3-256 and ML-DSA-44 snippets are on its master branch but in no
-# release yet. Remove this patch, and require that release in every crate, once
-# it is published.
-[patch.crates-io]
-tasm-lib = { git = "https://github.com/TritonVM/tasm-lib.git", rev = "860b7e34" }

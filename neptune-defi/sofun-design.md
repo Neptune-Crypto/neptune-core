@@ -1858,7 +1858,7 @@ any vault.
 
 ### Phase 1b — SHA3-256 cancel path
 - [x] tasm-lib with SHA3-256, pinned to `860b7e34` until it is released
-- [ ] The pin replaced by tasm-lib's release
+- [x] The pin replaced by tasm-lib's release, 9.1.1
 - [x] Path selector and SHA3-256 cancel path in `SsoLockScript`; the path (a)
       tests above rerun with the cancel secret
 - [x] Unit test: a zero selector with a correct secret fails without the

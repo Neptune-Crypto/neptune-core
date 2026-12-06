@@ -6571,8 +6571,9 @@ dependencies = [
 
 [[package]]
 name = "tasm-lib"
-version = "9.0.0"
-source = "git+https://github.com/TritonVM/tasm-lib.git?rev=860b7e34#860b7e348c2e30d915600a36e633e584c21c2723"
+version = "9.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dbf010450316bdfd3000682fd0af1880a5df7bf737ce540b1e9aab45a9fd230d"
 dependencies = [
  "anyhow",
  "arbitrary",
@@ -6593,8 +6594,9 @@ dependencies = [
 
 [[package]]
 name = "tasm-object-derive"
-version = "9.0.0"
-source = "git+https://github.com/TritonVM/tasm-lib.git?rev=860b7e34#860b7e348c2e30d915600a36e633e584c21c2723"
+version = "9.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78ebd10dc7a90e913ecd540d4b6ae4866b98e97a7eaf4f9482ff487c932ca9c9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7200,9 +7202,9 @@ dependencies = [
 
 [[package]]
 name = "triton-air"
-version = "9.0.1"
+version = "9.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e11957cc2567356d80702c9a6461bbc934cde12f28ab9abe44dbef6fb415c8f"
+checksum = "5856cea7973b751756a9ccfa4daac02fe922da60324e3aa3e03a2f1483b36e0e"
 dependencies = [
  "arbitrary",
  "itertools",
@@ -7214,9 +7216,9 @@ dependencies = [
 
 [[package]]
 name = "triton-constraint-builder"
-version = "9.0.1"
+version = "9.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5a2e4d1536f4f019758aac131cd7ef2a631c8f77459a5d06daa577ea41aab22"
+checksum = "9ddcd26177e9fd5eb4d6c833d2e283add980150eb389328a4f2b08e8b35af136"
 dependencies = [
  "itertools",
  "prettyplease",
@@ -7232,9 +7234,9 @@ dependencies = [
 
 [[package]]
 name = "triton-constraint-circuit"
-version = "9.0.1"
+version = "9.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42704802a387e46aa2d39bf869df8fa4678d8c2a9f6484b22b104b0812e87bbf"
+checksum = "9650950c2283835fe9d2e09da8ead2a9d779b1f45deab5b47f3808f68957d1dc"
 dependencies = [
  "arbitrary",
  "itertools",
@@ -7247,9 +7249,9 @@ dependencies = [
 
 [[package]]
 name = "triton-isa"
-version = "9.0.1"
+version = "9.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88cef36712c962891c52bbe5f78793daefccb2f616374fee6d85a03ff5b136cf"
+checksum = "684d53a1e57765f81a6c7f4295e371eb7c1b1c3d2430b9458401f37d0ea78984"
 dependencies = [
  "arbitrary",
  "get-size2",
@@ -7266,9 +7268,9 @@ dependencies = [
 
 [[package]]
 name = "triton-vm"
-version = "9.0.1"
+version = "9.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a74420b62092a7aa1a021ec2fcce6456f723165d6d77c009fb4afc5005491bd"
+checksum = "d63386ca96710704ff83fa0afd7e76effef6df5a1a248e04712c45a90c6605f3"
 dependencies = [
  "arbitrary",
  "colored 3.1.1",
@@ -7305,9 +7307,9 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "twenty-first"
-version = "3.1.1"
+version = "3.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33fbf487eb00d31e5c957491d92a6ef06a8920c44b8a8c40950b67f38d2c3314"
+checksum = "198e5c03123a6f76c9b460d449d1e0b951f85f0df5254e560fb20f142f22667b"
 dependencies = [
  "arbitrary",
  "bfieldcodec_derive",
