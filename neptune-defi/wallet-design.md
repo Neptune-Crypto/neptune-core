@@ -545,16 +545,12 @@ those and not every block:
   when `--guesser-fraction` is set or the user asks.
 
 The index keeps at most 10,000 heights per flag and receiver id
-(`MAX_NUM_BLOCKS_IN_LOOKUP_LIST`). For a key that reached the cap, the wallet
-asks a new RPC, `utxoindex_blockHeightsByFlag(flag, receiver_id, from, to)`,
-with the key's flag and receiver id, and warns. The index keys announcements
-by flag and receiver id, the first two elements of an announcement. The new
-RPC walks the index's per-block lists of flags and receiver ids
-(`AnnouncementsByBlock`) over the range and returns the heights whose list
-holds the flag, and the receiver id if one is given; it has no cap. It reads
-no block, changes no part of the index's schema, and needs no migration. It
-also serves any protocol that announces under one flag with varying second
-elements, such as vaults (§4.1).
+(`MAX_NUM_BLOCKS_IN_LOOKUP_LIST`). A list that is full takes no further
+height, so a list of fewer than 10,000 heights is complete, and a full one is
+complete up to its last height. For a key whose list is full, the wallet reads
+the announcements of every block after that height with
+`archival_getBlockAnnouncements`, one block per call, and warns. This needs no
+change to `neptune-core`.
 
 ## 4. Contracts that plug into the wallet
 
@@ -596,10 +592,11 @@ contract of their own.
 
 Every vault is announced on chain, with its UTXO and both randomnesses, so that
 anyone can spend it. `neptune-sofun` records every vault announcement of its
-type scripts, and drops a vault when it is spent. It catches up with
-`utxoindex_blockHeightsByFlag` (§3.6), with the vault flag and no receiver id: a
-vault announcement's second element is its sender randomness, so no receiver id
-finds all vaults.
+type scripts, and drops a vault when it is spent. A vault announcement's second
+element is its sender randomness, so the UTXO index, which keys announcements
+by their first two elements, cannot find all vaults. `neptune-sofun` therefore
+catches up by reading the announcements of every block from the first vault's
+height, with `archival_getBlockAnnouncements`.
 
 A deposit outputs a new vault holding NPT and a vNPT token of as much. A
 withdrawal burns vNPT and takes as much NPT from a vault. vNPT is redeemable
@@ -804,14 +801,11 @@ Each phase ends with its tests passing and is committed separately.
    wallet finds, on a RegTest chain with on-chain, guesser-fee and
    composer-reward UTXOs.
 5. **State and catching up.** Persistence, keyed by account, the birthday, and
-   rollback with the driver; `utxoindex_blockHeightsByFlag` in `neptune-core`
-   and `neptune-rpc`; `Driver::resume`, `Driver::catch_up` and `Chain::blocks`
-   (§3.6). Tests: a reorganization restores the earlier state; a restart resumes
-   where it stopped; `utxoindex_blockHeightsByFlag` returns exactly the heights
-   in its range whose blocks announce under the flag, with any second element or
-   the one given; catching up from a birthday on RegTest finds exactly the
-   UTXOs and spends that following the chain block by block finds; a
-   reorganization during the catch-up is followed.
+   rollback with the driver; `Driver::resume`, `Driver::catch_up` and
+   `Chain::blocks` (§3.6). Tests: a reorganization restores the earlier state;
+   a restart resumes where it stopped; catching up from a birthday on RegTest
+   finds exactly the UTXOs and spends that following the chain block by block
+   finds; a reorganization during the catch-up is followed.
 6. **Building.** NPT sends and consolidation. Tests: both validate as a
    primitive witness; change goes to a viewing-address key; selection takes the
    largest UTXOs up to the input cap and refuses an amount beyond them;
@@ -835,7 +829,7 @@ Each phase ends with its tests passing and is committed separately.
    once it has registered, a UTXO carrying them before then is kept and becomes
    spendable at registration, and a transaction it names is confirmed.
 10. **Vaults in `neptune-sofun`** (§4.1). Vault tracking, catching up with
-   `utxoindex_blockHeightsByFlag`, the random choice of vault, deposits,
+   `archival_getBlockAnnouncements`, the random choice of vault, deposits,
    withdrawals and vNPT sends. Tests: every kind validates as a primitive
    witness; a partial withdrawal outputs a vault with the rest; a withdrawal
    never chooses a vault that an unconfirmed transaction of its own spends;
@@ -869,3 +863,6 @@ Each phase ends with its tests passing and is committed separately.
   their namespace, how a contract registers its type scripts, how the wallet
   asks a contract for a witness, and how a
   graphical wallet reaches a contract's operations, such as a deposit.
+- Whether catching up on vaults by reading every block's announcements, one
+  `archival_getBlockAnnouncements` call per block, is fast enough on a long
+  chain, or whether `neptune-core` should answer a query by flag alone.
