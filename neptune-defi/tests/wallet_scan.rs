@@ -201,7 +201,7 @@ async fn catching_up_finds_what_following_the_chain_finds() {
         .await
         .unwrap();
     let path = wallet_directory.join("defi-account-0.json");
-    save(&stopped, &path).unwrap();
+    save(&stopped, &path, None).unwrap();
     drop(stopped);
 
     for spent in &blocks[..2] {
@@ -212,6 +212,7 @@ async fn catching_up_finds_what_following_the_chain_finds() {
 
     let mut resumed = load(
         &path,
+        None,
         Scanner::new(
             SeedManager::from_wallet_dat(&wallet_directory).unwrap(),
             ScanModeConfiguration::default().num_future_keys() as u64,

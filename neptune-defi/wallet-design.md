@@ -510,6 +510,24 @@ The phrase, the passphrase, the BIP-39 seed, every BIP-32 node, the stored
 one included, the signing keys and the viewing entropy are zeroized when
 dropped, as `WalletEntropy`'s secret is.
 
+Each account's state is kept in a *state file*, readable only by the user. It
+shows the account's balance and which transactions spend its UTXOs, and for
+an 18-word phrase it holds the receiver preimages that unlock guesser-fee
+UTXOs, so it is encrypted whenever the key file is. It is, byte for byte:
+
+- a version byte, 1;
+- a flag byte, 0 for plaintext and 1 for encrypted;
+- if encrypted, a random 12-byte nonce;
+- the state as JSON, or its AES-256-GCM ciphertext and 16-byte tag, with the
+  version and flag bytes as associated data.
+
+The state is saved after every block, so its key is not derived from the
+passphrase by PBKDF2 each time. It is the first 32 bytes of HMAC-SHA512, under
+the key of the node in the key file, of the label `neptune-defi wallet state`.
+The wallet decrypts the key file at start, so the state key costs no further
+prompt. A state file is read only under the key it was written with, and an
+encrypted one is refused without a key, as a plaintext one is with one.
+
 The wallet's state rolls back with the driver on a reorganization. A wallet
 created from a phrase scans from a *birthday*, a height the user gives, by
 default the genesis block.

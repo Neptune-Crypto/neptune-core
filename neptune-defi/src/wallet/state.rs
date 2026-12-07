@@ -5,6 +5,10 @@
 //! window, and the blocks its driver applied. [`save`] writes these to a file
 //! and [`load`] reads them back, so that a restarted wallet catches up from
 //! the block it applied last.
+//!
+//! The file reveals the account's balance and which transactions spend its
+//! UTXOs, so only the user may read it, and when the key file is encrypted,
+//! the state file is encrypted too, under the key file's [`StateKey`].
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -12,13 +16,18 @@ use std::io;
 use std::io::Write;
 use std::path::Path;
 
+use aes_gcm::aead::Aead;
+use aes_gcm::aead::Payload;
+use aes_gcm::Nonce;
 use neptune_consensus::transaction::utxo::Utxo;
 use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
 use neptune_wallet::address::KeyType;
 use serde::Deserialize;
 use serde::Serialize;
 use tasm_lib::prelude::Digest;
+use zeroize::Zeroizing;
 
+use super::keys::StateKey;
 use super::scan::FoundUtxo;
 use super::scan::Scanner;
 use crate::chain::BlockId;
@@ -131,8 +140,7 @@ impl ChainState for WalletState {
     }
 }
 
-/// What [`save`] writes.
-// ponytail: no version field; add one with the first change to this format.
+/// What [`save`] writes, as JSON.
 #[derive(Serialize, Deserialize)]
 struct Saved {
     applied: Vec<BlockId>,
@@ -140,22 +148,76 @@ struct Saved {
     utxos: Vec<WalletUtxo>,
 }
 
-/// Write the state of `driver` to `path`.
+/// The only version of the state file.
+const STATE_FILE_VERSION: u8 = 1;
+
+/// The state file's flag for JSON in plaintext.
+const STATE_FILE_PLAINTEXT: u8 = 0;
+
+/// The state file's flag for encrypted JSON.
+const STATE_FILE_ENCRYPTED: u8 = 1;
+
+const STATE_FILE_NONCE_LEN: usize = 12;
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// Write the state of `driver` to `path`, encrypted under `key` if one is
+/// given.
+///
+/// The file is a version byte, 1, and a flag byte. If the flag is 0, the
+/// state follows as JSON. If it is 1, a random 12-byte nonce follows, and then
+/// the AES-256-GCM encryption of the JSON under `key`, with its tag, and with
+/// the version and flag bytes as associated data.
 ///
 /// The file is replaced only once the new one is on disk, so a crash leaves
-/// either the old state or the new one.
-pub fn save(driver: &Driver<WalletState>, path: &Path) -> io::Result<()> {
+/// either the old state or the new one. On Unix, only the user may read or
+/// write it.
+pub fn save(driver: &Driver<WalletState>, path: &Path, key: Option<&StateKey>) -> io::Result<()> {
     let state = driver.state();
     let saved = Saved {
         applied: driver.applied().collect(),
         used: state.used().iter().map(|(&t, &n)| (t, n)).collect(),
         utxos: state.utxos.clone(),
     };
-    let json = serde_json::to_vec(&saved).map_err(io::Error::other)?;
+    let json = Zeroizing::new(serde_json::to_vec(&saved).map_err(io::Error::other)?);
 
+    let bytes = match key {
+        None => [&[STATE_FILE_VERSION, STATE_FILE_PLAINTEXT][..], &json].concat(),
+        Some(key) => {
+            let header = [STATE_FILE_VERSION, STATE_FILE_ENCRYPTED];
+            let nonce: [u8; STATE_FILE_NONCE_LEN] = rand::random();
+            let ciphertext = key
+                .cipher()
+                .encrypt(
+                    Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: &json,
+                        aad: &header,
+                    },
+                )
+                .map_err(|_| io::Error::other("the state cannot be encrypted"))?;
+            [&header[..], &nonce, &ciphertext].concat()
+        }
+    };
+
+    // A file left over from a crash may have other permissions, and the
+    // permissions below apply only to a new file.
     let temporary = path.with_extension("tmp");
-    let mut file = std::fs::File::create(&temporary)?;
-    file.write_all(&json)?;
+    match std::fs::remove_file(&temporary) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary)?;
+    file.write_all(&bytes)?;
     file.sync_all()?;
     std::fs::rename(&temporary, path)
 }
@@ -163,17 +225,56 @@ pub fn save(driver: &Driver<WalletState>, path: &Path) -> io::Result<()> {
 /// The driver whose state [`save`] wrote to `path`, with `scanner` to find
 /// further UTXOs, or `None` if there is no such file.
 ///
+/// `key` must be the one the file was saved under, or `None` if it was saved
+/// in plaintext; any other is refused, so that a state file is never read
+/// with the wrong key file or replaced by a plaintext one unnoticed.
 /// `scanner` must scan the keys of the account whose state was saved; it
 /// continues from the saved window.
 pub fn load(
     path: &Path,
+    key: Option<&StateKey>,
     mut scanner: Scanner,
     depth: usize,
 ) -> io::Result<Option<Driver<WalletState>>> {
-    let json = match std::fs::read(path) {
-        Ok(json) => json,
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
+    };
+
+    let json = match (bytes.as_slice(), key) {
+        ([STATE_FILE_VERSION, STATE_FILE_PLAINTEXT, json @ ..], None) => {
+            Zeroizing::new(json.to_vec())
+        }
+        ([STATE_FILE_VERSION, STATE_FILE_ENCRYPTED, rest @ ..], Some(key))
+            if rest.len() >= STATE_FILE_NONCE_LEN =>
+        {
+            let (nonce, ciphertext) = rest.split_at(STATE_FILE_NONCE_LEN);
+            Zeroizing::new(
+                key.cipher()
+                    .decrypt(
+                        Nonce::from_slice(nonce),
+                        Payload {
+                            msg: ciphertext,
+                            aad: &bytes[..2],
+                        },
+                    )
+                    .map_err(|_| {
+                        invalid("the state file was altered or saved under another key")
+                    })?,
+            )
+        }
+        ([STATE_FILE_VERSION, STATE_FILE_PLAINTEXT, ..], Some(_)) => {
+            return Err(invalid(
+                "the state file is not encrypted, but the key file is",
+            ));
+        }
+        ([STATE_FILE_VERSION, STATE_FILE_ENCRYPTED, ..], None) => {
+            return Err(invalid(
+                "the state file is encrypted, but the key file is not",
+            ));
+        }
+        _ => return Err(invalid("not a state file of this wallet")),
     };
     let saved: Saved = serde_json::from_slice(&json).map_err(io::Error::other)?;
 
@@ -189,13 +290,15 @@ pub fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wallet::keys::Phrase;
+    use crate::wallet::keys::StoredNode;
     use crate::wallet::scan::tests::account;
     use crate::wallet::scan::tests::block;
     use crate::wallet::scan::tests::pay;
+    use crate::wallet::scan::tests::PHRASE;
 
     fn state() -> WalletState {
-        let (seed_manager, public_keys) = account();
-        WalletState::new(Scanner::ml_dsa(seed_manager, public_keys, 3))
+        WalletState::new(scanner())
     }
 
     /// A block that creates a UTXO at index 2 of the receiving-address keys.
@@ -232,10 +335,24 @@ mod tests {
         assert_eq!(before, state.utxos());
     }
 
-    /// A saved driver loads with the same blocks applied, the same UTXOs and
-    /// the same window, and a missing file loads as none.
-    #[test]
-    fn a_saved_driver_loads_as_it_was() {
+    fn scanner() -> Scanner {
+        let (seed_manager, public_keys) = account();
+        Scanner::ml_dsa(seed_manager, public_keys, 3)
+    }
+
+    /// The state key of the stored node of `phrase`, with `passphrase` the
+    /// BIP-39 passphrase.
+    fn state_key(phrase: &str, passphrase: &str) -> StateKey {
+        let node = Phrase::parse(phrase)
+            .unwrap()
+            .coin_type_node(passphrase)
+            .unwrap();
+        StoredNode::CoinType(node).state_key()
+    }
+
+    /// A driver that applied a block creating a UTXO and one spending it, and
+    /// a fresh directory.
+    fn saved_driver() -> (Driver<WalletState>, std::path::PathBuf) {
         let mut state = state();
         let created = creating();
         state.apply(&created);
@@ -247,24 +364,82 @@ mod tests {
             .join("neptune-defi-tests")
             .join(format!("{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("account-0.json");
-        save(&driver, &path).unwrap();
+        (driver, directory)
+    }
 
-        let (seed_manager, public_keys) = account();
-        let scanner = Scanner::ml_dsa(seed_manager, public_keys, 3);
-        let loaded = load(&path, scanner, 10).unwrap().unwrap();
-        assert_eq!(
-            driver.applied().collect::<Vec<_>>(),
-            loaded.applied().collect::<Vec<_>>()
-        );
-        assert_eq!(driver.state().utxos(), loaded.state().utxos());
-        assert_eq!(driver.state().used(), loaded.state().used());
-        assert_eq!(Some(&3), loaded.state().used().get(&KeyType::Generation));
+    /// A saved driver loads with the same blocks applied, the same UTXOs and
+    /// the same window, in plaintext and encrypted alike, and a missing file
+    /// loads as none.
+    #[test]
+    fn a_saved_driver_loads_as_it_was() {
+        let (driver, directory) = saved_driver();
+        let key = state_key(PHRASE, "");
+        for key in [None, Some(&key)] {
+            let path = directory.join("account-0.json");
+            save(&driver, &path, key).unwrap();
 
-        let (seed_manager, public_keys) = account();
-        let scanner = Scanner::ml_dsa(seed_manager, public_keys, 3);
-        assert!(load(&directory.join("none.json"), scanner, 10)
+            let loaded = load(&path, key, scanner(), 10).unwrap().unwrap();
+            assert_eq!(
+                driver.applied().collect::<Vec<_>>(),
+                loaded.applied().collect::<Vec<_>>()
+            );
+            assert_eq!(driver.state().utxos(), loaded.state().utxos());
+            assert_eq!(driver.state().used(), loaded.state().used());
+            assert_eq!(Some(&3), loaded.state().used().get(&KeyType::Generation));
+        }
+
+        assert!(load(&directory.join("none.json"), None, scanner(), 10)
             .unwrap()
             .is_none());
+    }
+
+    /// An encrypted state file shows none of the state, and loads only under
+    /// the key it was saved under: not under another key, not without one,
+    /// and not once altered. A plaintext file does not load under a key. On
+    /// Unix, only the user may read or write either.
+    #[test]
+    fn a_state_file_loads_only_under_its_own_key() {
+        let (driver, directory) = saved_driver();
+        let key = state_key(PHRASE, "");
+        let other = state_key(PHRASE, "another passphrase");
+
+        let encrypted = directory.join("encrypted.json");
+        save(&driver, &encrypted, Some(&key)).unwrap();
+        let bytes = std::fs::read(&encrypted).unwrap();
+        assert_eq!([STATE_FILE_VERSION, STATE_FILE_ENCRYPTED], bytes[..2]);
+        let shown = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        assert!(!shown(b"utxos"));
+        assert!(!shown(b"applied"));
+
+        for wrong in [Some(&other), None] {
+            assert_eq!(
+                io::ErrorKind::InvalidData,
+                load(&encrypted, wrong, scanner(), 10).unwrap_err().kind()
+            );
+        }
+        for position in [1, 2, bytes.len() - 1] {
+            let mut altered = bytes.clone();
+            altered[position] ^= 1;
+            std::fs::write(&encrypted, &altered).unwrap();
+            assert!(load(&encrypted, Some(&key), scanner(), 10).is_err());
+        }
+
+        let plaintext = directory.join("plaintext.json");
+        save(&driver, &plaintext, None).unwrap();
+        assert_eq!(
+            io::ErrorKind::InvalidData,
+            load(&plaintext, Some(&key), scanner(), 10)
+                .unwrap_err()
+                .kind()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&encrypted, &plaintext] {
+                let mode = std::fs::metadata(path).unwrap().permissions().mode();
+                assert_eq!(0o600, mode & 0o777);
+            }
+        }
     }
 }
