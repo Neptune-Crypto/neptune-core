@@ -23,6 +23,7 @@ use tasm_lib::prelude::Digest;
 use tasm_lib::prelude::Tip5;
 
 use super::keys::SeedManager;
+use super::signing::MlDsaKey;
 use super::signing::PublicKey;
 use crate::chain::ObservedBlock;
 
@@ -41,6 +42,16 @@ const ML_DSA_KEY_TYPES: [KeyType; 2] = [KeyType::Generation, KeyType::ViewingAdd
 
 /// The public key of an account's signing key at an index.
 pub type PublicKeys = Box<dyn Fn(u64) -> PublicKey + Send + Sync>;
+
+/// The key that receives a transaction's change.
+#[derive(Debug, Clone)]
+pub enum ChangeKey {
+    /// A key of a type `neptune-core` knows, for an 18-word phrase.
+    Key(SpendingKey),
+
+    /// The ML-DSA variant of a key, for an account of a 24-word phrase.
+    MlDsa(MlDsaKey),
+}
 
 /// A UTXO of the wallet's, and the AOCL leaf it became.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -171,6 +182,48 @@ impl Scanner {
     pub fn resume(&mut self, used: HashMap<KeyType, u64>) {
         self.used = used;
         self.derive_keys();
+    }
+
+    /// Whether the scanner scans the ML-DSA variants of an account of a
+    /// 24-word phrase.
+    pub fn is_ml_dsa(&self) -> bool {
+        self.public_keys.is_some()
+    }
+
+    /// The type and index of the key under whose lock script the UTXOs with
+    /// lock script hash `lock_script_hash` are, and the key, if the scanner
+    /// derived it.
+    pub fn key_for(&self, lock_script_hash: Digest) -> Option<(KeyType, u64, &SpendingKey)> {
+        self.keys
+            .iter()
+            .find(|(.., hash)| *hash == lock_script_hash)
+            .map(|(key_type, index, key, _)| (*key_type, *index, key))
+    }
+
+    /// The key that receives change: the viewing-address key at the first
+    /// index at which no UTXO was found, or its ML-DSA variant for an account
+    /// of a 24-word phrase.
+    // ponytail: two transactions built before either is confirmed share a
+    // change key, which links them. Count the keys handed out in the state
+    // file if that privacy matters.
+    pub fn change_key(&self) -> ChangeKey {
+        let index = self
+            .used
+            .get(&KeyType::ViewingAddress)
+            .copied()
+            .unwrap_or(0);
+        match &self.public_keys {
+            None => ChangeKey::Key(
+                self.seed_manager
+                    .spending_key(KeyType::ViewingAddress, index)
+                    .expect("the seed manager derives viewing-address keys"),
+            ),
+            Some(public_keys) => ChangeKey::MlDsa(self.seed_manager.ml_dsa_key(
+                KeyType::ViewingAddress,
+                index,
+                &public_keys(index),
+            )),
+        }
     }
 
     /// Derive the keys that come into the window.
