@@ -637,7 +637,9 @@ min_gobbling_fee`, and a node relays a proof collection only if
 `fee ≥ n · min_relay_pctx_fee_per_input`, where `n` is the number of inputs.
 The defaults are `gobbling_fraction = 0.6`, `min_gobbling_fee = 0.01` NPT and
 `min_relay_pctx_fee_per_input = 0.0005` NPT, so the default fee is
-`max(0.01 / 0.6, n · 0.0005)` NPT, rounded up to a whole nau. Other nodes'
+`max(0.01 / 0.6, n · 0.0005)` NPT. The first term is rounded up to a whole
+nau and then raised past the loss of the upgrader's `f64` multiplication by
+the gobbling fraction, about 2^-50 of it. Other nodes'
 settings are not published, so the wallet cannot do better than their
 defaults; a user whose transaction waits raises the fee with `--fee`. The fee
 is paid from the inputs, so it enters input selection.
@@ -646,10 +648,20 @@ An upgrader raises a proof collection of at most `--max-num-proofs` proofs, 16
 by default (§5.2). A proof collection holds `4 + n + s` proofs for `n` inputs
 and `s` type scripts, so a transaction takes at most `16 − 4 − s` inputs: about
 10 for an NPT send and 9 for a vNPT send. The wallet selects the largest UTXOs
-first, up to that cap. If they do not cover the amount and the fee, it refuses
+first, up to that cap, among those unspent and released by the transaction's
+timestamp; a time-locked UTXO is spendable only after its release date. If
+they do not cover the amount and the fee, it refuses
 and says how much one transaction can pay; the user then runs `consolidate`,
 which pays the smallest UTXOs, up to the cap, to one viewing-address key of the
 wallet, as `neptune-core`'s consolidation does.
+
+Change, and a consolidation's output, go to the viewing-address key at the
+first index at which no UTXO was found, notified on chain; for an account of
+a 24-word phrase, to that key's ML-DSA variant, so that the account's signing
+key spends it. A UTXO of an ML-DSA variant is unlocked by a signature of the
+signing key at its index on the kernel's MAST hash. The kernel does not
+depend on the lock scripts' witnesses, so the wallet builds it with any
+signature standing in and then signs it.
 
 ### 5.2 Proving and submitting
 

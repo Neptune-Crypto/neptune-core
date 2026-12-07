@@ -1,4 +1,5 @@
-//! The scanner against `neptune-core`'s wallet, on RegTest.
+//! The wallet against a RegTest node: the scanner against `neptune-core`'s
+//! wallet, catching up, and building transactions.
 
 use std::collections::HashSet;
 
@@ -6,6 +7,7 @@ use neptune_cash::api::export::GlobalStateLock;
 use neptune_consensus::block::Block;
 use neptune_consensus::block::MINING_REWARD_TIME_LOCK_PERIOD;
 use neptune_consensus::transaction::announcement::Announcement;
+use neptune_consensus::transaction::primitive_witness::PrimitiveWitness;
 use neptune_consensus::transaction::transparent_input::TransparentInput;
 use neptune_consensus::transaction::utxo::Utxo;
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
@@ -14,6 +16,12 @@ use neptune_defi::chain::ObservedBlock;
 use neptune_defi::driver::Chain;
 use neptune_defi::driver::Driver;
 use neptune_defi::driver::RpcChain;
+use neptune_defi::wallet::build::consolidate;
+use neptune_defi::wallet::build::default_fee;
+use neptune_defi::wallet::build::send;
+use neptune_defi::wallet::build::BuildError;
+use neptune_defi::wallet::build::Recipient;
+use neptune_defi::wallet::build::Signer;
 use neptune_defi::wallet::keys::CoinTypeNode;
 use neptune_defi::wallet::keys::Phrase;
 use neptune_defi::wallet::keys::SeedManager;
@@ -33,7 +41,9 @@ use neptune_primitives::timestamp::Timestamp;
 use neptune_rpc_api::api::rpc::RpcApi;
 use neptune_rpc_api::model::mining::RpcPrimitiveWitness;
 use neptune_rpc_client::http::HttpClient;
+use neptune_wallet::address::generation_address::GenerationSpendingKey;
 use neptune_wallet::address::KeyType;
+use neptune_wallet::address::ReceivingAddress;
 use neptune_wallet::incoming_utxo::IncomingUtxo;
 use neptune_wallet::scan_mode_configuration::ScanModeConfiguration;
 use neptune_wallet::transaction_details::TransactionDetails;
@@ -239,6 +249,189 @@ async fn catching_up_finds_what_following_the_chain_finds() {
         assert_eq!(utxos, driver.state().utxos());
         assert_eq!(following.tip(), driver.tip());
     }
+}
+
+/// A wallet that caught up on the chain of `client`, of the node's 18-word
+/// phrase.
+async fn caught_up(client: &HttpClient, state: &GlobalStateLock) -> Driver<WalletState> {
+    let guesser_fraction = state.lock_guard().await.cli().guesser_fraction;
+    let scanner = Scanner::new(
+        node_seed_manager(state).await,
+        ScanModeConfiguration::default().num_future_keys() as u64,
+        Some(guesser_fraction),
+    );
+    let mut driver = Driver::new(WalletState::new(scanner), 10);
+    let chain = RpcChain {
+        client: client.clone(),
+    };
+    driver
+        .catch_up(BlockHeight::genesis(), &chain)
+        .await
+        .unwrap();
+    driver
+}
+
+/// The lock script hashes of a witness's outputs.
+fn output_locks(witness: &PrimitiveWitness) -> Vec<Digest> {
+    witness
+        .output_utxos
+        .utxos
+        .iter()
+        .map(Utxo::lock_script_hash)
+        .collect()
+}
+
+/// On a RegTest chain, the node's 18-word phrase builds a send and a
+/// consolidation that validate as primitive witnesses, with the default fee
+/// of their inputs, the change going to its first viewing-address key.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_18_word_wallet_builds_valid_sends_and_consolidations() {
+    let (client, mut state) = start_node().await;
+    for _ in 0..3 {
+        mine_block(&mut state).await;
+    }
+    let driver = caught_up(&client, &state).await;
+    let change_lock = node_seed_manager(&state)
+        .await
+        .spending_key(KeyType::ViewingAddress, 0)
+        .unwrap()
+        .lock_script_hash();
+
+    let recipient: ReceivingAddress = GenerationSpendingKey::derive_from_seed(rand::random())
+        .to_address()
+        .into();
+    let payment = (
+        Recipient::Address(recipient.clone()),
+        NativeCurrencyAmount::coins(1),
+    );
+    let witness = send(driver.state(), None, &client, vec![payment], None, NETWORK)
+        .await
+        .unwrap();
+    let locks = output_locks(&witness);
+    assert_eq!(2, locks.len());
+    assert!(locks.contains(&recipient.lock_script_hash()));
+    assert!(locks.contains(&change_lock));
+    assert_eq!(
+        default_fee(witness.input_utxos.utxos.len()),
+        witness.kernel.fee
+    );
+
+    let witness = consolidate(driver.state(), None, &client, None, NETWORK)
+        .await
+        .unwrap();
+    assert!(witness.input_utxos.utxos.len() >= 2);
+    assert_eq!(vec![change_lock], output_locks(&witness));
+    assert_eq!(
+        default_fee(witness.input_utxos.utxos.len()),
+        witness.kernel.fee
+    );
+}
+
+/// On a RegTest chain, an account of a 24-word phrase builds a send and a
+/// consolidation of the UTXOs of its ML-DSA variants that validate as
+/// primitive witnesses, signed by its signing keys, the change going to the
+/// ML-DSA variant of its first unused viewing-address key; and without its
+/// signer it builds none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_24_word_account_builds_valid_sends_and_consolidations() {
+    let (client, mut state) = start_node().await;
+
+    // Block 1 pays the receiving-address variant at index 0 and the
+    // viewing-address variant at index 0.
+    let genesis = state.lock_guard().await.chain.tip().clone();
+    let timestamp = Timestamp::now();
+    let subsidy = Block::block_subsidy(genesis.header().height.next());
+    let paid = NativeCurrencyAmount::coins(3);
+    let (to_receiving, receiving_announcement) = pay(&variant(KeyType::Generation, 0), paid);
+    let (to_viewing, viewing_announcement) = pay(
+        &variant(KeyType::ViewingAddress, 0),
+        subsidy.half().checked_sub(&paid).unwrap(),
+    );
+    let funding = TransactionDetails::new_with_coinbase(
+        vec![
+            to_receiving,
+            to_viewing,
+            burnt_and_locked(subsidy.half(), timestamp),
+        ],
+        subsidy,
+        NativeCurrencyAmount::zero(),
+        timestamp,
+        genesis.mutator_set_accumulator_after().unwrap(),
+        NETWORK,
+    )
+    .with_announcements([receiving_announcement, viewing_announcement]);
+    client
+        .set_coinbase_tx(Some(RpcPrimitiveWitness::from(
+            &funding.primitive_witness(),
+        )))
+        .await
+        .unwrap();
+    mine_block(&mut state).await;
+
+    let (seed_manager, public_keys) = account();
+    let mut driver = Driver::new(
+        WalletState::new(Scanner::ml_dsa(seed_manager, public_keys, 5)),
+        10,
+    );
+    let chain = RpcChain {
+        client: client.clone(),
+    };
+    driver
+        .catch_up(BlockHeight::genesis(), &chain)
+        .await
+        .unwrap();
+    assert_eq!(2, driver.state().utxos().len());
+
+    let node = coin_type_node();
+    let signer = Signer {
+        node: &node,
+        account: 0,
+    };
+    let change_lock = variant(KeyType::ViewingAddress, 1)
+        .lock()
+        .lock_script()
+        .hash();
+    let recipient = variant(KeyType::Generation, 7).to_address();
+    let payment = || {
+        (
+            Recipient::LockScriptHash(recipient.clone()),
+            NativeCurrencyAmount::coins(1),
+        )
+    };
+
+    let witness = send(
+        driver.state(),
+        Some(signer),
+        &client,
+        vec![payment()],
+        None,
+        NETWORK,
+    )
+    .await
+    .unwrap();
+    let locks = output_locks(&witness);
+    assert_eq!(2, locks.len());
+    assert!(locks.contains(&recipient.lock_script_hash()));
+    assert!(locks.contains(&change_lock));
+
+    let witness = consolidate(driver.state(), Some(signer), &client, None, NETWORK)
+        .await
+        .unwrap();
+    assert_eq!(2, witness.input_utxos.utxos.len());
+    assert_eq!(vec![change_lock], output_locks(&witness));
+
+    assert!(matches!(
+        send(
+            driver.state(),
+            None,
+            &client,
+            vec![payment()],
+            None,
+            NETWORK
+        )
+        .await,
+        Err(BuildError::NoSigner)
+    ));
 }
 
 /// The seed manager of the node's wallet.

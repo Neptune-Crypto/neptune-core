@@ -84,6 +84,11 @@ impl WalletState {
         }
     }
 
+    /// The scanner that finds the account's UTXOs, and knows their keys.
+    pub fn scanner(&self) -> &Scanner {
+        &self.scanner
+    }
+
     /// The UTXOs found, spent and unspent, in the order they were found.
     pub fn utxos(&self) -> &[WalletUtxo] {
         &self.utxos
