@@ -627,6 +627,7 @@ impl MainLoopHandler {
                 // Share on network!
                 if !self.global_state_lock.cli().secret_compositions {
                     let pmsg = MainToPeerTask::BlockProposalNotification((&block).into());
+                    info!("Sharing block proposal with connected peers.");
                     self.main_to_peer_broadcast(pmsg);
                 }
 

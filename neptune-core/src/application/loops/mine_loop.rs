@@ -948,7 +948,6 @@ pub(crate) async fn mine(
         }
 
         let (guesser_tx, guesser_rx) = oneshot::channel::<NewBlockFound>();
-        let (composer_tx, composer_rx) = oneshot::channel::<Option<(Block, Vec<ExpectedUtxo>)>>();
 
         let proposal_meets_threshold = global_state_lock
             .lock_guard()
@@ -1010,6 +1009,7 @@ pub(crate) async fn mine(
 
         let (cancel_compose_tx, cancel_compose_rx) = tokio::sync::watch::channel(());
 
+        let (composer_tx, composer_rx) = oneshot::channel::<Option<(Block, Vec<ExpectedUtxo>)>>();
         let compose = cli_args.compose;
         let mut composer_task = if !wait_for_confirmation
             && compose
@@ -1152,6 +1152,7 @@ pub(crate) async fn mine(
 
                 match new_composition {
                     Ok(Some((new_block_proposal, composer_utxos))) => {
+                        info!("Miner finished locally produced block proposal.");
                         to_main.send(MinerToMain::BlockProposal(Box::new((new_block_proposal, composer_utxos)))).await?;
                         wait_for_confirmation = true;
                     },
