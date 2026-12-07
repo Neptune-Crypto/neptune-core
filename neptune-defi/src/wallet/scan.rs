@@ -313,7 +313,8 @@ pub(crate) mod tests {
     use crate::chain::BlockId;
     use crate::wallet::keys::Phrase;
 
-    const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon \
+    pub(crate) const PHRASE: &str =
+        "abandon abandon abandon abandon abandon abandon abandon abandon \
         abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
         abandon abandon abandon abandon abandon art";
 

@@ -631,6 +631,38 @@ impl StoredNode {
             Self::CoinType(CoinTypeNode(node)) | Self::Viewing(ViewingNode(node)) => node,
         }
     }
+
+    /// The key that encrypts the wallet's state files: the first 32 bytes of
+    /// HMAC-SHA512, under the node's key, of the label `neptune-defi wallet
+    /// state`.
+    ///
+    /// BIP-32 keys its HMAC with chain codes, never with a node's key, so
+    /// this key is unrelated to every key derived from the node.
+    pub fn state_key(&self) -> StateKey {
+        let mac = Zeroizing::new(hmac_sha512(&self.node().key, &[STATE_KEY_LABEL]));
+        let mut key = Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(&mac[..32]);
+        StateKey(key)
+    }
+}
+
+/// What the state key is derived from, besides the stored node.
+const STATE_KEY_LABEL: &[u8] = b"neptune-defi wallet state";
+
+/// The key that encrypts the wallet's state files when the key file is
+/// encrypted, so that they reveal no more than the key file does.
+pub struct StateKey(Zeroizing<[u8; 32]>);
+
+impl StateKey {
+    pub(crate) fn cipher(&self) -> Aes256Gcm {
+        Aes256Gcm::new_from_slice(self.0.as_ref()).expect("AES-256 takes 32-byte keys")
+    }
+}
+
+impl fmt::Debug for StateKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("StateKey(..)")
+    }
 }
 
 /// The key file's bytes for `stored` under `passphrase`, the empty string for
