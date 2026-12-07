@@ -16,8 +16,8 @@ plugin does, builds its own transactions, proves them as far as a proof
 collection, and submits them to `neptune-core` over JSON-RPC.
 
 It reads `neptune-core` through namespaces that a node does not expose to the
-internet: the UTXO index, and the unrestricted limits of `--unsafe-rpc`
-(§3.3, §3.6). So it runs on the same host as `neptune-core`. It holds no user
+internet: the archival namespace, and the unrestricted limits of
+`--unsafe-rpc` (§3.3, §3.6). So it runs on the same host as `neptune-core`. It holds no user
 interface of its own: graphical wallets talk to it over a JSON-RPC interface
 of the kind through which they talk to `neptune-core` today (§6).
 
@@ -452,8 +452,7 @@ the UTXO, it computes the UTXO's absolute index set from these and restores the
 membership proof with `wallet_restoreMembershipProof`, as the SOFuN plugin does
 for an order. So a block costs the wallet a scan and no proof updates.
 `wallet_restoreMembershipProof` reads `neptune-core`'s archival mutator set,
-so spending requires an archival node, and catching up a node with the UTXO
-index (§3.6). One request restores at most 256
+so spending requires an archival node. One request restores at most 256
 membership proofs over the restricted RPC and at most 1,000 over the
 unrestricted one, so the wallet batches its requests by that limit.
 
@@ -520,37 +519,27 @@ default the genesis block.
 The driver applies the blocks it is notified of, and remembers at most `depth`
 of them, so by itself it neither scans from a birthday nor resumes after a
 restart. Two additions to it do. `Driver::resume(state, applied, depth)`
-restores a driver from the blocks the plugin persisted, and
-`Driver::catch_up(from_height, chain)` applies the blocks of interest from
-`from_height` to the tip, oldest first, and then hands over to the
-notifications. `Chain` gains `blocks(heights)`, backed by `wallet_getBlocks`.
-Before applying a batch, `catch_up` checks that its first block descends from
-the last one applied, and otherwise rolls back as for a reorganization. The
-wallet catches up from its birthday on its first start and from the block it
-applied last on every later one.
+restores a driver from the blocks the plugin saved, and
+`Driver::catch_up(birthday, chain)` applies every block from the child of the
+block applied last, or from the birthday if none was, to the tip, oldest
+first, and then follows the tip as a lag notice does. `Chain` gains
+`blocks(from, to)`, backed by `wallet_getBlocks`, which `catch_up` asks for
+100 blocks at a time. A block whose parent is not the block applied last is
+followed as a notification of it is, so a reorganization before or during the
+catch-up rolls the state back. `wallet_getBlocks` gives no genesis block, so
+`Chain::blocks` reads it alone, by its digest. The wallet catches up from its
+birthday on its first start and from the block it applied last on every later
+one.
 
-As `neptune-core`'s own rescan does, catching up requires a node with the UTXO
-index, run with `--utxo-index`, which implies an archival node, as spending
-does (§3.3). The index tells the wallet which blocks to fetch, so it fetches
-those and not every block:
-
-- **Announced UTXOs:** `utxoindex_blockHeightsByFlags` with the flag and
-  receiver id of every key in the look-ahead window (§3.1). When a UTXO found
-  raises the highest index used, the keys that come into the window are
-  queried in turn, until no query finds a new block.
-- **Spends:** `utxoindex_blockHeightsByAbsoluteIndexSets` for the UTXOs
-  tracked.
-- **Guesser fees and composer rewards** carry no announcement. The wallet scans
-  for them by height range, as `neptune-core`'s `rescan_guesser_rewards` does,
-  when `--guesser-fraction` is set or the user asks.
-
-The index keeps at most 10,000 heights per flag and receiver id
-(`MAX_NUM_BLOCKS_IN_LOOKUP_LIST`). A list that is full takes no further
-height, so a list of fewer than 10,000 heights is complete, and a full one is
-complete up to its last height. For a key whose list is full, the wallet reads
-the announcements of every block after that height with
-`archival_getBlockAnnouncements`, one block per call, and warns. This needs no
-change to `neptune-core`.
+Catching up reads every block, not only those the UTXO index points to.
+`ChainState::apply` takes a child of the block the state reflects, and a
+driver hands over to notifications only if the tip descends from a block it
+remembers; blocks picked from the index have gaps between them, so neither
+holds. The guesser's and the composer's rewards carry no announcement, so
+finding them reads every block anyway. Catching up therefore needs no
+`--utxo-index`. It downloads every block's kernel without its proof; if that
+proves slow, the index can choose which kernels to read in full, measured
+first.
 
 ## 4. Contracts that plug into the wallet
 
@@ -595,8 +584,8 @@ anyone can spend it. `neptune-sofun` records every vault announcement of its
 type scripts, and drops a vault when it is spent. A vault announcement's second
 element is its sender randomness, so the UTXO index, which keys announcements
 by their first two elements, cannot find all vaults. `neptune-sofun` therefore
-catches up by reading the announcements of every block from the first vault's
-height, with `archival_getBlockAnnouncements`.
+catches up as the wallet does (§3.6), reading every block from the first
+vault's height.
 
 A deposit outputs a new vault holding NPT and a vNPT token of as much. A
 withdrawal burns vNPT and takes as much NPT from a vault. vNPT is redeemable
@@ -829,7 +818,7 @@ Each phase ends with its tests passing and is committed separately.
    once it has registered, a UTXO carrying them before then is kept and becomes
    spendable at registration, and a transaction it names is confirmed.
 10. **Vaults in `neptune-sofun`** (§4.1). Vault tracking, catching up with
-   `archival_getBlockAnnouncements`, the random choice of vault, deposits,
+   `Driver::catch_up`, the random choice of vault, deposits,
    withdrawals and vNPT sends. Tests: every kind validates as a primitive
    witness; a partial withdrawal outputs a vault with the rest; a withdrawal
    never chooses a vault that an unconfirmed transaction of its own spends;
@@ -863,6 +852,3 @@ Each phase ends with its tests passing and is committed separately.
   their namespace, how a contract registers its type scripts, how the wallet
   asks a contract for a witness, and how a
   graphical wallet reaches a contract's operations, such as a deposit.
-- Whether catching up on vaults by reading every block's announcements, one
-  `archival_getBlockAnnouncements` call per block, is fast enough on a long
-  chain, or whether `neptune-core` should answer a query by flag alone.
