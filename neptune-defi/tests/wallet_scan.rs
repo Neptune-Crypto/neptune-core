@@ -283,14 +283,16 @@ fn output_locks(witness: &PrimitiveWitness) -> Vec<Digest> {
 
 /// On a RegTest chain, the node's 18-word phrase builds a send and a
 /// consolidation that validate as primitive witnesses, with the default fee
-/// of their inputs, the change going to its first viewing-address key.
+/// of their inputs, the change going to its first viewing-address key. The
+/// consolidation built after the send spends none of the send's reserved
+/// inputs, and releasing the send's reservation makes them spendable again.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_18_word_wallet_builds_valid_sends_and_consolidations() {
     let (client, mut state) = start_node().await;
     for _ in 0..3 {
         mine_block(&mut state).await;
     }
-    let driver = caught_up(&client, &state).await;
+    let mut driver = caught_up(&client, &state).await;
     let change_lock = node_seed_manager(&state)
         .await
         .spending_key(KeyType::ViewingAddress, 0)
@@ -304,27 +306,50 @@ async fn an_18_word_wallet_builds_valid_sends_and_consolidations() {
         Recipient::Address(recipient.clone()),
         NativeCurrencyAmount::coins(1),
     );
-    let witness = send(driver.state(), None, &client, vec![payment], None, NETWORK)
-        .await
-        .unwrap();
-    let locks = output_locks(&witness);
+    let sent = send(
+        driver.state_mut(),
+        None,
+        &client,
+        vec![payment],
+        None,
+        NETWORK,
+    )
+    .await
+    .unwrap();
+    let locks = output_locks(&sent);
     assert_eq!(2, locks.len());
     assert!(locks.contains(&recipient.lock_script_hash()));
     assert!(locks.contains(&change_lock));
-    assert_eq!(
-        default_fee(witness.input_utxos.utxos.len()),
-        witness.kernel.fee
-    );
+    assert_eq!(default_fee(sent.input_utxos.utxos.len()), sent.kernel.fee);
 
-    let witness = consolidate(driver.state(), None, &client, None, NETWORK)
+    let consolidated = consolidate(driver.state_mut(), None, &client, None, NETWORK)
         .await
         .unwrap();
-    assert!(witness.input_utxos.utxos.len() >= 2);
-    assert_eq!(vec![change_lock], output_locks(&witness));
+    assert!(consolidated.input_utxos.utxos.len() >= 2);
+    assert_eq!(vec![change_lock], output_locks(&consolidated));
     assert_eq!(
-        default_fee(witness.input_utxos.utxos.len()),
-        witness.kernel.fee
+        default_fee(consolidated.input_utxos.utxos.len()),
+        consolidated.kernel.fee
     );
+    let inputs = |witness: &PrimitiveWitness| -> HashSet<AbsoluteIndexSet> {
+        witness
+            .kernel
+            .inputs
+            .iter()
+            .map(|input| input.absolute_indices)
+            .collect()
+    };
+    assert!(inputs(&sent).is_disjoint(&inputs(&consolidated)));
+    assert_eq!(
+        inputs(&sent)
+            .union(&inputs(&consolidated))
+            .copied()
+            .collect::<HashSet<_>>(),
+        driver.state().reserved()
+    );
+
+    driver.state_mut().release(&sent);
+    assert_eq!(inputs(&consolidated), driver.state().reserved());
 }
 
 /// On a RegTest chain, an account of a 24-word phrase builds a send and a
@@ -399,8 +424,21 @@ async fn a_24_word_account_builds_valid_sends_and_consolidations() {
         )
     };
 
+    assert!(matches!(
+        send(
+            driver.state_mut(),
+            None,
+            &client,
+            vec![payment()],
+            None,
+            NETWORK
+        )
+        .await,
+        Err(BuildError::NoSigner)
+    ));
+
     let witness = send(
-        driver.state(),
+        driver.state_mut(),
         Some(signer),
         &client,
         vec![payment()],
@@ -414,24 +452,18 @@ async fn a_24_word_account_builds_valid_sends_and_consolidations() {
     assert!(locks.contains(&recipient.lock_script_hash()));
     assert!(locks.contains(&change_lock));
 
-    let witness = consolidate(driver.state(), Some(signer), &client, None, NETWORK)
+    // The send reserved one of the two UTXOs, which leaves nothing to
+    // consolidate until its reservation is released.
+    assert!(matches!(
+        consolidate(driver.state_mut(), Some(signer), &client, None, NETWORK).await,
+        Err(BuildError::NothingToConsolidate)
+    ));
+    driver.state_mut().release(&witness);
+    let witness = consolidate(driver.state_mut(), Some(signer), &client, None, NETWORK)
         .await
         .unwrap();
     assert_eq!(2, witness.input_utxos.utxos.len());
     assert_eq!(vec![change_lock], output_locks(&witness));
-
-    assert!(matches!(
-        send(
-            driver.state(),
-            None,
-            &client,
-            vec![payment()],
-            None,
-            NETWORK
-        )
-        .await,
-        Err(BuildError::NoSigner)
-    ));
 }
 
 /// The seed manager of the node's wallet.

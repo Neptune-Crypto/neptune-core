@@ -663,6 +663,15 @@ signing key at its index on the kernel's MAST hash. The kernel does not
 depend on the lock scripts' witnesses, so the wallet builds it with any
 signature standing in and then signs it.
 
+A transaction the wallet builds reserves its inputs, so that the next one
+spends others; two transactions spending one UTXO conflict, and only one is
+confirmed. A reservation clears when a block spends one of its inputs, comes
+back when that block is rolled back, and is saved with the state. The caller
+releases the reservation of a transaction it will not submit. The change of
+an unconfirmed transaction has no leaf yet, so it is not spendable until the
+transaction is confirmed; when the wallet refuses a send for want of funds, it
+says how much its reservations hold.
+
 ### 5.2 Proving and submitting
 
 The wallet proves a proof collection (§1.1) with `neptune-consensus`'s
@@ -828,6 +837,8 @@ Each phase ends with its tests passing and is committed separately.
 6. **Building.** NPT sends and consolidation. Tests: both validate as a
    primitive witness; change goes to a viewing-address key; selection takes the
    largest UTXOs up to the input cap and refuses an amount beyond them;
+   a second transaction spends none of the first's reserved inputs, and
+   does once the first's reservation is released or cleared by a block;
    `consolidate` merges the smallest UTXOs into one; the default fee passes both
    thresholds at 1 input and at the most inputs a raisable proof collection
    allows, and `--fee` overrides it.
