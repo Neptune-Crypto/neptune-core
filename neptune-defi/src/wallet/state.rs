@@ -1,0 +1,270 @@
+//! The wallet's UTXOs, kept in step with the chain by a [`Driver`], and saved
+//! between runs.
+//!
+//! The state of one account is its UTXOs, spent and unspent, its scanner's
+//! window, and the blocks its driver applied. [`save`] writes these to a file
+//! and [`load`] reads them back, so that a restarted wallet catches up from
+//! the block it applied last.
+
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::io;
+use std::io::Write;
+use std::path::Path;
+
+use neptune_consensus::transaction::utxo::Utxo;
+use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
+use neptune_wallet::address::KeyType;
+use serde::Deserialize;
+use serde::Serialize;
+use tasm_lib::prelude::Digest;
+
+use super::scan::FoundUtxo;
+use super::scan::Scanner;
+use crate::chain::BlockId;
+use crate::chain::ObservedBlock;
+use crate::driver::ChainState;
+use crate::driver::Driver;
+
+/// A UTXO of the wallet's: what spending it takes, the block that created it,
+/// and the block that spent it, if one did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalletUtxo {
+    pub utxo: Utxo,
+    pub sender_randomness: Digest,
+    pub receiver_preimage: Digest,
+    pub is_guesser_fee: bool,
+    pub aocl_leaf_index: u64,
+
+    /// The absolute index set that the UTXO's spend reveals.
+    pub absolute_index_set: AbsoluteIndexSet,
+
+    pub found_in: BlockId,
+    pub spent_in: Option<BlockId>,
+}
+
+impl WalletUtxo {
+    fn new(found: FoundUtxo, found_in: BlockId) -> Self {
+        Self {
+            absolute_index_set: found.absolute_index_set(),
+            utxo: found.incoming.utxo,
+            sender_randomness: found.incoming.sender_randomness,
+            receiver_preimage: found.incoming.receiver_preimage,
+            is_guesser_fee: found.incoming.is_guesser_fee,
+            aocl_leaf_index: found.aocl_leaf_index,
+            found_in,
+            spent_in: None,
+        }
+    }
+}
+
+/// The UTXOs of one account, and the scanner that finds them.
+#[derive(Debug)]
+pub struct WalletState {
+    scanner: Scanner,
+    utxos: Vec<WalletUtxo>,
+}
+
+impl WalletState {
+    /// The state of an account that has applied no block, whose UTXOs
+    /// `scanner` finds.
+    pub fn new(scanner: Scanner) -> Self {
+        Self {
+            scanner,
+            utxos: vec![],
+        }
+    }
+
+    /// The UTXOs found, spent and unspent, in the order they were found.
+    pub fn utxos(&self) -> &[WalletUtxo] {
+        &self.utxos
+    }
+
+    /// Per key type, one more than the highest index at which a UTXO was
+    /// found.
+    pub fn used(&self) -> &HashMap<KeyType, u64> {
+        self.scanner.used()
+    }
+}
+
+impl ChainState for WalletState {
+    // ponytail: collects the index sets of all unspent UTXOs on every block.
+    // Keep the set alongside the UTXOs if a catch-up measurably notices.
+    fn apply(&mut self, block: &ObservedBlock) {
+        let tracked: HashSet<AbsoluteIndexSet> = self
+            .utxos
+            .iter()
+            .filter(|utxo| utxo.spent_in.is_none())
+            .map(|utxo| utxo.absolute_index_set)
+            .collect();
+        let scanned = self.scanner.scan(block, &tracked);
+
+        let spent: HashSet<_> = scanned.spent.into_iter().collect();
+        for utxo in &mut self.utxos {
+            if utxo.spent_in.is_none() && spent.contains(&utxo.absolute_index_set) {
+                utxo.spent_in = Some(block.id);
+            }
+        }
+        self.utxos.extend(
+            scanned
+                .found
+                .into_iter()
+                .map(|found| WalletUtxo::new(found, block.id)),
+        );
+    }
+
+    /// Every block applied after `ancestor` is higher than it, so the UTXOs
+    /// they created are dropped and their spends undone by height.
+    ///
+    /// The scanner's window is not narrowed. A wider window scans more of the
+    /// account's own keys, so it finds every UTXO the narrower one finds and
+    /// no UTXO that is not the account's; `neptune-core`'s key counters do
+    /// not go back on a reorganization either.
+    fn roll_back_to(&mut self, ancestor: BlockId) {
+        let after = |id: &BlockId| id.height > ancestor.height;
+        self.utxos.retain(|utxo| !after(&utxo.found_in));
+        for utxo in &mut self.utxos {
+            if utxo.spent_in.as_ref().is_some_and(after) {
+                utxo.spent_in = None;
+            }
+        }
+    }
+}
+
+/// What [`save`] writes.
+// ponytail: no version field; add one with the first change to this format.
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    applied: Vec<BlockId>,
+    used: Vec<(KeyType, u64)>,
+    utxos: Vec<WalletUtxo>,
+}
+
+/// Write the state of `driver` to `path`.
+///
+/// The file is replaced only once the new one is on disk, so a crash leaves
+/// either the old state or the new one.
+pub fn save(driver: &Driver<WalletState>, path: &Path) -> io::Result<()> {
+    let state = driver.state();
+    let saved = Saved {
+        applied: driver.applied().collect(),
+        used: state.used().iter().map(|(&t, &n)| (t, n)).collect(),
+        utxos: state.utxos.clone(),
+    };
+    let json = serde_json::to_vec(&saved).map_err(io::Error::other)?;
+
+    let temporary = path.with_extension("tmp");
+    let mut file = std::fs::File::create(&temporary)?;
+    file.write_all(&json)?;
+    file.sync_all()?;
+    std::fs::rename(&temporary, path)
+}
+
+/// The driver whose state [`save`] wrote to `path`, with `scanner` to find
+/// further UTXOs, or `None` if there is no such file.
+///
+/// `scanner` must scan the keys of the account whose state was saved; it
+/// continues from the saved window.
+pub fn load(
+    path: &Path,
+    mut scanner: Scanner,
+    depth: usize,
+) -> io::Result<Option<Driver<WalletState>>> {
+    let json = match std::fs::read(path) {
+        Ok(json) => json,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let saved: Saved = serde_json::from_slice(&json).map_err(io::Error::other)?;
+
+    scanner.resume(saved.used.into_iter().collect());
+    let state = WalletState {
+        scanner,
+        utxos: saved.utxos,
+    };
+
+    Ok(Some(Driver::resume(state, saved.applied, depth)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wallet::scan::tests::account;
+    use crate::wallet::scan::tests::block;
+    use crate::wallet::scan::tests::pay;
+
+    fn state() -> WalletState {
+        let (seed_manager, public_keys) = account();
+        WalletState::new(Scanner::ml_dsa(seed_manager, public_keys, 3))
+    }
+
+    /// A block that creates a UTXO at index 2 of the receiving-address keys.
+    fn creating() -> ObservedBlock {
+        block(1, 0, vec![pay(KeyType::Generation, 2, true)], vec![])
+    }
+
+    /// A block that spends the first UTXO of `state` and creates another.
+    fn spending(state: &WalletState) -> ObservedBlock {
+        block(
+            2,
+            10,
+            vec![pay(KeyType::ViewingAddress, 1, true)],
+            vec![state.utxos()[0].absolute_index_set],
+        )
+    }
+
+    /// Rolling back to a block restores the UTXOs as they were after it: the
+    /// ones created later are gone, and the ones spent later are unspent.
+    #[test]
+    fn a_reorganization_restores_the_earlier_state() {
+        let mut state = state();
+        let created = creating();
+        state.apply(&created);
+        let before = state.utxos().to_vec();
+        assert_eq!(1, before.len());
+
+        let spending = spending(&state);
+        state.apply(&spending);
+        assert_eq!(2, state.utxos().len());
+        assert_eq!(Some(spending.id), state.utxos()[0].spent_in);
+
+        state.roll_back_to(created.id);
+        assert_eq!(before, state.utxos());
+    }
+
+    /// A saved driver loads with the same blocks applied, the same UTXOs and
+    /// the same window, and a missing file loads as none.
+    #[test]
+    fn a_saved_driver_loads_as_it_was() {
+        let mut state = state();
+        let created = creating();
+        state.apply(&created);
+        let spending = spending(&state);
+        state.apply(&spending);
+        let driver = Driver::resume(state, vec![created.id, spending.id], 10);
+
+        let directory = std::env::temp_dir()
+            .join("neptune-defi-tests")
+            .join(format!("{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("account-0.json");
+        save(&driver, &path).unwrap();
+
+        let (seed_manager, public_keys) = account();
+        let scanner = Scanner::ml_dsa(seed_manager, public_keys, 3);
+        let loaded = load(&path, scanner, 10).unwrap().unwrap();
+        assert_eq!(
+            driver.applied().collect::<Vec<_>>(),
+            loaded.applied().collect::<Vec<_>>()
+        );
+        assert_eq!(driver.state().utxos(), loaded.state().utxos());
+        assert_eq!(driver.state().used(), loaded.state().used());
+        assert_eq!(Some(&3), loaded.state().used().get(&KeyType::Generation));
+
+        let (seed_manager, public_keys) = account();
+        let scanner = Scanner::ml_dsa(seed_manager, public_keys, 3);
+        assert!(load(&directory.join("none.json"), scanner, 10)
+            .unwrap()
+            .is_none());
+    }
+}

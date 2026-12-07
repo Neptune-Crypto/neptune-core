@@ -12,6 +12,7 @@ use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmoun
 use neptune_database::storage::storage_vec::traits::StorageVecBase;
 use neptune_defi::chain::ObservedBlock;
 use neptune_defi::driver::Chain;
+use neptune_defi::driver::Driver;
 use neptune_defi::driver::RpcChain;
 use neptune_defi::wallet::keys::CoinTypeNode;
 use neptune_defi::wallet::keys::Phrase;
@@ -20,8 +21,12 @@ use neptune_defi::wallet::scan::FoundUtxo;
 use neptune_defi::wallet::scan::PublicKeys;
 use neptune_defi::wallet::scan::Scanner;
 use neptune_defi::wallet::signing::MlDsaKey;
+use neptune_defi::wallet::state::load;
+use neptune_defi::wallet::state::save;
+use neptune_defi::wallet::state::WalletState;
 use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
 use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
+use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::data_directory::DataDirectory;
 use neptune_primitives::mast_hash::MastHash;
 use neptune_primitives::timestamp::Timestamp;
@@ -155,6 +160,84 @@ async fn the_scanner_finds_what_neptune_cores_wallet_finds() {
         .iter()
         .filter(|found| found.incoming.utxo.lock_script_hash() != reward_lock);
     assert_eq!(4, paid.count());
+}
+
+/// Catching up from the genesis block finds exactly the UTXOs and spends that
+/// following the chain block by block finds, also when the wallet stops
+/// halfway, saves its state, and catches up again after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn catching_up_finds_what_following_the_chain_finds() {
+    let (client, mut state) = start_node_with_flags(&["--fee-notification", "off-chain"]).await;
+    let seed_manager = node_seed_manager(&state).await;
+    let data_dir = state.lock_guard().await.cli().data_dir.clone();
+    let wallet_directory = DataDirectory::get(data_dir, NETWORK)
+        .unwrap()
+        .wallet_directory_path();
+    let guesser_fraction = state.lock_guard().await.cli().guesser_fraction;
+    let wallet = || {
+        WalletState::new(Scanner::new(
+            SeedManager::from_wallet_dat(&wallet_directory).unwrap(),
+            ScanModeConfiguration::default().num_future_keys() as u64,
+            Some(guesser_fraction),
+        ))
+    };
+    let chain = RpcChain {
+        client: client.clone(),
+    };
+
+    let genesis = state.lock_guard().await.chain.tip().clone();
+    let mut following = Driver::new(wallet(), 10);
+    following.on_block(genesis.hash(), &chain).await.unwrap();
+    let mut blocks = vec![];
+    for _ in 0..3 {
+        let block = mine_block(&mut state).await;
+        following.on_block(block.hash(), &chain).await.unwrap();
+        blocks.push(block);
+    }
+
+    let mut stopped = Driver::new(wallet(), 10);
+    stopped
+        .catch_up(BlockHeight::genesis(), &chain)
+        .await
+        .unwrap();
+    let path = wallet_directory.join("defi-account-0.json");
+    save(&stopped, &path).unwrap();
+    drop(stopped);
+
+    for spent in &blocks[..2] {
+        let amount = NativeCurrencyAmount::coins(1);
+        let block = pay_self(&client, &mut state, &seed_manager, spent, amount).await;
+        following.on_block(block.hash(), &chain).await.unwrap();
+    }
+
+    let mut resumed = load(
+        &path,
+        Scanner::new(
+            SeedManager::from_wallet_dat(&wallet_directory).unwrap(),
+            ScanModeConfiguration::default().num_future_keys() as u64,
+            Some(guesser_fraction),
+        ),
+        10,
+    )
+    .unwrap()
+    .unwrap();
+    resumed
+        .catch_up(BlockHeight::genesis(), &chain)
+        .await
+        .unwrap();
+    let mut fresh = Driver::new(wallet(), 10);
+    fresh
+        .catch_up(BlockHeight::genesis(), &chain)
+        .await
+        .unwrap();
+
+    let utxos = following.state().utxos();
+    assert!(utxos.iter().any(|utxo| utxo.spent_in.is_some()));
+    assert!(utxos.iter().any(|utxo| utxo.spent_in.is_none()));
+    for driver in [&resumed, &fresh] {
+        assert_eq!(utxos, driver.state().utxos());
+        assert_eq!(following.tip(), driver.tip());
+    }
 }
 
 /// The seed manager of the node's wallet.

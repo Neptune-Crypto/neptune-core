@@ -161,6 +161,18 @@ impl Scanner {
         scanner
     }
 
+    /// Per key type, one more than the highest index at which a UTXO was
+    /// found, for the key types at which one was.
+    pub fn used(&self) -> &HashMap<KeyType, u64> {
+        &self.used
+    }
+
+    /// Continue from `used`, as [`Scanner::used`] gave it before a restart.
+    pub fn resume(&mut self, used: HashMap<KeyType, u64>) {
+        self.used = used;
+        self.derive_keys();
+    }
+
     /// Derive the keys that come into the window.
     fn derive_keys(&mut self) {
         let key_types: &[KeyType] = match self.public_keys {
@@ -287,7 +299,7 @@ impl Scanner {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use neptune_consensus::block::guesser_receiver_data::GuesserReceiverData;
     use neptune_consensus::transaction::announcement::Announcement;
     use neptune_consensus::transaction::utxo::Utxo;
@@ -307,7 +319,7 @@ mod tests {
 
     /// The seed manager of account 0 of the phrase, and the public keys of its
     /// signing keys.
-    fn account() -> (SeedManager, PublicKeys) {
+    pub(crate) fn account() -> (SeedManager, PublicKeys) {
         let node = Phrase::parse(PHRASE).unwrap().coin_type_node("").unwrap();
         let entropy = node.viewing_node(0).unwrap().viewing_entropy();
         let public_keys: PublicKeys = Box::new(move |index| {
@@ -322,7 +334,11 @@ mod tests {
     /// A UTXO paid to the key of type `key_type` at `index`, announced to it,
     /// and locked by its ML-DSA variant's lock script if `variant`, and by
     /// the key's own hash lock otherwise.
-    fn pay(key_type: KeyType, index: u64, variant: bool) -> (AdditionRecord, Announcement) {
+    pub(crate) fn pay(
+        key_type: KeyType,
+        index: u64,
+        variant: bool,
+    ) -> (AdditionRecord, Announcement) {
         let (seed_manager, public_keys) = account();
         let ml_dsa_key = seed_manager.ml_dsa_key(key_type, index, &public_keys(index));
         let lock_script_hash = if variant {
@@ -346,7 +362,7 @@ mod tests {
 
     /// The block at `height` with these outputs, the first of them leaf
     /// `first_leaf_index`, announcements and spends, and no guesser reward.
-    fn block(
+    pub(crate) fn block(
         height: u64,
         first_leaf_index: u64,
         payments: Vec<(AdditionRecord, Announcement)>,

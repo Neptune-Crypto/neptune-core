@@ -51,6 +51,17 @@ async fn a_driver_follows_the_node_over_json_rpc() {
         chain.block(unknown).await
     );
 
+    // `blocks` gives the genesis block alone, the others as the node holds
+    // them, and none beyond the tip.
+    let genesis = chain.blocks(0u64.into(), 3u64.into()).await.unwrap();
+    assert_eq!(1, genesis.len());
+    assert_eq!(blocks[0].header().prev_block_digest, genesis[0].id.hash);
+    assert_eq!(
+        blocks.iter().map(ObservedBlock::from).collect::<Vec<_>>(),
+        chain.blocks(1u64.into(), 3u64.into()).await.unwrap()
+    );
+    assert_eq!(Ok(vec![]), chain.blocks(4u64.into(), 10u64.into()).await);
+
     let mut driver = Driver::new(Applied::default(), 10);
     driver.on_block(blocks[0].hash(), &chain).await.unwrap();
     driver.on_block(blocks[2].hash(), &chain).await.unwrap();

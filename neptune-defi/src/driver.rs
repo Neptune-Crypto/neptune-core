@@ -6,11 +6,17 @@
 //! an exact sequence of changes to a [`ChainState`]: it rolls the state back to
 //! the last block the old and the new branch share, and applies every block
 //! after it, oldest first. It reads the blocks from a [`Chain`].
+//!
+//! A driver also catches up: it applies every block from a height, or from the
+//! block it applied last, to the tip, so a plugin can scan from a birthday and
+//! resume after a restart.
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 
+use neptune_consensus::block::block_kernel::BlockKernel;
+use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::block_selector::BlockSelector;
 use neptune_rpc_api::api::rpc::RpcApi;
 use neptune_rpc_api::api::rpc::RpcError;
@@ -27,7 +33,20 @@ pub trait Chain {
 
     /// The hash of the tip.
     fn tip(&self) -> impl Future<Output = Result<Digest, ChainError>> + Send;
+
+    /// The canonical blocks from height `from` to height `to`, oldest first,
+    /// or a first part of them, of at least one block if `from` is at most the
+    /// tip's height. None if `from` is beyond the tip.
+    fn blocks(
+        &self,
+        from: BlockHeight,
+        to: BlockHeight,
+    ) -> impl Future<Output = Result<Vec<ObservedBlock>, ChainError>> + Send;
 }
+
+/// The number of blocks a driver asks a [`Chain`] for at once while it catches
+/// up.
+const CATCH_UP_BATCH: u64 = 100;
 
 /// State a protocol keeps in step with the chain.
 pub trait ChainState {
@@ -105,15 +124,28 @@ impl<S: ChainState> Driver<S> {
     /// reorganization if and only if the new branch leaves the old one within
     /// the last `depth` blocks applied.
     pub fn new(state: S, depth: usize) -> Self {
+        Self::resume(state, vec![], depth)
+    }
+
+    /// A driver for `state`, which reflects the blocks `applied`, oldest
+    /// first, as [`Driver::applied`] gave them before a restart. Of those it
+    /// remembers the last `depth`.
+    pub fn resume(state: S, applied: Vec<BlockId>, depth: usize) -> Self {
         assert!(
             depth > 0,
             "a driver remembers at least the block applied last"
         );
+        let skip = applied.len().saturating_sub(depth);
         Self {
             state,
-            applied: VecDeque::new(),
+            applied: applied.into_iter().skip(skip).collect(),
             depth,
         }
+    }
+
+    /// The last blocks applied, oldest first, at most `depth` of them.
+    pub fn applied(&self) -> impl Iterator<Item = BlockId> + '_ {
+        self.applied.iter().copied()
     }
 
     pub fn state(&self) -> &S {
@@ -159,14 +191,51 @@ impl<S: ChainState> Driver<S> {
             self.applied.truncate(position + 1);
         }
         for block in branch.iter().rev() {
-            self.state.apply(block);
-            self.applied.push_back(block.id);
-            if self.applied.len() > self.depth {
-                self.applied.pop_front();
-            }
+            self.push(block);
         }
 
         Ok(())
+    }
+
+    /// Apply `block`, a child of the block applied last.
+    fn push(&mut self, block: &ObservedBlock) {
+        self.state.apply(block);
+        self.applied.push_back(block.id);
+        if self.applied.len() > self.depth {
+            self.applied.pop_front();
+        }
+    }
+
+    /// Apply every block from the child of the block applied last, or from
+    /// height `birthday` if none was, to the tip, oldest first.
+    ///
+    /// The blocks are read from `chain` in batches. A block whose parent is
+    /// not the block applied last is followed as a notification of it is, so
+    /// a reorganization before or during the catch-up rolls the state back.
+    /// Blocks found after the last batch are followed as a lag notice is. An
+    /// error leaves the state at the block applied last.
+    pub async fn catch_up(
+        &mut self,
+        birthday: BlockHeight,
+        chain: &impl Chain,
+    ) -> Result<(), DriverError> {
+        loop {
+            let from = self.tip().map_or(birthday, |tip| tip.height.next());
+            let to = BlockHeight::from(from.value() + CATCH_UP_BATCH - 1);
+            let blocks = chain.blocks(from, to).await?;
+            if blocks.is_empty() {
+                break;
+            }
+            for block in &blocks {
+                if self.tip().is_none_or(|tip| tip.hash == block.parent) {
+                    self.push(block);
+                } else {
+                    self.on_block(block.id.hash, chain).await?;
+                }
+            }
+        }
+
+        self.on_lagged(chain).await
     }
 
     /// Follow a notice that notifications were missed, by following the tip.
@@ -203,6 +272,40 @@ impl<C: RpcApi> Chain for RpcChain<C> {
             .await
             .map_err(ChainError::Rpc)?
             .digest)
+    }
+
+    /// `wallet_getBlocks` gives no genesis block, so the genesis block is read
+    /// alone.
+    async fn blocks(
+        &self,
+        from: BlockHeight,
+        to: BlockHeight,
+    ) -> Result<Vec<ObservedBlock>, ChainError> {
+        if from.is_genesis() {
+            let Some(hash) = self
+                .client
+                .get_block_digest(BlockSelector::Height(from))
+                .await
+                .map_err(ChainError::Rpc)?
+                .digest
+            else {
+                return Ok(vec![]);
+            };
+            return Ok(vec![self.block(hash).await?]);
+        }
+
+        self.client
+            .get_blocks(from, to)
+            .await
+            .map_err(ChainError::Rpc)?
+            .blocks
+            .into_iter()
+            .map(|block| {
+                let hash = block.hash();
+                ObservedBlock::from_kernel(hash, &BlockKernel::from(block.kernel))
+                    .ok_or(ChainError::Inconsistent(hash))
+            })
+            .collect()
     }
 }
 
@@ -279,6 +382,27 @@ mod tests {
 
         async fn tip(&self) -> Result<Digest, ChainError> {
             Ok(self.tip.expect("a tip"))
+        }
+
+        /// At most two blocks at once, so that catching up takes batches.
+        async fn blocks(
+            &self,
+            from: BlockHeight,
+            to: BlockHeight,
+        ) -> Result<Vec<ObservedBlock>, ChainError> {
+            let mut canonical = vec![];
+            let mut hash = self.tip.expect("a tip");
+            while let Some(block) = self.blocks.get(&hash) {
+                canonical.push(block.clone());
+                hash = block.parent;
+            }
+            canonical.reverse();
+
+            Ok(canonical
+                .into_iter()
+                .filter(|block| from <= block.id.height && block.id.height <= to)
+                .take(2)
+                .collect())
         }
     }
 
@@ -451,6 +575,66 @@ mod tests {
         .expect("the driver stops walking");
         assert_eq!(Err(DriverError::TooDeep { depth: 10 }), followed);
         assert_eq!(&log(&["apply a"]), driver.state());
+    }
+
+    /// Catching up from a birthday applies every block from it to the tip,
+    /// oldest first and in batches, and then follows notifications.
+    #[tokio::test]
+    async fn catching_up_applies_every_block_from_the_birthday() {
+        let mut chain = MapChain::default();
+        chain.extend("none", 0, &["g", "a", "b", "c", "d", "e"]);
+        let mut driver = Driver::new(Log::default(), 10);
+        driver
+            .catch_up(BlockHeight::new(1u64.into()), &chain)
+            .await
+            .unwrap();
+        assert_eq!(
+            &log(&["apply a", "apply b", "apply c", "apply d", "apply e"]),
+            driver.state()
+        );
+
+        chain.add("x", 6, "e");
+        driver.on_block(hash("x"), &chain).await.unwrap();
+        assert_eq!(Some(hash("x")), driver.tip().map(|id| id.hash));
+    }
+
+    /// A driver resumed from the blocks another one applied catches up from
+    /// the last of them, as the other would have, and remembers only `depth`
+    /// of them.
+    #[tokio::test]
+    async fn a_resumed_driver_catches_up_from_the_block_applied_last() {
+        let (chain, mut driver) = followed_a(3).await;
+        driver.on_block(hash("c"), &chain).await.unwrap();
+        let applied: Vec<_> = driver.applied().collect();
+        assert_eq!(3, applied.len());
+
+        let mut resumed = Driver::resume(Log::default(), applied.clone(), 2);
+        assert_eq!(applied[1..], resumed.applied().collect::<Vec<_>>());
+        resumed
+            .catch_up(BlockHeight::genesis(), &chain)
+            .await
+            .unwrap();
+        assert_eq!(&log(&["apply d", "apply e"]), resumed.state());
+    }
+
+    /// A block the driver applied that left the chain while it was stopped
+    /// is rolled back when it catches up, and the new branch applied.
+    #[tokio::test]
+    async fn catching_up_follows_a_reorganization() {
+        let (mut chain, mut driver) = followed_a(10).await;
+        driver.on_block(hash("c"), &chain).await.unwrap();
+        let mut resumed = Driver::resume(Log::default(), driver.applied().collect(), 10);
+
+        chain.extend("b", 3, &["c2", "d2", "e2"]);
+        resumed
+            .catch_up(BlockHeight::genesis(), &chain)
+            .await
+            .unwrap();
+        assert_eq!(
+            &log(&["back to b", "apply c2", "apply d2", "apply e2"]),
+            resumed.state()
+        );
+        assert_eq!(Some(hash("e2")), resumed.tip().map(|id| id.hash));
     }
 
     /// A node that answers every call with the same JSON value.

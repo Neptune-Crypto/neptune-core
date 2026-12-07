@@ -23,7 +23,7 @@ use tasm_lib::twenty_first::util_types::mmr::mmr_trait::Mmr;
 ///
 /// The height orders blocks, which rollback and pruning need. The hash
 /// distinguishes blocks at the same height on different branches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(any(test, feature = "arbitrary-impls"), derive(arbitrary::Arbitrary))]
 pub struct BlockId {
     pub height: BlockHeight,

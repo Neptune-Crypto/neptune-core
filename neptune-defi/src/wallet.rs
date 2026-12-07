@@ -4,3 +4,4 @@ pub mod address;
 pub mod keys;
 pub mod scan;
 pub mod signing;
+pub mod state;
