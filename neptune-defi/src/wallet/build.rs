@@ -8,7 +8,12 @@
 //! key. The fee is the caller's or [`default_fee`]. The membership proofs come
 //! from the node, which restores them from its archival mutator set, and the
 //! witness is validated before it is returned.
+//!
+//! A transaction built reserves its inputs in the wallet's state, so that the
+//! next one spends others, until a block spends one of them or the caller
+//! releases the reservation of a transaction it will not submit.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use neptune_consensus::consensus_rule_set::ConsensusRuleSet;
@@ -19,6 +24,7 @@ use neptune_consensus::transaction::transparent_input::TransparentInput;
 use neptune_consensus::transaction::utxo::Utxo;
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
 use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
+use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
 use neptune_primitives::block_selector::BlockSelector;
 use neptune_primitives::mast_hash::MastHash;
 use neptune_primitives::network::Network;
@@ -119,9 +125,14 @@ pub struct Signer<'a> {
 /// Why a transaction could not be built.
 #[derive(Debug)]
 pub enum BuildError {
-    /// The spendable UTXOs that fit in one transaction pay at most this
-    /// amount after the fee; consolidating may raise it.
-    Insufficient { payable: NativeCurrencyAmount },
+    /// The spendable UTXOs that fit in one transaction pay at most `payable`
+    /// after the fee; consolidating may raise it. Unconfirmed transactions
+    /// of the wallet's hold `reserved` more, which becomes spendable as their
+    /// change when they are confirmed.
+    Insufficient {
+        payable: NativeCurrencyAmount,
+        reserved: NativeCurrencyAmount,
+    },
 
     /// There are fewer than two spendable UTXOs to consolidate, or they do not
     /// pay the fee.
@@ -155,10 +166,19 @@ impl From<RpcError> for BuildError {
 impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Insufficient { payable } => write!(
-                f,
-                "one transaction can pay at most {payable} after the fee; consolidate to pay more"
-            ),
+            Self::Insufficient { payable, reserved } => {
+                write!(
+                    f,
+                    "one transaction can pay at most {payable} after the fee; consolidate to pay more"
+                )?;
+                if *reserved > NativeCurrencyAmount::zero() {
+                    write!(
+                        f,
+                        "; unconfirmed transactions hold {reserved} more until they are confirmed"
+                    )?;
+                }
+                Ok(())
+            }
             Self::NothingToConsolidate => {
                 f.write_str("fewer than two spendable UTXOs, or they do not pay the fee")
             }
@@ -181,12 +201,31 @@ impl fmt::Display for BuildError {
 impl std::error::Error for BuildError {}
 
 /// The UTXOs of `utxos` that a transaction with timestamp `timestamp` can
-/// spend: those not spent, and released by then.
-pub fn spendable(utxos: &[WalletUtxo], timestamp: Timestamp) -> Vec<&WalletUtxo> {
+/// spend: those not spent, not `reserved`, and released by then.
+pub fn spendable<'a>(
+    utxos: &'a [WalletUtxo],
+    reserved: &HashSet<AbsoluteIndexSet>,
+    timestamp: Timestamp,
+) -> Vec<&'a WalletUtxo> {
     utxos
         .iter()
-        .filter(|utxo| utxo.spent_in.is_none() && utxo.utxo.can_spend_at(timestamp))
+        .filter(|utxo| {
+            utxo.spent_in.is_none()
+                && !reserved.contains(&utxo.absolute_index_set)
+                && utxo.utxo.can_spend_at(timestamp)
+        })
         .collect()
+}
+
+/// The amount of the unspent UTXOs of `state` that a reservation holds.
+fn reserved_amount(state: &WalletState) -> NativeCurrencyAmount {
+    let reserved = state.reserved();
+    state
+        .utxos()
+        .iter()
+        .filter(|utxo| utxo.spent_in.is_none() && reserved.contains(&utxo.absolute_index_set))
+        .map(amount)
+        .sum()
 }
 
 fn amount(utxo: &WalletUtxo) -> NativeCurrencyAmount {
@@ -218,7 +257,10 @@ pub fn select(
     let payable = total
         .checked_sub(&fee)
         .unwrap_or_else(NativeCurrencyAmount::zero);
-    Err(BuildError::Insufficient { payable })
+    Err(BuildError::Insufficient {
+        payable,
+        reserved: NativeCurrencyAmount::zero(),
+    })
 }
 
 /// The inputs of a consolidation, and its fee: the smallest of `spendable`,
@@ -241,9 +283,10 @@ pub fn select_consolidation(
 }
 
 /// A send of `payments` from the account of `state`, its inputs chosen by
-/// [`select`], signed by `signer` for an account of a 24-word phrase.
+/// [`select`] and reserved, signed by `signer` for an account of a 24-word
+/// phrase.
 pub async fn send(
-    state: &WalletState,
+    state: &mut WalletState,
     signer: Option<Signer<'_>>,
     client: &impl RpcApi,
     payments: Vec<(Recipient, NativeCurrencyAmount)>,
@@ -252,13 +295,23 @@ pub async fn send(
 ) -> Result<PrimitiveWitness, BuildError> {
     let timestamp = Timestamp::now();
     let total = payments.iter().map(|(_, amount)| *amount).sum();
-    let (inputs, fee) = select(spendable(state.utxos(), timestamp), total, fee)?;
+    let reserved = state.reserved();
+    let selected = select(spendable(state.utxos(), &reserved, timestamp), total, fee);
+    let (inputs, fee) = match selected {
+        Err(BuildError::Insufficient { payable, .. }) => {
+            return Err(BuildError::Insufficient {
+                payable,
+                reserved: reserved_amount(state),
+            })
+        }
+        selected => selected?,
+    };
     let outputs = payments
         .into_iter()
         .map(|(recipient, amount)| output(&recipient, amount))
         .collect();
 
-    build(
+    let witness = build(
         state.scanner(),
         signer,
         client,
@@ -268,23 +321,26 @@ pub async fn send(
         timestamp,
         network,
     )
-    .await
+    .await?;
+    state.reserve(&witness);
+    Ok(witness)
 }
 
 /// A consolidation of the account of `state`, its inputs chosen by
-/// [`select_consolidation`], paid to the account's change key and signed by
-/// `signer` for an account of a 24-word phrase.
+/// [`select_consolidation`] and reserved, paid to the account's change key
+/// and signed by `signer` for an account of a 24-word phrase.
 pub async fn consolidate(
-    state: &WalletState,
+    state: &mut WalletState,
     signer: Option<Signer<'_>>,
     client: &impl RpcApi,
     fee: Option<NativeCurrencyAmount>,
     network: Network,
 ) -> Result<PrimitiveWitness, BuildError> {
     let timestamp = Timestamp::now();
-    let (inputs, fee) = select_consolidation(spendable(state.utxos(), timestamp), fee)?;
+    let reserved = state.reserved();
+    let (inputs, fee) = select_consolidation(spendable(state.utxos(), &reserved, timestamp), fee)?;
 
-    build(
+    let witness = build(
         state.scanner(),
         signer,
         client,
@@ -294,7 +350,9 @@ pub async fn consolidate(
         timestamp,
         network,
     )
-    .await
+    .await?;
+    state.reserve(&witness);
+    Ok(witness)
 }
 
 /// An output of `amount` to `recipient`, and the announcement that notifies
@@ -440,6 +498,7 @@ async fn build(
             payable: total_in
                 .checked_sub(&fee)
                 .unwrap_or_else(NativeCurrencyAmount::zero),
+            reserved: NativeCurrencyAmount::zero(),
         })?;
     let mut outputs = outputs;
     if rest > NativeCurrencyAmount::zero() {
@@ -676,7 +735,7 @@ mod tests {
 
         let more = payable + NativeCurrencyAmount::from_nau(1);
         match select(utxos.iter().collect(), more, None) {
-            Err(BuildError::Insufficient { payable: said }) => assert_eq!(payable, said),
+            Err(BuildError::Insufficient { payable: said, .. }) => assert_eq!(payable, said),
             other => panic!("expected a refusal, got {other:?}"),
         }
     }
@@ -704,17 +763,28 @@ mod tests {
         ));
     }
 
-    /// A spent UTXO is not spendable, and a time-locked one is after its
-    /// release date and not at it.
+    /// A spent or reserved UTXO is not spendable, and a time-locked one is
+    /// after its release date and not at it.
     #[test]
     fn spent_and_locked_utxos_are_not_spendable() {
         let release = Timestamp::now();
         let mut spent = utxo(coins(1), None);
         spent.spent_in = Some(spent.found_in);
-        let utxos = [utxo(coins(1), None), spent, utxo(coins(2), Some(release))];
+        let reserved = utxo(coins(3), None);
+        let reservation = HashSet::from([reserved.absolute_index_set]);
+        let utxos = [
+            utxo(coins(1), None),
+            spent,
+            utxo(coins(2), Some(release)),
+            reserved,
+        ];
 
-        let at = |timestamp| amounts(&spendable(&utxos, timestamp));
+        let at = |timestamp| amounts(&spendable(&utxos, &reservation, timestamp));
         assert_eq!(vec![coins(1)], at(release));
         assert_eq!(vec![coins(1), coins(2)], at(release + Timestamp::millis(1)));
+        assert_eq!(
+            vec![coins(1), coins(3)],
+            amounts(&spendable(&utxos, &HashSet::new(), release))
+        );
     }
 }

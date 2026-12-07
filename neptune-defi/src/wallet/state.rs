@@ -19,6 +19,7 @@ use std::path::Path;
 use aes_gcm::aead::Aead;
 use aes_gcm::aead::Payload;
 use aes_gcm::Nonce;
+use neptune_consensus::transaction::primitive_witness::PrimitiveWitness;
 use neptune_consensus::transaction::utxo::Utxo;
 use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
 use neptune_wallet::address::KeyType;
@@ -67,11 +68,26 @@ impl WalletUtxo {
     }
 }
 
-/// The UTXOs of one account, and the scanner that finds them.
+/// The inputs of a transaction the wallet built, which no further
+/// transaction of the wallet's spends until the reservation clears or is
+/// released.
+///
+/// A reservation clears when a block spends one of its inputs: the
+/// transaction was confirmed, or another spent an input and the transaction
+/// can no longer be.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reservation {
+    pub inputs: Vec<AbsoluteIndexSet>,
+    pub cleared_in: Option<BlockId>,
+}
+
+/// The UTXOs of one account, the reservations of its own transactions'
+/// inputs, and the scanner that finds them.
 #[derive(Debug)]
 pub struct WalletState {
     scanner: Scanner,
     utxos: Vec<WalletUtxo>,
+    reservations: Vec<Reservation>,
 }
 
 impl WalletState {
@@ -81,7 +97,43 @@ impl WalletState {
         Self {
             scanner,
             utxos: vec![],
+            reservations: vec![],
         }
+    }
+
+    /// The reservations, cleared or not, in the order they were made.
+    pub fn reservations(&self) -> &[Reservation] {
+        &self.reservations
+    }
+
+    /// The absolute index sets of the inputs that a reservation holds.
+    pub fn reserved(&self) -> HashSet<AbsoluteIndexSet> {
+        self.reservations
+            .iter()
+            .filter(|reservation| reservation.cleared_in.is_none())
+            .flat_map(|reservation| reservation.inputs.iter().copied())
+            .collect()
+    }
+
+    /// Reserve the inputs of `witness`, a transaction the wallet built.
+    pub fn reserve(&mut self, witness: &PrimitiveWitness) {
+        self.reserve_inputs(inputs_of(witness));
+    }
+
+    fn reserve_inputs(&mut self, inputs: Vec<AbsoluteIndexSet>) {
+        self.reservations.push(Reservation {
+            inputs,
+            cleared_in: None,
+        });
+    }
+
+    /// Release the reservation of the inputs of `witness`, a transaction the
+    /// wallet built and will not submit, so that other transactions may
+    /// spend them.
+    pub fn release(&mut self, witness: &PrimitiveWitness) {
+        let inputs = inputs_of(witness);
+        self.reservations
+            .retain(|reservation| reservation.cleared_in.is_some() || reservation.inputs != inputs);
     }
 
     /// The scanner that finds the account's UTXOs, and knows their keys.
@@ -99,6 +151,16 @@ impl WalletState {
     pub fn used(&self) -> &HashMap<KeyType, u64> {
         self.scanner.used()
     }
+}
+
+/// The absolute index sets of the inputs of `witness`.
+fn inputs_of(witness: &PrimitiveWitness) -> Vec<AbsoluteIndexSet> {
+    witness
+        .kernel
+        .inputs
+        .iter()
+        .map(|input| input.absolute_indices)
+        .collect()
 }
 
 impl ChainState for WalletState {
@@ -119,6 +181,13 @@ impl ChainState for WalletState {
                 utxo.spent_in = Some(block.id);
             }
         }
+        for reservation in &mut self.reservations {
+            if reservation.cleared_in.is_none()
+                && reservation.inputs.iter().any(|input| spent.contains(input))
+            {
+                reservation.cleared_in = Some(block.id);
+            }
+        }
         self.utxos.extend(
             scanned
                 .found
@@ -128,7 +197,8 @@ impl ChainState for WalletState {
     }
 
     /// Every block applied after `ancestor` is higher than it, so the UTXOs
-    /// they created are dropped and their spends undone by height.
+    /// they created are dropped, and their spends and the reservations they
+    /// cleared undone, by height.
     ///
     /// The scanner's window is not narrowed. A wider window scans more of the
     /// account's own keys, so it finds every UTXO the narrower one finds and
@@ -142,6 +212,11 @@ impl ChainState for WalletState {
                 utxo.spent_in = None;
             }
         }
+        for reservation in &mut self.reservations {
+            if reservation.cleared_in.as_ref().is_some_and(after) {
+                reservation.cleared_in = None;
+            }
+        }
     }
 }
 
@@ -151,6 +226,7 @@ struct Saved {
     applied: Vec<BlockId>,
     used: Vec<(KeyType, u64)>,
     utxos: Vec<WalletUtxo>,
+    reservations: Vec<Reservation>,
 }
 
 /// The only version of the state file.
@@ -185,6 +261,7 @@ pub fn save(driver: &Driver<WalletState>, path: &Path, key: Option<&StateKey>) -
         applied: driver.applied().collect(),
         used: state.used().iter().map(|(&t, &n)| (t, n)).collect(),
         utxos: state.utxos.clone(),
+        reservations: state.reservations.clone(),
     };
     let json = Zeroizing::new(serde_json::to_vec(&saved).map_err(io::Error::other)?);
 
@@ -287,6 +364,7 @@ pub fn load(
     let state = WalletState {
         scanner,
         utxos: saved.utxos,
+        reservations: saved.reservations,
     };
 
     Ok(Some(Driver::resume(state, saved.applied, depth)))
@@ -338,6 +416,38 @@ mod tests {
 
         state.roll_back_to(created.id);
         assert_eq!(before, state.utxos());
+    }
+
+    /// A reservation clears when a block spends one of its inputs, is in
+    /// force again when that block is rolled back, and is saved with the
+    /// state.
+    #[test]
+    fn a_reservation_clears_with_the_spend_of_an_input() {
+        let mut state = state();
+        let created = creating();
+        state.apply(&created);
+        let input = state.utxos()[0].absolute_index_set;
+        let other = AbsoluteIndexSet::compute(rand::random(), rand::random(), rand::random(), 0);
+        state.reserve_inputs(vec![input, other]);
+        assert_eq!(HashSet::from([input, other]), state.reserved());
+
+        let spending = spending(&state);
+        state.apply(&spending);
+        assert!(state.reserved().is_empty());
+        assert_eq!(Some(spending.id), state.reservations()[0].cleared_in);
+
+        let mut driver = Driver::resume(state, vec![created.id, spending.id], 10);
+        let directory = std::env::temp_dir()
+            .join("neptune-defi-tests")
+            .join(format!("{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("account-0.json");
+        save(&driver, &path, None).unwrap();
+        let loaded = load(&path, None, scanner(), 10).unwrap().unwrap();
+        assert_eq!(driver.state().reservations(), loaded.state().reservations());
+
+        driver.state_mut().roll_back_to(created.id);
+        assert_eq!(HashSet::from([input, other]), driver.state().reserved());
     }
 
     fn scanner() -> Scanner {
