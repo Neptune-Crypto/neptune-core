@@ -16,6 +16,8 @@ Optionally, `neptune-core` also serves an HTTP JSON-RPC API. It is enabled with 
 
 Activating some namespaces, `personal` in particular, can expose wallet secrets, so do not enable them on an address reachable from an untrusted network. Additionally, `--unsafe-rpc` enables methods that are unsafe over HTTP, such as those that trigger expensive computations; use it only in isolated, controlled environments.
 
+The JSON-RPC server compresses a response of 1 KiB or more if the request asks for it with the `Accept-Encoding` header. The supported encodings are `zstd` and `gzip`. A client that does not send that header gets uncompressed responses.
+
 ## Long-lived async tasks of neptune-core binary
 There are six classes of tasks:
 - `main`: handles init and then runs the main loop, `MainLoopHandler::run`.

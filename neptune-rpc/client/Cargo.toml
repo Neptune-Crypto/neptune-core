@@ -13,6 +13,9 @@ reqwest = { version = "0.12.24", default-features = false, features = [
     "json",
     "default-tls",
     "system-proxy",
+    # ask the node for compressed responses, and decompress them
+    "gzip",
+    "zstd",
 ] }
 serde_json = "1.0"
 neptune-consensus = { version = "0.21.0", path = "../../neptune-consensus" }
@@ -31,6 +34,7 @@ strum = { version = "0.27.0" }
 tokio = { version = "1.47", features = [
     "fs",
     "io-util",
+    "net",
     "sync",
     "macros",
     "time",

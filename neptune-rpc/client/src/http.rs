@@ -10,6 +10,10 @@ use neptune_rpc_api::model::json::JsonResponse;
 use neptune_rpc_api::model::json::JsonResult;
 use reqwest::Client;
 
+/// Client for the JSON-RPC HTTP server of a node.
+///
+/// Asks the node for compressed responses (`zstd` or `gzip`) and decompresses
+/// them transparently. Also works with a node that does not compress.
 #[derive(Clone, Debug)]
 pub struct HttpClient {
     url: String,
@@ -87,6 +91,7 @@ mod tests {
     use neptune_primitives::block_selector::BlockSelector;
     use neptune_primitives::block_selector::BlockSelectorLiteral;
     use neptune_primitives::network::Network;
+    use neptune_rpc_api::api::client::transport::Transport;
     use neptune_rpc_api::api::ops::Namespace;
     use neptune_rpc_api::api::rpc::RpcApi;
     use neptune_rpc_api::api::rpc::RpcError;
@@ -99,7 +104,11 @@ mod tests {
     use num_traits::Zero;
     use rand::distr::Alphanumeric;
     use rand::distr::SampleString;
+    use serde_json::json;
     use strum::IntoEnumIterator;
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
 
     use crate::http::HttpClient;
 
@@ -659,6 +668,88 @@ mod tests {
                     .count()
             );
         }
+    }
+
+    /// Accepts one connection, answers the HTTP request arriving on it with an
+    /// uncompressed JSON-RPC response whose result is `"ok"`, and returns the
+    /// head of that request (request line and headers) in lower case.
+    async fn answer_one_request(listener: TcpListener) -> String {
+        const END_OF_HEAD: &[u8] = b"\r\n\r\n";
+        const RESPONSE_BODY: &str = r#"{"jsonrpc":"2.0","id":0,"result":"ok"}"#;
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+
+        // Read the entire request, body included, before answering: closing a
+        // connection that has unread data can reset it, losing the response.
+        let mut request = vec![];
+        let head = loop {
+            let mut chunk = [0; 1024];
+            let num_bytes = stream.read(&mut chunk).await.unwrap();
+            assert_ne!(0, num_bytes, "client must send an entire request");
+            request.extend_from_slice(&chunk[..num_bytes]);
+
+            let Some(head_len) = request
+                .windows(END_OF_HEAD.len())
+                .position(|window| window == END_OF_HEAD)
+                .map(|position| position + END_OF_HEAD.len())
+            else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&request[..head_len]).to_lowercase();
+            let body_len: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .expect("request must declare the length of its body")
+                .trim()
+                .parse()
+                .unwrap();
+            if request.len() >= head_len + body_len {
+                break head;
+            }
+        };
+
+        let response = format!(
+            "HTTP/1.1 200 OK\r\n\
+             content-type: application/json\r\n\
+             content-length: {}\r\n\
+             connection: close\r\n\
+             \r\n\
+             {RESPONSE_BODY}",
+            RESPONSE_BODY.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+
+        head
+    }
+
+    /// A node only compresses a response if the request asks for it, so the
+    /// client must ask.
+    #[tokio::test]
+    async fn client_asks_for_compressed_responses() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = HttpClient::new(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(answer_one_request(listener));
+
+        let response = client.call("node_network", json!([])).await;
+        assert_eq!(Ok(json!("ok")), response);
+
+        let request_head = server.await.unwrap();
+        let accepted_encodings: Vec<_> = request_head
+            .lines()
+            .find_map(|line| line.strip_prefix("accept-encoding:"))
+            .expect("client must send an `Accept-Encoding` header")
+            .split(',')
+            .map(str::trim)
+            .collect();
+        assert!(
+            accepted_encodings.contains(&"zstd"),
+            "client must ask for zstd. Asked for: {accepted_encodings:?}"
+        );
+        assert!(
+            accepted_encodings.contains(&"gzip"),
+            "client must ask for gzip. Asked for: {accepted_encodings:?}"
+        );
     }
 
     async fn wait_until_tx_in_mempool_has_single_proof(

@@ -3,6 +3,8 @@
 A small async collection of clients for talking to a running **Neptune Cash** node over JSON-RPC.
 HTTP client built on top of [`reqwest`](https://docs.rs/reqwest).
 
+The HTTP client asks the node for compressed responses (`zstd` or `gzip`) and decompresses them transparently.
+
 ---
 
 ### Example
