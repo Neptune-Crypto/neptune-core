@@ -134,11 +134,14 @@ impl MutatorSetAccumulator {
         for (chunk_index, absolute_indices) in chunkindices_to_indices_dict {
             if chunk_index >= batch_index {
                 // index is in the active part, so insert it in the active part of the Bloom filter
-                for index in absolute_indices {
-                    let relative_index = u32::try_from(index - active_window_start)
-                        .expect("Relative index for active window must be valid u32");
-                    self.swbf_active.insert(relative_index);
-                }
+                let relative_indices = absolute_indices
+                    .into_iter()
+                    .map(|index| {
+                        u32::try_from(index - active_window_start)
+                            .expect("Relative index for active window must be valid u32")
+                    })
+                    .collect_vec();
+                self.swbf_active.insert_many(&relative_indices);
 
                 continue;
             }
@@ -391,19 +394,30 @@ impl MutatorSetAccumulator {
             // {chunk index => chunk mutation } where "chunk mutation" has the type of
             // `Chunk` but only represents the values which are set by the removal records
             // being handled.
-            let mut chunkidx_to_chunk_difference_dict: HashMap<u64, Chunk> = HashMap::new();
+            let mut chunkidx_to_difference_indices: HashMap<u64, Vec<u32>> = HashMap::new();
+            let mut active_window_indices = vec![];
             for index in all_removal_records_indices {
                 if index >= active_window_start {
                     let relative_index = u32::try_from(index - active_window_start)
                         .expect("Relative index for active window must be valid u32");
-                    self.swbf_active.insert(relative_index);
+                    active_window_indices.push(relative_index);
                 } else {
-                    chunkidx_to_chunk_difference_dict
+                    chunkidx_to_difference_indices
                         .entry((index / u128::from(CHUNK_SIZE)) as u64)
-                        .or_insert_with(Chunk::empty_chunk)
-                        .insert((index % u128::from(CHUNK_SIZE)) as u32);
+                        .or_default()
+                        .push((index % u128::from(CHUNK_SIZE)) as u32);
                 }
             }
+            self.swbf_active.insert_many(&active_window_indices);
+            let chunkidx_to_chunk_difference_dict: HashMap<u64, Chunk> =
+                chunkidx_to_difference_indices
+                    .into_iter()
+                    .map(|(chunk_index, relative_indices)| {
+                        let mut chunk = Chunk::empty_chunk();
+                        chunk.insert_many(&relative_indices);
+                        (chunk_index, chunk)
+                    })
+                    .collect();
 
             // Collect all affected chunks as they look before these removal records are applied
             // These chunks are part of the removal records, so we fetch them there.
@@ -906,6 +920,59 @@ mod tests {
             // If this removal record was not applied, then the membership proof must verify
             assert_eq!(skipped, accumulator_individual_remove.verify(item, mp));
         }
+    }
+
+    #[test]
+    fn batch_remove_sets_every_index_of_unordered_removal_records_sharing_a_chunk() {
+        // Build a mutator set whose only inactive chunk is empty, so that the
+        // active window starts at index `CHUNK_SIZE`.
+        let empty_chunk = Chunk::empty_chunk();
+        let mut mutator_set = MutatorSetAccumulator {
+            aocl: MmrAccumulator::init(vec![Digest::default()], 2 * u64::from(BATCH_SIZE)),
+            swbf_inactive: MmrAccumulator::init(vec![Tip5::hash(&empty_chunk)], 1),
+            ..Default::default()
+        };
+        assert_eq!(1, mutator_set.get_batch_index());
+
+        // Let each removal record straddle the boundary between the chunk and
+        // the active window. Use ascending, descending and repeated indices.
+        let ascending: [u32; NUM_TRIALS as usize] = std::array::from_fn(|i| 100 * i as u32);
+        let descending: [u32; NUM_TRIALS as usize] = std::array::from_fn(|i| 100 * (44 - i as u32));
+        let removal_records = [(0, ascending), (5, descending), (0, ascending)]
+            .map(|(minimum, distances)| RemovalRecord {
+                absolute_indices: AbsoluteIndexSet::new_raw(minimum, distances),
+                target_chunks: ChunkDictionary::new(vec![(
+                    0,
+                    (MmrMembershipProof::new(vec![]), empty_chunk.clone()),
+                )]),
+            })
+            .to_vec();
+
+        let all_indices = removal_records
+            .iter()
+            .flat_map(|removal_record| removal_record.absolute_indices.to_vec())
+            .map(|index| u32::try_from(index).unwrap())
+            .sorted()
+            .collect_vec();
+        let (chunk_indices, window_indices): (Vec<u32>, Vec<u32>) = all_indices
+            .into_iter()
+            .partition(|index| *index < CHUNK_SIZE);
+        let window_indices = window_indices
+            .into_iter()
+            .map(|index| index - CHUNK_SIZE)
+            .collect_vec();
+        assert!(!chunk_indices.is_empty());
+        assert!(!window_indices.is_empty());
+        let expected_chunk = Chunk::from_indices(&chunk_indices);
+
+        let changed_chunks = mutator_set.batch_remove(removal_records, &mut []);
+
+        assert_eq!(HashMap::from([(0, expected_chunk.clone())]), changed_chunks);
+        assert_eq!(window_indices, mutator_set.swbf_active.to_vec_u32());
+        assert_eq!(
+            vec![Tip5::hash(&expected_chunk)],
+            mutator_set.swbf_inactive.peaks()
+        );
     }
 
     proptest::proptest! {

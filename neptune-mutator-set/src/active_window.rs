@@ -227,6 +227,27 @@ mod tests {
     }
 
     #[test]
+    fn insert_many_agrees_with_repeated_insert() {
+        let batches: [&[u32]; 5] = [
+            &[],
+            &[7],
+            &[9, 2, 9, 0, WINDOW_SIZE - 1],
+            &[WINDOW_SIZE - 1, 8, 2, 2, 1],
+            &[5, 4, 3],
+        ];
+
+        let mut one_by_one = ActiveWindow::new();
+        let mut at_once = ActiveWindow::new();
+        for batch in batches {
+            for &index in batch {
+                one_by_one.insert(index);
+            }
+            at_once.insert_many(batch);
+            assert_eq!(one_by_one.sbf, at_once.sbf);
+        }
+    }
+
+    #[test]
     fn insert_remove_probe_indices_pbt() {
         let sbf = Vec::<u32>::new();
         let mut aw = ActiveWindow::new_from(sbf);
