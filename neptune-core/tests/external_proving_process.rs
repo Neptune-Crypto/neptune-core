@@ -232,6 +232,153 @@ async fn can_prove_out_of_process_fibonacci() {
     assert!(verdict);
 }
 
+/// Proxies that a job names for a padded height, see `neptune-prover`. The
+/// proxies are shell commands.
+#[cfg(unix)]
+mod proxy_for_padded_height {
+    use neptune_consensus::proof_abstractions::tasm::neptune_prover_job::NeptuneProverJob;
+    use neptune_consensus::proof_abstractions::tasm::prover_job::VmProcessError;
+    use neptune_consensus::proof_abstractions::tx_proving_capability::TxProvingCapability;
+
+    use super::*;
+
+    const PROXY_ENV_VAR: &str = "NEPTUNE_PROVER_PROXY";
+
+    /// A program whose execution has a padded height of 2^8, and its claim.
+    fn program_and_claim() -> (Program, Claim) {
+        let program = Program::new(&triton_asm!(read_io 1 push 3 mul write_io 1 halt));
+        let claim = Claim::about_program(&program)
+            .with_input(bfe_vec![14])
+            .with_output(bfe_vec![42]);
+
+        (program, claim)
+    }
+
+    /// A job for the program that names the given command as proxy for the
+    /// given padded heights.
+    fn job_with_proxy(
+        proxy: &str,
+        log2_padded_heights: &[u8],
+        max_log2_padded_height: Option<u8>,
+    ) -> (ProverJob, Claim) {
+        let (program, claim) = program_and_claim();
+        let capability = TxProvingCapability::SingleProof;
+        let mut settings = ProverJobSettings::new(
+            max_log2_padded_height,
+            Default::default(),
+            capability,
+            capability.into(),
+            Default::default(),
+        );
+        for &log2_padded_height in log2_padded_heights {
+            let env_vars = vec![
+                ("RAYON_NUM_THREADS".to_owned(), "2".to_owned()),
+                (PROXY_ENV_VAR.to_owned(), proxy.to_owned()),
+            ];
+            settings
+                .triton_vm_env_vars
+                .insert(log2_padded_height, env_vars);
+        }
+        let job = ProverJob::new(program, claim.clone(), NonDeterminism::default(), settings);
+
+        (job, claim)
+    }
+
+    /// The path of a file that does not exist, for a test to write.
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        let name = format!("neptune-prover-proxy-test-{}-{name}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&path);
+
+        path
+    }
+
+    async fn prove(job: &ProverJob) -> Result<ProverProcessCompletion, VmProcessError> {
+        let (_cancel_tx, cancel_rx) = watch::channel::<()>(());
+        job.prove_out_of_process(cancel_rx).await
+    }
+
+    fn assert_valid_proof(completion: ProverProcessCompletion, claim: &Claim) {
+        let ProverProcessCompletion::Finished(proof) = completion else {
+            panic!("out-of-process prover was canceled unexpectedly");
+        };
+        assert!(tasm_lib::triton_vm::verify(Stark::default(), claim, &proof));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proxy_is_offered_the_job_and_job_is_done_if_proxy_declines() {
+        let job_copy = temp_path("declined-job");
+        let proxy = format!("cat > {}; exit 3", job_copy.display());
+
+        // The proxy is offered the job whatever the padded heights it is
+        // named for: the padded height is not known in advance.
+        for log2_padded_heights in [vec![8], vec![21, 22]] {
+            let (job, claim) = job_with_proxy(&proxy, &log2_padded_heights, None);
+            assert_valid_proof(prove(&job).await.unwrap(), &claim);
+
+            let offered_job = std::fs::read_to_string(&job_copy).unwrap();
+            let offered_job: NeptuneProverJob = serde_json::from_str(&offered_job).unwrap();
+            assert_eq!(claim, offered_job.claim);
+            assert_eq!(program_and_claim().0, offered_job.program);
+            let named_heights = offered_job.env_vars.keys().copied().sorted().collect_vec();
+            assert_eq!(log2_padded_heights, named_heights);
+            std::fs::remove_file(&job_copy).unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proof_of_proxy_is_used() {
+        // The proxy is the prover itself, which leaves a mark: it must not
+        // offer the job to the proxy again.
+        let mark = temp_path("mark");
+        let prover = env!("CARGO_BIN_EXE_neptune-prover");
+        let proxy = format!("echo proxied >> {}; {prover}", mark.display());
+
+        let (job, claim) = job_with_proxy(&proxy, &[8], None);
+        assert_valid_proof(prove(&job).await.unwrap(), &claim);
+        assert_eq!("proxied\n", std::fs::read_to_string(&mark).unwrap());
+        std::fs::remove_file(&mark).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn job_is_done_if_proxy_fails_or_produces_no_valid_proof() {
+        let proxies = [
+            "/this/program/does/not/exist",
+            "exit 1",
+            "kill -9 $$",
+            "cat > /dev/null; echo this is not a proof",
+            // too big without limit, or not beyond the limit
+            "exit 221",
+        ];
+        for proxy in proxies {
+            let (job, claim) = job_with_proxy(proxy, &[8, 21], None);
+            assert_valid_proof(prove(&job).await.unwrap(), &claim);
+        }
+
+        let (job, claim) = job_with_proxy("exit 207", &[8], Some(10));
+        assert_valid_proof(prove(&job).await.unwrap(), &claim);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn padded_height_beyond_limit_is_reported_by_proxy_and_without() {
+        // The proxy reports a padded height that exceeds the limit.
+        let (job, _) = job_with_proxy("exit 221", &[21], Some(20));
+        let Err(VmProcessError::ProofComplexityLimitExceeded { limit, result }) = prove(&job).await
+        else {
+            panic!("padded height must exceed the limit");
+        };
+        assert_eq!((20, 21), (limit, result));
+
+        // The proxy declines; the padded height is 2^8.
+        let (job, _) = job_with_proxy("exit 3", &[21], Some(7));
+        let Err(VmProcessError::ProofComplexityLimitExceeded { limit, result }) = prove(&job).await
+        else {
+            panic!("padded height must exceed the limit");
+        };
+        assert_eq!((7, 8), (limit, result));
+    }
+}
+
 // Some tests require functions that are hidden behind the #[cfg(test)]
 // decoration. This test module activates that guard.
 #[cfg(test)]

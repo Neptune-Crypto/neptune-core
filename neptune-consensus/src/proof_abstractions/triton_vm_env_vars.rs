@@ -136,6 +136,46 @@ mod tests {
         assert_eq!(expected, parsed.0);
     }
 
+    /// The example in the documentation of the command-line argument.
+    #[test]
+    fn parses_proxy_for_some_padded_heights_next_to_other_entries() {
+        let proxy = "NEPTUNE_PROVER_PROXY=triton-vm-cuda-neptune-prover";
+        let input = format!(
+            r#"17:{proxy},18:{proxy},19:{proxy},20:{proxy},21:{proxy},22:{proxy},24:"RAYON_NUM_THREADS=90 TVM_LDE_TRACE=no_cache",25:"RAYON_NUM_THREADS=45 TVM_LDE_TRACE=no_cache""#
+        );
+        let parsed = TritonVmEnvVars::from_str(&input).unwrap();
+
+        let var = |key: &str, value: &str| (key.to_string(), value.to_string());
+        let mut expected = HashMap::new();
+        for log2_padded_height in 17..=22 {
+            let proxy = var("NEPTUNE_PROVER_PROXY", "triton-vm-cuda-neptune-prover");
+            expected.insert(log2_padded_height, vec![proxy]);
+        }
+        expected.insert(
+            24,
+            vec![
+                var("RAYON_NUM_THREADS", "90"),
+                var("TVM_LDE_TRACE", "no_cache"),
+            ],
+        );
+        expected.insert(
+            25,
+            vec![
+                var("RAYON_NUM_THREADS", "45"),
+                var("TVM_LDE_TRACE", "no_cache"),
+            ],
+        );
+
+        assert_eq!(expected, parsed.0);
+
+        // a path works, too
+        let parsed =
+            TritonVmEnvVars::from_str("21:NEPTUNE_PROVER_PROXY=/opt/prover/bin/gpu-prover")
+                .unwrap();
+        let proxy = var("NEPTUNE_PROVER_PROXY", "/opt/prover/bin/gpu-prover");
+        assert_eq!(Some(&vec![proxy]), parsed.0.get(&21));
+    }
+
     #[test]
     fn parses_multiple_entries() {
         let input = r#"24:"RAYON_NUM_THREADS=50 TVM_LDE_TRACE=no_cache",25:"RAYON_NUM_THREADS=20 TVM_LDE_TRACE=no_cache""#;
