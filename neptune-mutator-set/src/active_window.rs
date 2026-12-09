@@ -129,6 +129,11 @@ impl ActiveWindow {
     ///
     /// - if an index is not less than window size
     pub fn insert_many(&mut self, indices: &[u32]) {
+        // Avoid sorting if no indices are inserted, because tests.
+        if indices.is_empty() {
+            return;
+        }
+
         for index in indices {
             assert!(
                 *index < WINDOW_SIZE,
@@ -137,6 +142,7 @@ impl ActiveWindow {
                 index
             );
         }
+
         self.sbf.extend_from_slice(indices);
         self.sbf.sort();
     }
@@ -236,8 +242,8 @@ mod tests {
             &[5, 4, 3],
         ];
 
-        let mut one_by_one = ActiveWindow::new();
-        let mut at_once = ActiveWindow::new();
+        let mut one_by_one = ActiveWindow::new_from(vec![3, 1, 2]);
+        let mut at_once = ActiveWindow::new_from(vec![3, 1, 2]);
         for batch in batches {
             for &index in batch {
                 one_by_one.insert(index);
