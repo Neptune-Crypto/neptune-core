@@ -342,3 +342,8 @@ harness = false
 name = "wallet_state"
 path = "benchmark/benches/wallet_state.rs"
 harness = false
+
+[[bench]]
+name = "block_validation"
+path = "benchmark/benches/block_validation.rs"
+harness = false
