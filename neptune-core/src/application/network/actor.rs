@@ -470,6 +470,9 @@ impl NetworkActor {
         let mut kad_config = libp2p::kad::Config::new(Self::kademlia_protocol(network));
         kad_config.set_max_packet_size(256 * 1024);
 
+        // Store no records from peers. Kademlia serves peer discovery only.
+        kad_config.set_record_filtering(libp2p::kad::StoreInserts::FilterBoth);
+
         // Build Swarm
         let upgraded_peers = Arc::new(Mutex::new(HashSet::new()));
         let upgraded_peers_clone = upgraded_peers.clone();
@@ -2840,6 +2843,64 @@ mod tests {
         let main = NetworkActor::kademlia_protocol(Network::Main);
         assert_eq!("/neptune/main/kad/1.0.0", main.as_ref());
         assert_ne!(main, NetworkActor::kademlia_protocol(Network::Testnet(42)));
+    }
+
+    #[tokio::test]
+    async fn provider_records_from_peers_are_not_stored() {
+        use libp2p::kad;
+        use libp2p::kad::store::RecordStore;
+
+        let mut actor = test_actor().await;
+        let actor_address = free_localhost_tcp_address();
+        actor.swarm.listen_on(actor_address.clone()).unwrap();
+        let actor_id = *actor.swarm.local_peer_id();
+
+        // Start a client that speaks Kademlia only, and let it announce
+        // itself to the actor as the provider of a key.
+        let mut client = libp2p::SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(
+                libp2p::tcp::Config::default(),
+                (libp2p::tls::Config::new, libp2p::noise::Config::new),
+                libp2p::yamux::Config::default,
+            )
+            .unwrap()
+            .with_behaviour(|key| {
+                let client_id = key.public().to_peer_id();
+                let config = kad::Config::new(NetworkActor::kademlia_protocol(Network::Main));
+                let store = kad::store::MemoryStore::new(client_id);
+                kad::Behaviour::with_config(client_id, store, config)
+            })
+            .unwrap()
+            .build();
+        client.behaviour_mut().add_address(&actor_id, actor_address);
+        let key = kad::RecordKey::new(b"provided by the client");
+        client.behaviour_mut().start_providing(key.clone()).unwrap();
+
+        // Drive both swarms until the actor has received the announcement.
+        let announcement_received = async {
+            loop {
+                tokio::select! {
+                    _ = client.select_next_some() => {}
+                    event = actor.swarm.select_next_some() => {
+                        if let SwarmEvent::Behaviour(NetworkStackEvent::Kademlia(event)) = event {
+                            if let kad::Event::InboundRequest {
+                                request: kad::InboundRequest::AddProvider { .. },
+                            } = *event
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), announcement_received)
+            .await
+            .expect("actor must receive the announcement");
+
+        let kademlia = &mut actor.swarm.behaviour_mut().kademlia;
+        assert!(kademlia.store_mut().providers(&key).is_empty());
     }
 
     #[tokio::test]
