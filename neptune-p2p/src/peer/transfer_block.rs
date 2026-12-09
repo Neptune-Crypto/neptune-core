@@ -10,6 +10,7 @@ use neptune_consensus::transaction::validity::neptune_proof::Proof;
 use neptune_primitives::block_height::BlockHeight;
 use serde::Deserialize;
 use serde::Serialize;
+use tasm_lib::twenty_first::util_types::mmr::mmr_trait::Mmr;
 
 /// Data structure for communicating blocks with peers. The hash digest is not
 /// communicated such that the receiver is forced to calculate it themselves.
@@ -29,6 +30,18 @@ impl TryFrom<TransferBlock> for Block {
             t_block.header.height != BlockHeight::genesis(),
             "The genesis block cannot be transferred or decoded from transfer",
         );
+
+        let mutator_set = t_block.body.mutator_set_accumulator();
+        for mmr in [
+            &t_block.body.block_mmr_accumulator,
+            &mutator_set.aocl,
+            &mutator_set.swbf_inactive,
+        ] {
+            ensure!(
+                mmr.peaks().len() == mmr.num_leafs().count_ones() as usize,
+                "The number of peaks of an MMR accumulator must match its leaf count",
+            );
+        }
 
         let block = Block::new(
             t_block.header,
@@ -75,8 +88,46 @@ impl TryFrom<&Block> for TransferBlock {
 mod tests {
     use neptune_consensus::block::test_helpers::invalid_empty_block;
     use neptune_primitives::network::Network;
+    use tasm_lib::twenty_first::util_types::mmr::mmr_accumulator::MmrAccumulator;
 
     use super::*;
+
+    #[test]
+    fn transfer_block_with_peak_count_not_matching_leaf_count_is_refused() {
+        let network = Network::Main;
+        let mut block = invalid_empty_block(&Block::genesis(network), network);
+        block.set_proof(BlockProof::SingleProof(Proof::invalid()));
+        let transfer_block = TransferBlock::try_from(block).unwrap();
+        assert!(Block::try_from(transfer_block.clone()).is_ok());
+
+        let one_leaf_no_peaks = MmrAccumulator::init(vec![], 1);
+
+        let mut bad_block_mmr = transfer_block.clone();
+        bad_block_mmr.body.block_mmr_accumulator = one_leaf_no_peaks.clone();
+        assert!(Block::try_from(bad_block_mmr).is_err());
+
+        let mut bad_aocl = transfer_block.clone();
+        bad_aocl.body.mutator_set_accumulator_mut().aocl = one_leaf_no_peaks.clone();
+        assert!(Block::try_from(bad_aocl).is_err());
+
+        let mut bad_swbf_inactive = transfer_block;
+        bad_swbf_inactive
+            .body
+            .mutator_set_accumulator_mut()
+            .swbf_inactive = one_leaf_no_peaks;
+        assert!(Block::try_from(bad_swbf_inactive).is_err());
+    }
+
+    #[test]
+    fn transfer_block_with_any_lock_free_mmr_is_accepted() {
+        let network = Network::Main;
+        let mut block = invalid_empty_block(&Block::genesis(network), network);
+        block.set_proof(BlockProof::SingleProof(Proof::invalid()));
+        let mut transfer_block = TransferBlock::try_from(block).unwrap();
+        transfer_block.body.lock_free_mmr_accumulator = MmrAccumulator::init(vec![], 1);
+
+        assert!(Block::try_from(transfer_block).is_ok());
+    }
 
     #[test]
     fn cannot_transfer_blocks_that_are_not_single_proof_supported() {
