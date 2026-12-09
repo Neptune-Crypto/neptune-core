@@ -1090,10 +1090,12 @@ impl Block {
                     let Some(expected_counter) =
                         parent.counter.checked_sub(&verified_lustrated_amt)
                     else {
+                        let difference = parent
+                            .counter
+                            .to_nau()
+                            .saturating_sub(verified_lustrated_amt.to_nau());
                         return Err(BlockValidationError::NegativeLustrationCounter {
-                            got: -verified_lustrated_amt
-                                .checked_sub(&parent.counter)
-                                .expect("subtracting smaller amount from bigger amount"),
+                            got: NativeCurrencyAmount::from_nau(difference),
                         });
                     };
 

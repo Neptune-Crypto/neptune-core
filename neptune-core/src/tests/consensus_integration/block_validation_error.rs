@@ -874,6 +874,24 @@ async fn lustrating_more_than_the_counter_holds_2r() {
 }
 
 #[tokio::test]
+async fn lustrating_a_negative_amount_2r() {
+    let network = Network::Testnet(1);
+    let (parent, block, now) = block_spending_lustration_bound_inputs(
+        NativeCurrencyAmount::coins(1),
+        &[-NativeCurrencyAmount::coins(2)],
+        true,
+        network,
+    )
+    .await;
+
+    let err = block.validate(&parent, now, network).await.err().unwrap();
+    assert!(
+        matches!(err, BlockValidationError::NegativeLustrationCounter { .. }),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
 async fn lustrated_amount_out_of_range_is_an_unknown_lustration_problem() {
     // Two lustrations of the entire coin supply each; their sum does not fit
     // in the amount type.
