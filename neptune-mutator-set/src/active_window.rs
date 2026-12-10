@@ -129,6 +129,11 @@ impl ActiveWindow {
     ///
     /// - if an index is not less than window size
     pub fn insert_many(&mut self, indices: &[u32]) {
+        // Avoid sorting if no indices are inserted, because tests.
+        if indices.is_empty() {
+            return;
+        }
+
         for index in indices {
             assert!(
                 *index < WINDOW_SIZE,
@@ -137,6 +142,7 @@ impl ActiveWindow {
                 index
             );
         }
+
         self.sbf.extend_from_slice(indices);
         self.sbf.sort();
     }
@@ -224,6 +230,27 @@ mod tests {
         assert!(aw.contains(index));
         aw.remove(index);
         assert!(!aw.contains(index));
+    }
+
+    #[test]
+    fn insert_many_agrees_with_repeated_insert() {
+        let batches: [&[u32]; 5] = [
+            &[],
+            &[7],
+            &[9, 2, 9, 0, WINDOW_SIZE - 1],
+            &[WINDOW_SIZE - 1, 8, 2, 2, 1],
+            &[5, 4, 3],
+        ];
+
+        let mut one_by_one = ActiveWindow::new_from(vec![3, 1, 2]);
+        let mut at_once = ActiveWindow::new_from(vec![3, 1, 2]);
+        for batch in batches {
+            for &index in batch {
+                one_by_one.insert(index);
+            }
+            at_once.insert_many(batch);
+            assert_eq!(one_by_one.sbf, at_once.sbf);
+        }
     }
 
     #[test]

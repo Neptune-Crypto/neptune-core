@@ -20,7 +20,7 @@ jobs:
       id-token: write
     strategy:
       matrix:
-        benchmark: [wallet_state]
+        benchmark: [wallet_state, block_validation]
         mode: [simulation]
     steps:
       - name: Checkout repository

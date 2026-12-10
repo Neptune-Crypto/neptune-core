@@ -2984,14 +2984,7 @@ impl GlobalState {
         // flush block_index database
         self.chain.archival_state_mut().block_index_db.flush().await;
 
-        // persist archival_mutator_set, with sync label
-        let hash = self.chain.archival_state().get_tip().await.hash();
-        self.chain
-            .archival_state_mut()
-            .archival_mutator_set
-            .set_sync_label(hash)
-            .await;
-
+        // persist archival_mutator_set
         self.chain
             .archival_state_mut()
             .archival_mutator_set
@@ -4278,6 +4271,40 @@ mod tests {
             assert!(
                 bob.mining_state.exported_block_proposals.is_empty(),
                 "Set of exported block proposals must be empty after registering new block"
+            );
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn recovery_succeeds_after_flushing_a_mutator_set_that_is_ahead_of_the_tip() {
+            let network = Network::Main;
+            let mut alice = mock_genesis_global_state(
+                2,
+                WalletEntropy::devnet_wallet(),
+                cli_args::Args::default_with_network(network),
+            )
+            .await;
+            let mut alice = alice.lock_guard_mut().await;
+            let block1 = invalid_empty_block(&Block::genesis(network), network);
+            alice.set_new_tip(block1.clone()).await.unwrap();
+
+            // Update the mutator set to block 2 and leave block 1 as the tip,
+            // as a tip update does when it is interrupted.
+            let block2 = invalid_empty_block(&block1, network);
+            let block1_mutator_set = block1.mutator_set_accumulator_after().unwrap();
+            let block2_mutator_set = block2.mutator_set_accumulator_after().unwrap();
+            assert_ne!(block1_mutator_set.hash(), block2_mutator_set.hash());
+            let archival_state = alice.chain.archival_state_mut();
+            archival_state.write_block_not_tip(&block2).await.unwrap();
+            archival_state.update_mutator_set(&block2).await.unwrap();
+
+            alice.flush_databases().await.unwrap();
+            alice.chain.archival_state_mut().recover().await.unwrap();
+
+            let archival_mutator_set = &alice.chain.archival_state().archival_mutator_set;
+            assert_eq!(block1.hash(), archival_mutator_set.get_sync_label());
+            assert_eq!(
+                block1_mutator_set.hash(),
+                archival_mutator_set.ams().hash().await
             );
         }
     }

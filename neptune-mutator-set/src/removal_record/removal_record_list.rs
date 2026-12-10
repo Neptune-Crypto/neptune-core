@@ -831,7 +831,7 @@ impl RemovalRecordList {
                     .tuple_windows()
                     .filter(|(nil, nir)| **nil == **nir ^ 1)
                     .map(|(nil, _nir)| *nil >> 1)
-                    .filter(|ni| !current_tree_indices.contains(ni))
+                    .filter(|ni| !sparse_mmr.contains_key(&(tree_height, *ni)))
                     .collect_vec();
                 if absent_parent_nodes.is_empty() {
                     break;
@@ -1779,6 +1779,60 @@ mod tests {
         };
 
         let removal_records = vec![removal_record];
+        let packed = RemovalRecordList::pack(removal_records.clone(), true);
+        let unpacked = RemovalRecordList::try_unpack(packed, true).unwrap();
+        assert_eq!(removal_records, unpacked);
+    }
+
+    #[test]
+    fn unpacking_every_chunk_of_a_full_tree_restores_all_authentication_paths() {
+        let tree_height = 12;
+        let num_chunks = 1u64 << tree_height;
+
+        // Build the authentication path that every chunk has in a tree of
+        // empty chunks.
+        let empty_chunk = Chunk::empty_chunk();
+        let mut node = Tip5::hash(&empty_chunk);
+        let mut authentication_path = vec![];
+        for _ in 0..tree_height {
+            authentication_path.push(node);
+            node = Tip5::hash_pair(node, node);
+        }
+
+        // Point each removal record at the next `NUM_TRIALS` chunks. The last
+        // removal record repeats the last chunk.
+        let removal_records = (0..num_chunks)
+            .step_by(NUM_TRIALS as usize)
+            .map(|first_chunk| {
+                let chunk_indices = (first_chunk..first_chunk + u64::from(NUM_TRIALS))
+                    .map(|chunk_index| std::cmp::min(chunk_index, num_chunks - 1))
+                    .collect_vec();
+                let distances = chunk_indices
+                    .iter()
+                    .map(|chunk_index| u32::try_from(chunk_index - first_chunk).unwrap())
+                    .map(|chunk_distance| chunk_distance * CHUNK_SIZE)
+                    .collect_vec();
+                let dictionary = chunk_indices
+                    .into_iter()
+                    .dedup()
+                    .map(|chunk_index| {
+                        let membership_proof = MmrMembershipProof {
+                            authentication_path: authentication_path.clone(),
+                        };
+                        (chunk_index, (membership_proof, empty_chunk.clone()))
+                    })
+                    .collect_vec();
+
+                RemovalRecord {
+                    absolute_indices: AbsoluteIndexSet::new_raw(
+                        u128::from(first_chunk) * u128::from(CHUNK_SIZE),
+                        distances.try_into().unwrap(),
+                    ),
+                    target_chunks: ChunkDictionary { dictionary },
+                }
+            })
+            .collect_vec();
+
         let packed = RemovalRecordList::pack(removal_records.clone(), true);
         let unpacked = RemovalRecordList::try_unpack(packed, true).unwrap();
         assert_eq!(removal_records, unpacked);

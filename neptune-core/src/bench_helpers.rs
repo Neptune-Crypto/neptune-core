@@ -10,9 +10,11 @@ use neptune_consensus::block::validity::block_proof_witness::BlockProofWitness;
 use neptune_consensus::block::Block;
 use neptune_consensus::block::BlockProof;
 use neptune_consensus::consensus_rule_set::ConsensusRuleSet;
+use neptune_consensus::transaction::announcement::Announcement;
 use neptune_consensus::transaction::transaction_kernel::TransactionKernel;
 use neptune_consensus::transaction::transaction_kernel::TransactionKernelModifier;
 use neptune_consensus::transaction::transaction_proof::TransactionProof;
+use neptune_consensus::transaction::transparent_input::TransparentInput;
 use neptune_consensus::transaction::validity::neptune_proof::NeptuneProof;
 use neptune_consensus::transaction::Transaction;
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
@@ -155,6 +157,19 @@ pub async fn next_block_incoming_utxos(
         .into();
 
     let network = sender.cli().network;
+    let lustrations = sender
+        .chain
+        .lustration_status()
+        .map(|lustration_status| {
+            let transparent_inputs = input_funds
+                .iter()
+                .cloned()
+                .map(TransparentInput::from)
+                .collect_vec();
+            Announcement::lustration_announcements(lustration_status, &transparent_inputs)
+        })
+        .unwrap_or_default();
+
     let tx_details = TransactionDetails::new_without_coinbase(
         input_funds,
         outputs.clone(),
@@ -162,7 +177,8 @@ pub async fn next_block_incoming_utxos(
         timestamp,
         msa,
         network,
-    );
+    )
+    .with_announcements(lustrations);
 
     let kernel = tx_details.primitive_witness().kernel;
     let block = block_from_tx_kernel(parent, network, kernel);
