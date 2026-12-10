@@ -623,6 +623,128 @@ mod block_is_valid {
     }
 }
 
+mod validate_tip_with_chain_proof {
+    use macro_rules_attr::apply;
+    use neptune_consensus::block::block_validation_error::BlockValidationError;
+    use neptune_consensus::block::block_validation_error::TipValidationError;
+    use neptune_consensus::block::Block;
+    use neptune_primitives::difficulty_control::ProofOfWork;
+    use neptune_primitives::network::Network;
+    use neptune_primitives::timestamp::Timestamp;
+    use num_traits::Zero;
+    use rand::rngs::StdRng;
+    use rand::RngExt;
+    use rand::SeedableRng;
+
+    use crate::tests::shared::blocks::fake_valid_block_proposal_successor_for_test;
+    use crate::tests::shared::blocks::fake_valid_sequence_of_blocks_for_tests;
+    use crate::tests::shared::blocks::fake_valid_successor_for_tests;
+    use crate::tests::shared_tokio_runtime;
+
+    #[apply(shared_tokio_runtime)]
+    async fn valid_tip_reports_its_work_since_activation() {
+        let network = Network::Testnet(42);
+        let mut rng = StdRng::seed_from_u64(5553003);
+        let genesis = Block::genesis(network);
+        let [block1, block2] = fake_valid_sequence_of_blocks_for_tests(
+            &genesis,
+            Timestamp::hours(1),
+            rng.random(),
+            network,
+        )
+        .await;
+
+        let parent_mutator_set = block1.mutator_set_accumulator_after().unwrap();
+        let now = block2.header().timestamp;
+        let work = block2
+            .validate_tip_with_chain_proof(&parent_mutator_set, now, network)
+            .await
+            .unwrap();
+
+        let expected =
+            ProofOfWork::zero() + block1.header().difficulty + block2.header().difficulty;
+        assert_eq!(expected, work);
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn tip_without_proof_of_work_is_rejected() {
+        let network = Network::Testnet(42);
+        let mut rng = StdRng::seed_from_u64(5553004);
+        let genesis = Block::genesis(network);
+        let timestamp = genesis.header().timestamp + Timestamp::hours(1);
+        let block1 =
+            fake_valid_successor_for_tests(&genesis, timestamp, rng.random(), network).await;
+        let timestamp = timestamp + Timestamp::hours(1);
+        let proposal =
+            fake_valid_block_proposal_successor_for_test(&block1, timestamp, rng.random(), network)
+                .await;
+
+        let parent_mutator_set = block1.mutator_set_accumulator_after().unwrap();
+        assert!(proposal.is_valid(&block1, timestamp, network).await);
+        assert_eq!(
+            Err(TipValidationError::ProofOfWork),
+            proposal
+                .validate_tip_with_chain_proof(&parent_mutator_set, timestamp, network)
+                .await
+        );
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn proof_of_work_is_checked_before_the_other_rules() {
+        let network = Network::Testnet(42);
+        let mut rng = StdRng::seed_from_u64(5553006);
+        let genesis = Block::genesis(network);
+        let timestamp = genesis.header().timestamp + Timestamp::hours(1);
+        let block1 =
+            fake_valid_successor_for_tests(&genesis, timestamp, rng.random(), network).await;
+        let timestamp = timestamp + Timestamp::hours(1);
+        let proposal =
+            fake_valid_block_proposal_successor_for_test(&block1, timestamp, rng.random(), network)
+                .await;
+
+        // The proposal is from the future, and lacks proof of work.
+        let parent_mutator_set = block1.mutator_set_accumulator_after().unwrap();
+        let now = block1.header().timestamp;
+        assert_eq!(
+            Err(BlockValidationError::FutureDating),
+            proposal.validate(&block1, now, network).await
+        );
+        assert_eq!(
+            Err(TipValidationError::ProofOfWork),
+            proposal
+                .validate_tip_with_chain_proof(&parent_mutator_set, now, network)
+                .await
+        );
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn tip_anchored_on_another_activation_parent_is_rejected() {
+        let network = Network::Testnet(42);
+        let mut rng = StdRng::seed_from_u64(5553005);
+        let mut other_genesis = Block::genesis(network);
+        other_genesis.kernel_mut().header.timestamp += Timestamp::millis(1);
+        assert_ne!(Block::genesis(network).hash(), other_genesis.hash());
+        let [block1, block2] = fake_valid_sequence_of_blocks_for_tests(
+            &other_genesis,
+            Timestamp::hours(1),
+            rng.random(),
+            network,
+        )
+        .await;
+
+        let parent_mutator_set = block1.mutator_set_accumulator_after().unwrap();
+        let now = block2.header().timestamp;
+        assert!(block2.is_valid(&block1, now, network).await);
+        assert!(block2.has_proof_of_work(network, block1.header()));
+        assert_eq!(
+            Err(BlockValidationError::ActivationParent.into()),
+            block2
+                .validate_tip_with_chain_proof(&parent_mutator_set, now, network)
+                .await
+        );
+    }
+}
+
 mod guesser_fee_utxos {
     use itertools::Itertools;
     use macro_rules_attr::apply;

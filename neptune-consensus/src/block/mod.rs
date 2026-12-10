@@ -24,6 +24,7 @@ use block_body::BlockBody;
 use block_header::BlockHeader;
 use block_kernel::BlockKernel;
 use block_validation_error::BlockValidationError;
+use block_validation_error::TipValidationError;
 use get_size2::GetSize;
 use itertools::Itertools;
 use mutator_set_update::MutatorSetUpdate;
@@ -830,7 +831,8 @@ impl Block {
     /// relating to the parent is read from the block's claim about its
     /// predecessor. The claim's rules do not reach below the activation
     /// height, so the caller must compare the returned info's
-    /// `activation_parent_hash` against the hash it knows.
+    /// `activation_parent_hash` against a hardcoded hash, to ensure validity
+    /// reaches all the way back to genesis.
     pub async fn validate_tip(
         &self,
         parent_mutator_set: &MutatorSetAccumulator,
@@ -854,6 +856,50 @@ impl Block {
         self.validate_proof(network).await?;
 
         Ok(parent_info)
+    }
+
+    /// Verify a block without knowledge of its parent, for block's whose block
+    /// proofs are simultaneously chain proofs.
+    ///
+    /// Validate it as [`Self::validate_tip`] does, and require that its chain
+    /// of predecessor claims starts from the hardcoded block below the
+    /// activation height, and require proof of work.
+    ///
+    /// Returns the block's work since activation, by which such blocks are
+    /// compared.
+    pub async fn validate_tip_with_chain_proof(
+        &self,
+        parent_mutator_set: &MutatorSetAccumulator,
+        now: Timestamp,
+        network: Network,
+    ) -> Result<ProofOfWork, TipValidationError> {
+        let required_piv = PredecessorIsValid::required_claim(
+            self.body().mast_hash(),
+            self.header().height,
+            network,
+        );
+        let parent = self
+            .appendix()
+            .find(&required_piv)
+            .and_then(|claim| PredecessorIsValid::parse_output(&claim.output))
+            .ok_or(BlockValidationError::AppendixMissingClaim)?;
+
+        if !self.has_proof_of_work_against(network, parent.timestamp, parent.difficulty) {
+            return Err(TipValidationError::ProofOfWork);
+        }
+
+        // 1.i)
+        let activation_parent_hash = ConsensusRuleSet::epsilon_activation_parent_hash(network);
+        if parent.activation_parent_hash != activation_parent_hash {
+            return Err(BlockValidationError::ActivationParent.into());
+        }
+
+        self.validate_except_proof(&parent, parent_mutator_set, None, now, network)?;
+
+        // 1.c) 1.d)
+        self.validate_proof(network).await?;
+
+        Ok(parent.work_since_activation + self.header().difficulty)
     }
 
     /// Verify a block against previous block and return detailed error
@@ -1395,8 +1441,9 @@ impl Block {
         )
     }
 
-    /// Like [`Self::has_proof_of_work`], given the parent's timestamp and
-    /// difficulty, all it reads of the parent's header.
+    /// Like [`Self::has_proof_of_work`]. Compares the block hash against the
+    /// required target, whether this is defined by the parent difficulty or
+    /// its own difficulty.
     pub fn has_proof_of_work_against(
         &self,
         network: Network,
