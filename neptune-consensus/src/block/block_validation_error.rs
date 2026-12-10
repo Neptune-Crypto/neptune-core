@@ -58,6 +58,10 @@ pub enum BlockValidationError {
     ///        only checks the root proof.
     #[error("SWBF update claims must chain across adjacent input ranges")]
     SwbfUpdateChaining,
+    ///   1.i) The block's chain of predecessor claims starts from the
+    ///        hardcoded block below the activation height.
+    #[error("block must descend from the hardcoded activation parent")]
+    ActivationParent,
 
     // 2. The transaction is valid.
     ///   2.a) Unpack the transaction's inputs (removal records). This operation
@@ -164,6 +168,16 @@ pub enum BlockValidationError {
     ///      claim commits to.
     #[error("Removal records must match the claim's index commitment")]
     RemovalIndexCommitmentMismatch,
+}
+
+/// The reason that a block can be invalid when it is validated without
+/// knowledge of its parent.
+#[derive(Debug, Clone, Copy, thiserror::Error, PartialEq, Eq)]
+pub enum TipValidationError {
+    #[error(transparent)]
+    Invalid(#[from] BlockValidationError),
+    #[error("block must have proof of work")]
+    ProofOfWork,
 }
 
 impl From<RemovalRecordListUnpackError> for BlockValidationError {
