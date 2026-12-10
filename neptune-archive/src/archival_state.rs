@@ -2108,6 +2108,32 @@ impl ArchivalState {
         )
     }
 
+    /// Undo what a block did to the archival mutator set, given the index sets
+    /// of the block's removal records and all of its addition records.
+    ///
+    /// # Panics
+    ///
+    ///  - If the block is not the last one applied to the mutator set, meaning
+    ///    that either the addition record or the absolute index set was
+    ///    applied to the mutator set.
+    async fn revert_block_from_mutator_set(
+        &mut self,
+        removal_index_sets: &[AbsoluteIndexSet],
+        addition_records: &[AdditionRecord],
+    ) {
+        self.archival_mutator_set
+            .ams_mut()
+            .revert_batch_remove(removal_index_sets)
+            .await;
+
+        for addition_record in addition_records.iter().rev() {
+            self.archival_mutator_set
+                .ams_mut()
+                .revert_add(addition_record)
+                .await;
+        }
+    }
+
     /// Update the archival mutator set with a new block.
     ///
     /// Assumes the block in question has already been stored to the database
@@ -2178,29 +2204,14 @@ impl ArchivalState {
                 rollback_block.header().height
             );
 
-            // Roll back all removal records contained in block
-            self.archival_mutator_set
-                .ams_mut()
-                .revert_batch_remove(&rollback_block.kernel.removal_index_sets())
-                .await;
-
-            // Roll back all addition records contained in block
             let additions = rollback_block
                 .all_addition_records()
                 .expect("Block from state must have addition records");
-            for addition_record in additions.iter().rev() {
-                assert!(
-                    self.archival_mutator_set
-                        .ams_mut()
-                        .add_is_reversible(addition_record)
-                        .await,
-                    "Addition record must be in sync with block being rolled back."
-                );
-                self.archival_mutator_set
-                    .ams_mut()
-                    .revert_add(addition_record)
-                    .await;
-            }
+            self.revert_block_from_mutator_set(
+                &rollback_block.kernel.removal_index_sets(),
+                &additions,
+            )
+            .await;
         }
 
         for digest in forwards {
@@ -3435,6 +3446,29 @@ mod tests {
         assert!(!archive.is_consistent(&block1).await);
         archive.recover().await.unwrap();
         assert!(archive.is_consistent(&block1).await);
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn reverting_a_blocks_records_restores_the_mutator_set() {
+        let mut rng = rand::rng();
+        let (mut archive, genesis, network) = genesis_setup().await;
+        let key = WalletEntropy::new_random().nth_generation_spending_key_for_tests(0);
+        let (block1, _) = make_mock_block(&genesis, None, key, rng.random(), network);
+        let (block2, _) = make_mock_block(&block1, None, key, rng.random(), network);
+        archive.set_new_tip(&block1).await.unwrap();
+        archive.set_new_tip(&block2).await.unwrap();
+
+        for (block, parent) in [(&block2, &block1), (&block1, &genesis)] {
+            let additions = block.all_addition_records().unwrap();
+            assert!(!additions.is_empty());
+            archive
+                .revert_block_from_mutator_set(&block.kernel.removal_index_sets(), &additions)
+                .await;
+            assert_eq!(
+                parent.mutator_set_accumulator_after().unwrap().hash(),
+                archive.archival_mutator_set.ams().hash().await
+            );
+        }
     }
 
     async fn positive_prop_ms_update_to_tip(
