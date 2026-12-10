@@ -3,6 +3,7 @@ use neptune_primitives::block_height::NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT;
 use neptune_primitives::network::Network;
 use neptune_primitives::timestamp::Timestamp;
 use num_traits::Zero;
+use tasm_lib::prelude::Digest;
 use tasm_lib::twenty_first::bfe;
 use tasm_lib::twenty_first::math::b_field_element::BFieldElement;
 
@@ -11,6 +12,7 @@ use crate::block::validity::block_program::BlockProgram;
 use crate::block::validity::epoch_table::Epoch;
 use crate::block::validity::epoch_table::EpochTable;
 use crate::block::validity::swbf_update::aggregation::SwbfUpdateAggregation;
+use crate::block::Block;
 use crate::block::INITIAL_BLOCK_SUBSIDY;
 use crate::block::MAX_NUM_INPUTS_OUTPUTS_ANNOUNCEMENTS;
 use crate::block::PREMINE_MAX_SIZE;
@@ -70,6 +72,16 @@ pub const BLOCK_HEIGHT_SOFTFORK_EPSILON_MAIN_NET: BlockHeight =
 /// Height of the first block that uses the epsilon ruleset, on testnet-0.
 pub const BLOCK_HEIGHT_SOFTFORK_EPSILON_TESTNET: BlockHeight =
     BlockHeight::new(BFieldElement::new(7_144u64));
+
+/// Hash of the canonical block right below the epsilon activation height, on
+/// main net.
+const SOFTFORK_EPSILON_PARENT_HASH_MAIN_NET: &str =
+    "402f082ed5ea26cfa0818e167f83db12e4ffd2ace28ec6d3e6f5daf1712d74b0dcf1010000000000";
+
+/// Hash of the canonical block right below the epsilon activation height, on
+/// testnet-0.
+const SOFTFORK_EPSILON_PARENT_HASH_TESTNET: &str =
+    "30cf6242376685c8a28dc2896e838f887d4ce74d9d629bfe317499a41540315815789c0500000000";
 
 /// Transactions that are more than three days older than the block are
 /// disallowed. Only enforced from hardfork gamma and onwards.
@@ -242,6 +254,19 @@ impl ConsensusRuleSet {
             Network::Testnet(0) => BLOCK_HEIGHT_SOFTFORK_EPSILON_TESTNET,
             _ => BlockHeight::genesis().next(),
         }
+    }
+
+    /// The hash of the canonical block right below the epsilon activation
+    /// height. A block's `PredecessorIsValid` claim names the block that its
+    /// chain of such claims starts from, and on the canonical chain it is
+    /// this one.
+    pub fn epsilon_activation_parent_hash(network: Network) -> Digest {
+        let hardcoded = match network {
+            Network::Main => SOFTFORK_EPSILON_PARENT_HASH_MAIN_NET,
+            Network::Testnet(0) => SOFTFORK_EPSILON_PARENT_HASH_TESTNET,
+            _ => return Block::genesis_digest(network),
+        };
+        Digest::try_from_hex(hardcoded).expect("hardcoded block hash must be valid hex")
     }
 
     /// Whether a block must carry the `PredecessorIsValid` claim about its
@@ -657,9 +682,28 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::block::validity::block_primitive_witness::BlockPrimitiveWitness;
-    use crate::block::Block;
     use crate::proof_abstractions::test_runtime::tokio_runtime;
     use crate::type_scripts::native_currency_amount::NativeCurrencyAmount;
+
+    #[test]
+    fn epsilon_activation_parent_is_hardcoded_on_public_networks_and_genesis_elsewhere() {
+        for network in [Network::Main, Network::Testnet(0)] {
+            assert_ne!(
+                Block::genesis_digest(network),
+                ConsensusRuleSet::epsilon_activation_parent_hash(network)
+            );
+        }
+        for network in [Network::RegTest, Network::Testnet(42)] {
+            assert_eq!(
+                BlockHeight::genesis().next(),
+                ConsensusRuleSet::epsilon_activation_block_height(network)
+            );
+            assert_eq!(
+                Block::genesis_digest(network),
+                ConsensusRuleSet::epsilon_activation_parent_hash(network)
+            );
+        }
+    }
 
     #[test]
     fn lustration_counter_has_expected_initial_value() {
