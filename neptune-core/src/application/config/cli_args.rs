@@ -250,10 +250,24 @@ pub struct Args {
     /// can be produced. These environment variables are only seen by the
     /// spawned Triton VM instances, not by neptune-core.
     ///
+    /// The environment variable `NEPTUNE_PROVER_PROXY` names another prover
+    /// for a padded height, for example one that runs on a GPU and can only
+    /// handle proofs up to a certain size. Its value is the name or the path
+    /// of a program, without arguments. The program is offered every proving
+    /// job: it gets the job on standard input, in the format `neptune-prover`
+    /// reads, and is expected to write the proof to standard output if the
+    /// padded height is one that it is named for, and to exit with a failure
+    /// status otherwise. Whatever the program does not prove is proven by
+    /// Triton VM, with the other environment variables for the padded height.
+    ///
     /// Syntax: <log_2(padded height)>:'<key_0>=<value_0> <key_1>=<value_1> ...'
     ///
     /// Example:
     ///  --triton-vm-env-vars='24:"RAYON_NUM_THREADS=90 TVM_LDE_TRACE=no_cache",25:"RAYON_NUM_THREADS=45 TVM_LDE_TRACE=no_cache"'
+    ///
+    /// Example, with proofs of padded heights from 2^17 to 2^22 produced by
+    /// another prover:
+    ///  --triton-vm-env-vars='17:NEPTUNE_PROVER_PROXY=triton-vm-cuda-neptune-prover,18:NEPTUNE_PROVER_PROXY=triton-vm-cuda-neptune-prover,19:NEPTUNE_PROVER_PROXY=triton-vm-cuda-neptune-prover,20:NEPTUNE_PROVER_PROXY=triton-vm-cuda-neptune-prover,21:NEPTUNE_PROVER_PROXY=triton-vm-cuda-neptune-prover,22:NEPTUNE_PROVER_PROXY=triton-vm-cuda-neptune-prover,24:"RAYON_NUM_THREADS=90 TVM_LDE_TRACE=no_cache",25:"RAYON_NUM_THREADS=45 TVM_LDE_TRACE=no_cache"'
     #[clap(long, default_value = "")]
     pub triton_vm_env_vars: TritonVmEnvVars,
 
