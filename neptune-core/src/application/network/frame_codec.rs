@@ -5,7 +5,8 @@
 //! encoded PeerMessage. The codec reads the kind of message from the first
 //! bytes of the payload and refuses the frame as soon as its announced length
 //! exceeds what a message of that kind can legitimately need, long before the
-//! whole frame has been received and buffered.
+//! whole frame has been received and buffered. A frame of a kind of message
+//! that is not known is accepted if it is not too big.
 
 use std::io;
 
@@ -34,6 +35,10 @@ const KIND_PEEK_LEN: usize = 64;
 /// encoding. Field elements are up to twenty decimal digits and a comma in
 /// JSON, against nine bytes as bincode.
 const JSON_SIZE_FACTOR: usize = 3;
+
+/// The most bytes that a bincode frame may have if its kind of message is not
+/// known.
+const UNKNOWN_KIND_MAX_FRAME_LENGTH: usize = 64 * 1024;
 
 /// A frame announced more bytes than a message of its kind may have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -96,11 +101,17 @@ impl PeerFrameCodec {
         let Some(limit) = kind.max_frame_length() else {
             return MAX_PEER_FRAME_LENGTH_IN_BYTES;
         };
+        self.encoded_limit(limit)
+    }
+
+    /// The most bytes a frame may have in this codec's encoding, given the
+    /// limit for the bincode encoding.
+    fn encoded_limit(&self, bincode_limit: usize) -> usize {
         let limit = match self.encoding {
-            WireEncoding::Bincode => limit,
-            WireEncoding::Json => limit.saturating_mul(JSON_SIZE_FACTOR),
+            WireEncoding::Bincode => bincode_limit,
+            WireEncoding::Json => bincode_limit.saturating_mul(JSON_SIZE_FACTOR),
         };
-        limit.min(MAX_PEER_FRAME_LENGTH_IN_BYTES)
+        std::cmp::min(limit, MAX_PEER_FRAME_LENGTH_IN_BYTES)
     }
 
     /// The kind of message that a frame starting with the given payload bytes
@@ -133,7 +144,18 @@ impl PeerFrameCodec {
         let kind = match self.peek_kind(available) {
             Ok(kind) => kind,
             Err(_) if available.len() < peek_len => return Ok(false),
-            Err(error) => return Err(error),
+            Err(error) if self.awaiting_handshake => return Err(error),
+
+            // Accept unknown message types if not too long, since that makes
+            // the p2p implementation forwards compatible.
+            Err(_) if frame_len > self.encoded_limit(UNKNOWN_KIND_MAX_FRAME_LENGTH) => {
+                return Err(invalid_data(format!(
+                    "message of unknown kind has {frame_len} bytes, too many"
+                )));
+            }
+
+            // Accept the frame. An error here would end the stream.
+            Err(_) => return Ok(true),
         };
         if self.awaiting_handshake && kind != PeerMessageKind::Handshake {
             return Err(invalid_data(format!("{kind} message before the handshake")));
@@ -370,7 +392,7 @@ mod tests {
 
         // A frame of unknown kind is refused for another reason.
         let mut unknown = BytesMut::new();
-        unknown.extend_from_slice(&64u32.to_be_bytes());
+        unknown.extend_from_slice(&claimed.to_be_bytes());
         unknown.extend_from_slice(&[250u8; KIND_PEEK_LEN]);
         let other_error = PeerFrameCodec::new(WireEncoding::Bincode)
             .decode(&mut unknown)
@@ -427,22 +449,48 @@ mod tests {
             .is_err());
     }
 
-    #[test]
-    fn frames_of_unknown_kind_are_refused() {
+    /// The length prefix and the first payload bytes of a frame of the given
+    /// length, of a kind of message that does not exist.
+    fn unknown_kind_frame_start(encoding: WireEncoding, frame_len: usize) -> BytesMut {
         let mut src = BytesMut::new();
-        src.extend_from_slice(&64u32.to_be_bytes());
-        src.extend_from_slice(&[250u8; KIND_PEEK_LEN]);
-        assert!(PeerFrameCodec::new(WireEncoding::Bincode)
-            .decode(&mut src)
-            .is_err());
+        src.extend_from_slice(&u32::try_from(frame_len).unwrap().to_be_bytes());
+        match encoding {
+            WireEncoding::Bincode => src.extend_from_slice(&[250u8; KIND_PEEK_LEN]),
+            WireEncoding::Json => {
+                src.extend_from_slice(b"{\"NoSuchMessage\":");
+                src.extend_from_slice(&[b' '; KIND_PEEK_LEN]);
+            }
+        }
+        src
+    }
 
-        let mut json_src = BytesMut::new();
-        json_src.extend_from_slice(&64u32.to_be_bytes());
-        json_src.extend_from_slice(b"{\"NoSuchMessage\":");
-        json_src.extend_from_slice(&[b' '; KIND_PEEK_LEN]);
-        assert!(PeerFrameCodec::new(WireEncoding::Json)
-            .decode(&mut json_src)
-            .is_err());
+    #[test]
+    fn frames_of_unknown_kind_are_accepted_up_to_their_limit() {
+        for encoding in WireEncoding::SUPPORTED {
+            let limit = PeerFrameCodec::new(encoding).encoded_limit(UNKNOWN_KIND_MAX_FRAME_LENGTH);
+
+            // The codec waits for the rest of an accepted frame, then yields
+            // all of it.
+            let mut src = unknown_kind_frame_start(encoding, limit);
+            let mut codec = PeerFrameCodec::new(encoding);
+            assert!(codec.decode(&mut src).unwrap().is_none());
+            src.resize(LENGTH_FIELD_LEN + limit, 0);
+            assert_eq!(limit, codec.decode(&mut src).unwrap().unwrap().len());
+            assert!(src.is_empty());
+
+            let mut too_long = unknown_kind_frame_start(encoding, limit + 1);
+            assert!(PeerFrameCodec::new(encoding).decode(&mut too_long).is_err());
+        }
+    }
+
+    #[test]
+    fn frames_of_unknown_kind_are_refused_before_the_handshake() {
+        for encoding in WireEncoding::SUPPORTED {
+            let mut src = unknown_kind_frame_start(encoding, KIND_PEEK_LEN);
+            assert!(PeerFrameCodec::awaiting_handshake(encoding)
+                .decode(&mut src)
+                .is_err());
+        }
     }
 
     #[test]
