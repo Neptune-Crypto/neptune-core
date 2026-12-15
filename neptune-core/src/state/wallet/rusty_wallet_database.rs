@@ -22,6 +22,7 @@ use tasm_lib::twenty_first::tip5::digest::Digest;
 use super::migrate_db;
 use super::monitored_utxo::MonitoredUtxo;
 use super::sent_transaction::SentTransaction;
+use super::wallet_db_tables::CreationHeight;
 use super::wallet_db_tables::WalletDbTables;
 use super::wallet_db_tables::WALLET_DB_SCHEMA_VERSION;
 use crate::state::wallet::wallet_db_tables::StrongUtxoKey;
@@ -505,6 +506,10 @@ impl RustyWalletDatabase {
         self.tables.viewing_address_key_counter.set(counter).await;
     }
 
+    pub(crate) async fn set_creation_height(&mut self, creation_height: CreationHeight) {
+        self.tables.creation_height.set(creation_height).await;
+    }
+
     /// retrieve the database schema version
     pub fn schema_version(&self) -> u16 {
         self.tables.schema_version.get()
@@ -559,6 +564,10 @@ pub(crate) mod tests {
     use super::*;
 
     impl RustyWalletDatabase {
+        pub(crate) fn creation_height(&self) -> CreationHeight {
+            self.tables.creation_height.get()
+        }
+
         pub fn storage(&self) -> &SimpleRustyStorage {
             &self.storage
         }

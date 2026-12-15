@@ -267,7 +267,17 @@ impl WalletState {
             configuration.enable_scan_mode();
         }
 
-        Self::try_new(configuration, wallet_entropy, genesis).await
+        let mut wallet_state = Self::try_new(configuration, wallet_entropy, genesis).await?;
+
+        if wallet_file_context.wallet_is_new && database_is_new {
+            use crate::state::wallet::wallet_db_tables::CreationHeight;
+            wallet_state
+                .wallet_db
+                .set_creation_height(CreationHeight::AwaitingTip)
+                .await;
+        }
+
+        Ok(wallet_state)
     }
 
     /// Construct a `WalletState` object.
@@ -5716,6 +5726,106 @@ pub(crate) mod tests {
             assert_eq!(schema_version, schema_version_from_backup);
 
             Ok(())
+        }
+    }
+
+    mod creation_height {
+        use neptune_database::storage::storage_schema::traits::StorageWriter;
+
+        use super::*;
+        use crate::state::wallet::wallet_db_tables::CreationHeight;
+        use crate::tests::shared::files::unit_test_data_directory;
+
+        /// Start a wallet in the given data directory, as a node does.
+        async fn start_wallet(data_dir: &DataDirectory) -> WalletState {
+            let wallet_dir = data_dir.wallet_directory_path();
+            DataDirectory::create_dir_if_not_exists(&wallet_dir)
+                .await
+                .unwrap();
+            let context = WalletFileContext::read_from_file_or_create(&wallet_dir).unwrap();
+            let genesis = Block::genesis(Network::RegTest);
+
+            WalletState::try_new_from_context(data_dir, context, &Args::default(), &genesis)
+                .await
+                .unwrap()
+        }
+
+        /// Persist the wallet and start it again, as when a node restarts.
+        async fn restart_wallet(mut wallet: WalletState, data_dir: &DataDirectory) -> WalletState {
+            wallet.wallet_db.persist().await;
+            drop(wallet);
+
+            start_wallet(data_dir).await
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn generated_wallet_awaits_a_tip_until_a_creation_height_is_set() {
+            let data_dir = unit_test_data_directory(Network::RegTest).unwrap();
+
+            let wallet = start_wallet(&data_dir).await;
+            assert_eq!(
+                CreationHeight::AwaitingTip,
+                wallet.wallet_db.creation_height()
+            );
+
+            let mut wallet = restart_wallet(wallet, &data_dir).await;
+            assert_eq!(
+                CreationHeight::AwaitingTip,
+                wallet.wallet_db.creation_height()
+            );
+
+            let creation_height = CreationHeight::Known(BlockHeight::from(42u64));
+            wallet.wallet_db.set_creation_height(creation_height).await;
+            let wallet = restart_wallet(wallet, &data_dir).await;
+            assert_eq!(creation_height, wallet.wallet_db.creation_height());
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn imported_wallet_has_unknown_creation_height() {
+            let data_dir = unit_test_data_directory(Network::RegTest).unwrap();
+            let wallet_dir = data_dir.wallet_directory_path();
+            DataDirectory::create_dir_if_not_exists(&wallet_dir)
+                .await
+                .unwrap();
+            WalletFileContext::new_with_injected_entropy(&wallet_dir, WalletEntropy::new_random())
+                .unwrap();
+
+            let wallet = start_wallet(&data_dir).await;
+            assert_eq!(CreationHeight::Unknown, wallet.wallet_db.creation_height());
+
+            let wallet = restart_wallet(wallet, &data_dir).await;
+            assert_eq!(CreationHeight::Unknown, wallet.wallet_db.creation_height());
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn wallet_generated_next_to_an_existing_database_has_unknown_creation_height() {
+            let data_dir = unit_test_data_directory(Network::RegTest).unwrap();
+            let wallet_dir = data_dir.wallet_directory_path();
+            DataDirectory::create_dir_if_not_exists(&wallet_dir)
+                .await
+                .unwrap();
+            let context = WalletFileContext::new_with_injected_entropy(
+                &wallet_dir,
+                WalletEntropy::new_random(),
+            )
+            .unwrap();
+            let wallet = start_wallet(&data_dir).await;
+            assert_eq!(CreationHeight::Unknown, wallet.wallet_db.creation_height());
+
+            // Remove the wallet's files, so that the next start generates a
+            // wallet.
+            for file in [
+                &context.wallet_secret_path,
+                &context.incoming_randomness_file,
+                &context.outgoing_randomness_file,
+            ] {
+                if file.exists() {
+                    std::fs::remove_file(file).unwrap();
+                }
+            }
+
+            let wallet = restart_wallet(wallet, &data_dir).await;
+            assert_eq!(CreationHeight::Unknown, wallet.wallet_db.creation_height());
         }
     }
 }
