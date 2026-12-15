@@ -1498,18 +1498,24 @@ impl PeerLoopHandler {
                     return Ok(KEEP_CONNECTION_ALIVE);
                 }
 
-                info!("Serving archival mutator set. Taking snapshot.");
-                let snapshot = self
-                    .global_state_lock
-                    .lock_guard()
-                    .await
-                    .chain
-                    .archival_state()
-                    .snapshot_mutator_set(request.block_hash)
-                    .await?;
+                // Take a snapshot only when a download starts. A later frame
+                // must come from the snapshot taken then.
+                let state = self.global_state_lock.lock_guard().await;
+                let archival_state = state.chain.archival_state();
+                let snapshot = if request.offset == 0 {
+                    info!("Serving archival mutator set. Taking snapshot.");
+                    archival_state
+                        .snapshot_mutator_set(request.block_hash)
+                        .await?
+                } else {
+                    archival_state
+                        .existing_mutator_set_snapshot(request.block_hash)
+                        .await?
+                };
+                drop(state);
                 let Some((path, total_len)) = snapshot else {
                     debug!(
-                        "Not serving the archival mutator set as of {}: not synced to it",
+                        "Not serving the archival mutator set as of {}: no snapshot",
                         request.block_hash
                     );
                     return Ok(KEEP_CONNECTION_ALIVE);
@@ -7532,6 +7538,51 @@ mod tests {
                 )
                 .await
                 .unwrap();
+        }
+
+        #[traced_test]
+        #[apply(shared_tokio_runtime)]
+        async fn a_later_frame_is_not_served_and_no_snapshot_taken_when_no_download_started() {
+            for offset in [1, u64::MAX] {
+                let mut setup = genesis_setup(cli_args::Args::default_with_network(NETWORK)).await;
+                for block in blocks().await {
+                    setup
+                        .peer_loop_handler
+                        .global_state_lock
+                        .set_new_tip(block)
+                        .await
+                        .unwrap();
+                }
+                let tip_hash = blocks().await[3].hash();
+                let later_frame = ArchivalMutatorSetRequest {
+                    offset,
+                    ..request_from(&setup, tip_hash).await
+                };
+                let mock = Mock::new(vec![
+                    Action::Read(PeerMessage::ArchivalMutatorSetRequest(later_frame)),
+                    Action::Read(PeerMessage::Bye),
+                ]);
+                setup
+                    .peer_loop_handler
+                    .run(
+                        mock,
+                        setup.from_main_rx.resubscribe(),
+                        &mut setup.peer_state,
+                    )
+                    .await
+                    .unwrap();
+                let snapshot = setup
+                    .peer_loop_handler
+                    .global_state_lock
+                    .lock_guard()
+                    .await
+                    .chain
+                    .archival_state()
+                    .existing_mutator_set_snapshot(tip_hash)
+                    .await
+                    .unwrap();
+                assert!(snapshot.is_none());
+            }
         }
 
         #[traced_test]

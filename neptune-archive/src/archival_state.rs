@@ -147,12 +147,36 @@ impl ArchivalState {
         Ok(block_index)
     }
 
+    /// The most snapshots of the archival mutator set that are stored.
+    const MAX_NUM_MUTATOR_SET_SNAPSHOTS: usize = 4;
+
+    fn mutator_set_snapshot_path(&self, block_hash: Digest) -> PathBuf {
+        self.data_dir
+            .mutator_set_snapshot_dir_path()
+            .join(format!("{}.bin", block_hash.to_hex()))
+    }
+
+    /// The snapshot of the archival mutator set as of `block_hash`, as a
+    /// stream file, with its length. `None` if no such snapshot was made, or
+    /// if it was deleted since.
+    pub async fn existing_mutator_set_snapshot(
+        &self,
+        block_hash: Digest,
+    ) -> Result<Option<(PathBuf, u64)>> {
+        let path = self.mutator_set_snapshot_path(block_hash);
+        match tokio::fs::metadata(&path).await {
+            Ok(metadata) => Ok(Some((path, metadata.len()))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// The snapshot of the archival mutator set as of `block_hash`, as a
     /// stream file, with its length.
     ///
     /// Made now if state is synced to that block and the snapshot doesn't
-    /// exist yet. `None` if either isn't satisfied. Snapshots of old blocks
-    /// are deleted.
+    /// exist yet. `None` if either isn't satisfied. Old snapshots are
+    /// deleted, as are the oldest ones when there are too many.
     pub async fn snapshot_mutator_set(&self, block_hash: Digest) -> Result<Option<(PathBuf, u64)>> {
         /// Numbers the partial files, one per writer.
         static SNAPSHOT_WRITERS: std::sync::atomic::AtomicU64 =
@@ -161,39 +185,39 @@ impl ArchivalState {
         const DELETE_OLD_SNAPSHOT_THRESHOLD: Duration = Duration::from_secs(45 * 60);
         let dir = self.data_dir.mutator_set_snapshot_dir_path();
         DataDirectory::create_dir_if_not_exists(&dir).await?;
-        let path = dir.join(format!("{}.bin", block_hash.to_hex()));
-        if let Ok(metadata) = tokio::fs::metadata(&path).await {
-            // Keep a snapshot that is being read from being deleted as old.
-            let file = tokio::fs::OpenOptions::new()
-                .append(true)
-                .open(&path)
-                .await?;
-            file.into_std()
-                .await
-                .set_modified(std::time::SystemTime::now())?;
-            return Ok(Some((path, metadata.len())));
+        if let Some(existing) = self.existing_mutator_set_snapshot(block_hash).await? {
+            return Ok(Some(existing));
         }
 
         if self.archival_mutator_set.get_sync_label() != block_hash {
             return Ok(None);
         }
 
-        let mut stale = tokio::fs::read_dir(&dir).await?;
-        while let Some(entry) = stale.next_entry().await? {
-            let deprecated = entry
-                .metadata()
-                .await?
-                .modified()?
+        // Delete what is old, whether completed or not, and then the oldest
+        // completed snapshots until there is room for one more.
+        let mut completed = vec![];
+        let mut entries = tokio::fs::read_dir(&dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let modified = entry.metadata().await?.modified()?;
+            let deprecated = modified
                 .elapsed()
                 .is_ok_and(|age| age > DELETE_OLD_SNAPSHOT_THRESHOLD);
             if deprecated {
                 tokio::fs::remove_file(entry.path()).await?;
+            } else if entry.path().extension().is_some_and(|ext| ext == "bin") {
+                completed.push((modified, entry.path()));
             }
+        }
+        completed.sort();
+        let num_excess = (completed.len() + 1).saturating_sub(Self::MAX_NUM_MUTATOR_SET_SNAPSHOTS);
+        for (_, excess) in completed.into_iter().take(num_excess) {
+            tokio::fs::remove_file(excess).await?;
         }
 
         // Stream the archive into a file that becomes visible only when it is
         // completed. Another peer loop may be doing the same at the same
         // time; each writes its own file, and the last rename wins.
+        let path = self.mutator_set_snapshot_path(block_hash);
         let writer = SNAPSHOT_WRITERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let db = self.archival_mutator_set.db();
         let partial = path.with_extension(format!("partial-{writer}"));
@@ -204,7 +228,16 @@ impl ArchivalState {
             std::io::Write::flush(&mut writer)?;
             Ok::<u64, std::io::Error>(written)
         })
-        .await??;
+        .await?;
+        let written = match written {
+            Ok(written) => written,
+            Err(error) => {
+                // Don't leave a partial file behind. Report the failed write,
+                // whether or not the removal works.
+                let _ = tokio::fs::remove_file(&partial).await;
+                return Err(error.into());
+            }
+        };
         tokio::fs::rename(&partial, &path).await?;
         Ok(Some((path, written)))
     }
@@ -2869,38 +2902,120 @@ mod tests {
             .unwrap();
     }
 
-    #[traced_test]
-    #[apply(shared_tokio_runtime)]
-    async fn a_served_snapshot_counts_as_new() {
-        let network = Network::Main;
-        let archival_state = make_test_archival_state(network, false).await;
-        let genesis_hash = Block::genesis(network).hash();
-        let (path, _) = archival_state
-            .snapshot_mutator_set(genesis_hash)
-            .await
-            .unwrap()
-            .unwrap();
-        let two_hours_ago =
-            std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+    /// Set the time of last modification of the file to this long ago.
+    fn backdate(path: &Path, age: std::time::Duration) {
         std::fs::File::options()
             .append(true)
-            .open(&path)
+            .open(path)
             .unwrap()
-            .set_modified(two_hours_ago)
+            .set_modified(std::time::SystemTime::now() - age)
             .unwrap();
+    }
 
-        archival_state
+    #[traced_test]
+    #[apply(shared_tokio_runtime)]
+    async fn an_old_snapshot_is_deleted_also_if_it_was_served_since() {
+        let network = Network::Main;
+        let mut archival_state = make_test_archival_state(network, false).await;
+        let genesis_hash = Block::genesis(network).hash();
+        assert!(
+            archival_state
+                .existing_mutator_set_snapshot(genesis_hash)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let snapshot = archival_state
             .snapshot_mutator_set(genesis_hash)
             .await
             .unwrap()
             .unwrap();
-        let age = std::fs::metadata(&path)
-            .unwrap()
-            .modified()
-            .unwrap()
-            .elapsed()
+        backdate(&snapshot.0, std::time::Duration::from_secs(2 * 60 * 60));
+
+        // Serve the old snapshot both ways.
+        let served_again = archival_state
+            .snapshot_mutator_set(genesis_hash)
+            .await
             .unwrap();
-        assert!(age < std::time::Duration::from_secs(60));
+        assert_eq!(Some(snapshot.clone()), served_again);
+        let existing = archival_state
+            .existing_mutator_set_snapshot(genesis_hash)
+            .await
+            .unwrap();
+        assert_eq!(Some(snapshot), existing);
+
+        let next: Digest = random();
+        archival_state
+            .archival_mutator_set
+            .set_sync_label(next)
+            .await;
+        archival_state
+            .snapshot_mutator_set(next)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            archival_state
+                .existing_mutator_set_snapshot(genesis_hash)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            archival_state
+                .existing_mutator_set_snapshot(next)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[traced_test]
+    #[apply(shared_tokio_runtime)]
+    async fn only_the_newest_snapshots_are_kept() {
+        let network = Network::Main;
+        let mut archival_state = make_test_archival_state(network, false).await;
+        let dir = archival_state.data_dir.mutator_set_snapshot_dir_path();
+
+        let num_snapshots = ArchivalState::MAX_NUM_MUTATOR_SET_SNAPSHOTS + 3;
+        let labels: Vec<Digest> = (0..num_snapshots).map(|_| random()).collect();
+        for (i, label) in labels.iter().enumerate() {
+            archival_state
+                .archival_mutator_set
+                .set_sync_label(*label)
+                .await;
+            let (path, _) = archival_state
+                .snapshot_mutator_set(*label)
+                .await
+                .unwrap()
+                .unwrap();
+
+            // Make the snapshots differ in age, the first one being the
+            // oldest, and none of them old enough to be deleted for its age.
+            let age = std::time::Duration::from_secs(60 * (num_snapshots - i) as u64);
+            backdate(&path, age);
+
+            // A snapshot that is still being written does not count.
+            if i == 0 {
+                std::fs::write(path.with_extension("partial-77"), []).unwrap();
+            }
+
+            let num_kept = std::fs::read_dir(&dir).unwrap().count() - 1;
+            assert_eq!(
+                std::cmp::min(i + 1, ArchivalState::MAX_NUM_MUTATOR_SET_SNAPSHOTS),
+                num_kept
+            );
+        }
+
+        let first_kept = num_snapshots - ArchivalState::MAX_NUM_MUTATOR_SET_SNAPSHOTS;
+        for (i, label) in labels.into_iter().enumerate() {
+            let exists = archival_state
+                .existing_mutator_set_snapshot(label)
+                .await
+                .unwrap()
+                .is_some();
+            assert_eq!(i >= first_kept, exists, "snapshot {i}");
+        }
     }
 
     #[traced_test]
