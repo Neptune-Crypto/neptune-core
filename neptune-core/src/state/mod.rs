@@ -7,6 +7,7 @@ pub mod networking_state;
 pub mod peers;
 pub(crate) mod pending_requests;
 pub mod sync_status;
+pub(crate) mod tip_search;
 pub mod transaction;
 pub mod utxo_validitor;
 pub mod wallet;

@@ -1090,6 +1090,21 @@ impl MainLoopHandler {
                     error!("Cannot send message to NetworkActor: {e}.");
                 }
             }
+            PeerTaskToMain::TipCandidate(peer_id, candidate) => {
+                let mut state = self.global_state_lock.lock_guard_mut().await;
+                let chosen = state
+                    .net
+                    .tip_search
+                    .as_mut()
+                    .and_then(|tip_search| tip_search.offer(peer_id, *candidate));
+                if let Some(chosen) = chosen {
+                    info!(
+                        "Found a block to start from: {:x} of height {}",
+                        chosen.block.hash(),
+                        chosen.block.header().height
+                    );
+                }
+            }
         }
 
         Ok(())
@@ -3178,5 +3193,54 @@ mod tests {
                 .unwrap();
             let _ = fs::remove_file(&expected_file_location);
         }
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn tip_candidates_from_peers_are_recorded_in_the_tip_search() {
+        use libp2p::PeerId;
+        use neptune_primitives::difficulty_control::ProofOfWork;
+        use num_traits::Zero;
+
+        use crate::state::tip_search::TipCandidate;
+        use crate::state::tip_search::TipSearch;
+
+        let network = Network::Main;
+        let TestSetup {
+            mut main_loop_handler,
+            ..
+        } = setup(0, 0, cli_args::Args::default_with_network(network)).await;
+        let mut mutable_main_loop_state = main_loop_handler.mutable();
+        let genesis = Block::genesis(network);
+        let light = TipCandidate {
+            parent_accumulator: genesis.mutator_set_accumulator_after().unwrap(),
+            work_since_activation: ProofOfWork::zero(),
+            block: genesis.clone(),
+        };
+        let heavy = TipCandidate {
+            work_since_activation: ProofOfWork::zero() + genesis.header().difficulty,
+            ..light.clone()
+        };
+
+        // Without a search, a candidate is dropped.
+        let from_peer = |candidate: &TipCandidate| {
+            PeerTaskToMain::TipCandidate(PeerId::random(), Box::new(candidate.clone()))
+        };
+        main_loop_handler
+            .handle_peer_task_message(from_peer(&heavy), &mut mutable_main_loop_state)
+            .await
+            .unwrap();
+        let mut state = main_loop_handler.global_state_lock.lock_guard_mut().await;
+        assert!(state.net.tip_search.is_none());
+
+        state.net.tip_search = Some(TipSearch::new(2));
+        drop(state);
+        main_loop_handler
+            .handle_peer_task_message(from_peer(&heavy), &mut mutable_main_loop_state)
+            .await
+            .unwrap();
+
+        let mut state_after = main_loop_handler.global_state_lock.lock_guard_mut().await;
+        let tip_search = state_after.net.tip_search.as_mut().unwrap();
+        assert_eq!(Some(&heavy), tip_search.offer(PeerId::random(), light));
     }
 }

@@ -53,6 +53,13 @@ impl VersionString {
         self.is_above_0_19_0()
     }
 
+    /// Whether a peer of this version understands
+    /// [`PeerMessage::TipWithParentAccumulatorRequest`](super::PeerMessage::TipWithParentAccumulatorRequest).
+    /// True for every version above 0.19.0.
+    pub fn serves_tip_with_parent_accumulator(self) -> bool {
+        self.is_above_0_19_0()
+    }
+
     fn is_above_0_19_0(self) -> bool {
         semver::Version::parse(&self).is_ok_and(|version| version > semver::Version::new(0, 19, 0))
     }
