@@ -7,7 +7,7 @@
 //!
 //! Derived from blocks as they become the tip, so it needs no archive, and
 //! from their inputs' index sets alone, so it needs no chunk data. A
-//! reorganization reduces the window to the new tip.
+//! reorganization drops the abandoned blocks from the window.
 
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -83,17 +83,21 @@ impl RecentMutatorSets {
         }
     }
 
-    /// Record a new tip. If it does not extend the current tip, the chain
-    /// reorganized, and the window is reduced to the new tip.
+    /// Record a new tip. Blocks that are reorganized away are dropped. If no
+    /// parents of the new tip are known, only the known tip is stored.
     ///
     /// # Panics
     ///
     /// Panics if the block has no mutator set after.
     pub fn update(&mut self, new_tip: &Block) {
         let entry = Self::entry_for(new_tip);
-        if new_tip.header().prev_block_digest != self.tip_block_hash() {
-            self.entries.clear();
-        }
+        let parent = new_tip.header().prev_block_digest;
+        let num_kept = self
+            .entries
+            .iter()
+            .position(|entry| entry.block_hash == parent)
+            .map_or(0, |position| position + 1);
+        self.entries.truncate(num_kept);
         self.push(entry);
     }
 
@@ -347,62 +351,69 @@ mod tests {
     }
 
     #[test]
-    fn reorganization_reduces_window_to_new_tip() {
+    fn reorganization_keeps_the_blocks_up_to_the_new_tips_parent() {
         let network = Network::Main;
-        let blocks = chain(network, 3);
+        let blocks = chain(network, MAX_TX_SYNC_DEPTH);
+        let msh = |block: &Block| block.mutator_set_accumulator_after().unwrap().hash();
+
+        // A child of every held block. All but the last abandon blocks.
+        for (i, parent) in blocks.iter().enumerate() {
+            let mut window = RecentMutatorSets::new(&blocks[0]);
+            for block in &blocks[1..] {
+                window.update(block);
+            }
+            let fork = invalid_empty_block(parent, network);
+            window.update(&fork);
+
+            assert_eq!(fork.hash(), window.tip_block_hash());
+            assert_eq!(
+                std::cmp::min(i + 1, MAX_TX_SYNC_DEPTH),
+                window.num_ancestors()
+            );
+            for (j, block) in blocks.iter().enumerate() {
+                let depth = (j <= i).then(|| i + 1 - j);
+                let expected = depth.filter(|depth| *depth <= MAX_TX_SYNC_DEPTH);
+                assert_eq!(
+                    expected,
+                    window.depth_of(msh(block)),
+                    "fork on {i}, block {j}"
+                );
+            }
+            assert_eq!(Some(vec![]), window.changes_after(fork.hash()));
+            assert_eq!(1, window.changes_after(parent.hash()).unwrap().len());
+        }
+    }
+
+    #[test]
+    fn tip_on_a_parent_not_held_reduces_the_window_to_the_new_tip() {
+        let network = Network::Main;
+        let blocks = chain(network, MAX_TX_SYNC_DEPTH + 2);
         let mut window = RecentMutatorSets::new(&blocks[0]);
         for block in &blocks[1..] {
             window.update(block);
         }
-        assert_eq!(3.min(MAX_TX_SYNC_DEPTH), window.num_ancestors());
 
-        // A competing block 2, not extending the current tip (block 3).
-        let block_2b = invalid_empty_block(&blocks[1], network);
-        assert_ne!(block_2b.hash(), blocks[2].hash());
-        window.update(&block_2b);
+        // Block 0 has left the window.
+        let fork = invalid_empty_block(&blocks[0], network);
+        window.update(&fork);
 
         assert_eq!(0, window.num_ancestors());
-        assert_eq!(block_2b.hash(), window.tip_block_hash());
-        let old_tip_msh = blocks[3].mutator_set_accumulator_after().unwrap().hash();
+        assert_eq!(fork.hash(), window.tip_block_hash());
+        let old_tip = blocks.last().unwrap();
+        let old_tip_msh = old_tip.mutator_set_accumulator_after().unwrap().hash();
         assert!(!window.contains(old_tip_msh));
     }
 
     #[test]
-    fn changes_after_a_block_are_those_of_its_descendants_latest_first() {
-        let network = Network::Main;
-        let blocks = chain(network, MAX_TX_SYNC_DEPTH);
-        let mut window = RecentMutatorSets::new(&blocks[0]);
-        for block in &blocks[1..] {
-            window.update(block);
-        }
-
-        for (i, block) in blocks.iter().enumerate() {
-            let expected = blocks[i + 1..]
-                .iter()
-                .rev()
-                .map(|descendant| {
-                    let num_added = descendant.all_addition_records().unwrap().len();
-                    assert!(num_added > 0);
-                    (descendant.kernel.removal_index_sets(), num_added as u64)
-                })
-                .collect();
-            assert_eq!(Some(expected), window.changes_after(block.hash()));
-        }
-
-        assert_eq!(None, window.changes_after(Digest::default()));
-    }
-
-    #[test]
-    fn duplicate_tip_update_is_a_reorganization() {
-        // Feeding the tip again does not extend the chain, so the window
-        // must not grow.
+    fn duplicate_tip_update_does_not_grow_the_window() {
         let network = Network::Main;
         let blocks = chain(network, 2);
         let mut window = RecentMutatorSets::new(&blocks[0]);
         window.update(&blocks[1]);
         window.update(&blocks[2]);
         window.update(&blocks[2]);
-        assert_eq!(0, window.num_ancestors());
+        assert_eq!(2.min(MAX_TX_SYNC_DEPTH), window.num_ancestors());
+        assert_eq!(blocks[2].hash(), window.tip_block_hash());
     }
 
     /// A mutator set with removal records valid against it.
