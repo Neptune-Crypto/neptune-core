@@ -170,6 +170,34 @@ mod tests {
         assert_eq!(PeerMessageKind::Bye, oversized.kind);
     }
 
+    /// A length-delimited frame with the given payload.
+    fn frame(payload: &[u8]) -> Vec<u8> {
+        let mut frame = u32::try_from(payload.len()).unwrap().to_be_bytes().to_vec();
+        frame.extend(payload);
+        frame
+    }
+
+    #[tokio::test]
+    async fn stream_continues_after_a_message_of_unknown_kind() {
+        for encoding in WireEncoding::SUPPORTED {
+            let unknown = match encoding {
+                WireEncoding::Bincode => bincode_options().serialize(&(250u32, 7u64)).unwrap(),
+                WireEncoding::Json => br#"{"MessageFromTheFuture":7}"#.to_vec(),
+            };
+            let (mut alice, bob) = tokio::io::duplex(1 << 20);
+            let mut bob = bridge_stream(bob.compat(), encoding);
+            alice.write_all(&frame(&unknown)).await.unwrap();
+            alice
+                .write_all(&frame(&encode(encoding, &PeerMessage::Bye).unwrap()))
+                .await
+                .unwrap();
+
+            let error = bob.next().await.unwrap().unwrap_err();
+            assert!(OversizedFrame::behind(&error).is_none());
+            assert_eq!(PeerMessage::Bye, bob.next().await.unwrap().unwrap());
+        }
+    }
+
     #[tokio::test]
     async fn encodings_are_distinct() {
         let (mut alice, mut bob) = connected_pair(WireEncoding::Bincode, WireEncoding::Json);

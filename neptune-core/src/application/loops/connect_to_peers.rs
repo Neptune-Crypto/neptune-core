@@ -890,6 +890,78 @@ mod tests {
 
     #[traced_test]
     #[apply(shared_tokio_runtime)]
+    async fn message_of_unknown_kind_is_sanctioned_and_keeps_the_connection() -> Result<()> {
+        use futures::SinkExt;
+        use futures::TryStreamExt;
+        use tokio::io::AsyncWriteExt;
+
+        let network = Network::Main;
+        let other_handshake = get_dummy_handshake_data_for_genesis(network);
+        let own_handshake = get_dummy_handshake_data_for_genesis(network);
+        let (_peer_broadcast_tx, from_main_rx_clone, to_main_tx, _to_main_rx1, _, _, state_lock, _) =
+            get_test_genesis_setup(0, cli_args::Args::default_with_network(network)).await?;
+        let peer_address = get_dummy_socket_address(0);
+
+        let (own_end, peer_end) = tokio::io::duplex(1 << 20);
+        let connection = tokio::spawn(answer_peer_inner(
+            own_end,
+            state_lock.clone(),
+            peer_address,
+            from_main_rx_clone,
+            to_main_tx,
+            own_handshake,
+            None,
+        ));
+
+        let framed = Framed::new(peer_end, PeerFrameCodec::new(WireEncoding::Bincode));
+        let mut peer: SymmetricallyFramed<_, PeerMessage, _> =
+            SymmetricallyFramed::new(framed, get_bincode_codec::<PeerMessage, PeerMessage>());
+        peer.send(PeerMessage::Handshake {
+            magic_value: *MAGIC_STRING_REQUEST,
+            data: Box::new(other_handshake),
+        })
+        .await?;
+        assert!(matches!(
+            peer.try_next().await?,
+            Some(PeerMessage::Handshake { .. })
+        ));
+        assert_eq!(
+            Some(PeerMessage::ConnectionStatus(
+                TransferConnectionStatus::Accepted
+            )),
+            peer.try_next().await?
+        );
+
+        let unknown_kind = bincode_options().serialize(&(250u32, 7u64))?;
+        let mut unknown_frame = u32::try_from(unknown_kind.len())?.to_be_bytes().to_vec();
+        unknown_frame.extend(unknown_kind);
+        peer.get_mut().get_mut().write_all(&unknown_frame).await?;
+
+        // The connection still answers requests.
+        peer.send(PeerMessage::BlockNotificationRequest).await?;
+        let response = timeout(Duration::from_secs(10), peer.try_next()).await??;
+        assert!(matches!(
+            response,
+            Some(
+                PeerMessage::BlockNotification(_) | PeerMessage::BlockNotificationWithPowWitness(_)
+            )
+        ));
+
+        peer.send(PeerMessage::Bye).await?;
+        connection.await??;
+
+        let standing = state_lock
+            .peers()
+            .stored_standing(peer_address.ip())
+            .await
+            .unwrap();
+        assert_eq!(-1, standing.standing);
+
+        Ok(())
+    }
+
+    #[traced_test]
+    #[apply(shared_tokio_runtime)]
     async fn test_incoming_connection_fail_bad_magic_value() -> Result<()> {
         let network = Network::Main;
         let other_handshake = get_dummy_handshake_data_for_genesis(network);
