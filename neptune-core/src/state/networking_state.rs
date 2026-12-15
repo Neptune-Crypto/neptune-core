@@ -14,6 +14,7 @@ use tasm_lib::twenty_first::util_types::mmr::mmr_accumulator::MmrAccumulator;
 
 use crate::application::loops::sync_loop::sync_progress::SyncProgress;
 use crate::state::sync_status::SyncStatus;
+use crate::state::tip_search::TipSearch;
 
 /// Information about a foreign tip towards which the client is syncing.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -107,6 +108,11 @@ pub struct NetworkingState {
     /// Only the main task may update this flag.
     pub(crate) sync_anchor: Option<SyncAnchor>,
 
+    /// Only set on newly started nodes, while the node searches for a block to
+    /// start from. None when a tip has been established as "canonical" from the
+    /// p2p protocol. Only the main task may update this value.
+    pub(crate) tip_search: Option<TipSearch>,
+
     /// Tracks status of sync process: whether it is active, or how far it has
     /// progressed. This value may be updated by the main task or by peers.
     pub sync_status: SyncStatus,
@@ -127,6 +133,7 @@ impl NetworkingState {
     pub(crate) fn new() -> Self {
         Self {
             sync_anchor: None,
+            tip_search: None,
             sync_status: SyncStatus::Unknown,
             instance_id: rng().random(),
             own_peer_id: PeerId::random(),

@@ -14,6 +14,7 @@ use tasm_lib::twenty_first::prelude::MmrMembershipProof;
 use tasm_lib::twenty_first::util_types::mmr::mmr_accumulator::MmrAccumulator;
 
 use crate::application::loops::sync_loop::synchronization_bit_mask::SynchronizationBitMask;
+use crate::state::tip_search::TipCandidate;
 
 #[derive(Clone, Debug, strum::Display)]
 pub(crate) enum MainToPeerTask {
@@ -152,6 +153,10 @@ pub(crate) enum PeerTaskToMain {
     // there. So: send a message to the main loop to be relayed to the
     // NetworkActor.
     Ban(PeerId),
+
+    /// A peer offers a block to start from. The peer task *must* have
+    /// validated the block.
+    TipCandidate(PeerId, Box<TipCandidate>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,6 +186,7 @@ impl PeerTaskToMain {
             PeerTaskToMain::SyncCoverage(_, _) => "sync coverage",
             PeerTaskToMain::PeerWantsSyncBlock(..) => "peer wants sync block",
             PeerTaskToMain::Ban(_) => "node wants to ban a malicious peer",
+            PeerTaskToMain::TipCandidate(..) => "tip candidate",
         }
         .to_string()
     }

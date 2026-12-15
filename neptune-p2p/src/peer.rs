@@ -849,6 +849,10 @@ pub struct MutablePeerState {
     ///
     /// Used to prevent issuing multiple sync challenges in short succession.
     pub successful_sync_challenge_response_time: Option<Timestamp>,
+
+    /// Whether this peer was asked for its tip with the parent's mutator set
+    /// accumulator, and has not answered.
+    pub tip_requested: bool,
 }
 
 impl MutablePeerState {
@@ -859,6 +863,7 @@ impl MutablePeerState {
             sync_challenge: None,
             archival_mutator_set_download: None,
             successful_sync_challenge_response_time: None,
+            tip_requested: false,
         }
     }
 }

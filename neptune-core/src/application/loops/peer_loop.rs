@@ -98,6 +98,7 @@ use crate::state::pending_requests::AnnouncedObject;
 use crate::state::pending_requests::Announcer;
 use crate::state::pending_requests::BLOCK_REQUEST_TIMEOUT;
 use crate::state::sync_status::SyncStatus;
+use crate::state::tip_search::TipCandidate;
 use crate::state::GlobalState;
 use crate::state::GlobalStateLock;
 
@@ -1409,9 +1410,65 @@ impl PeerLoopHandler {
                 }
                 Ok(KEEP_CONNECTION_ALIVE)
             }
-            PeerMessage::TipWithParentAccumulator(_) => {
-                // This node never requests one.
-                debug!("Ignoring unsolicited tip with parent accumulator");
+            PeerMessage::TipWithParentAccumulator(response) => {
+                if !std::mem::take(&mut peer_state_info.tip_requested) {
+                    warn!("Got a tip with parent accumulator that was not requested");
+                    self.punish(NegativePeerSanction::UnwantedMessage).await?;
+                    return Ok(KEEP_CONNECTION_ALIVE);
+                }
+
+                let is_searching = self
+                    .global_state_lock
+                    .lock(|s| s.net.tip_search.is_some())
+                    .await;
+                if !is_searching {
+                    debug!("Ignoring tip with parent accumulator; no tip is searched for");
+                    return Ok(KEEP_CONNECTION_ALIVE);
+                }
+
+                let BlockWithParentAccumulator {
+                    block,
+                    parent_accumulator,
+                } = *response;
+                let block = match Block::try_from(block) {
+                    Ok(block) => block,
+                    Err(e) => {
+                        warn!("Peer sent invalid block: {e:?}");
+                        self.punish(NegativePeerSanction::InvalidTransferBlock)
+                            .await?;
+                        return Ok(KEEP_CONNECTION_ALIVE);
+                    }
+                };
+
+                let network = self.global_state_lock.cli().network;
+                let validation = block
+                    .validate_tip_with_chain_proof(&parent_accumulator, self.now(), network)
+                    .await;
+                let work_since_activation = match validation {
+                    Ok(work_since_activation) => work_since_activation,
+                    Err(error) => {
+                        warn!("Tip from {} is invalid: {error}", self.peer_id);
+                        self.punish(NegativePeerSanction::InvalidBlock((
+                            block.header().height,
+                            block.hash(),
+                        )))
+                        .await?;
+                        return Ok(KEEP_CONNECTION_ALIVE);
+                    }
+                };
+
+                let candidate = TipCandidate {
+                    block,
+                    parent_accumulator,
+                    work_since_activation,
+                };
+                self.to_main_tx
+                    .send(PeerTaskToMain::TipCandidate(
+                        self.peer_id,
+                        Box::new(candidate),
+                    ))
+                    .await?;
+
                 Ok(KEEP_CONNECTION_ALIVE)
             }
             PeerMessage::ArchivalMutatorSetRequest(request) => {
@@ -3346,8 +3403,8 @@ impl PeerLoopHandler {
         }
     }
 
-    /// Loop for the peer tasks. Awaits either a message from the peer over TCP,
-    /// or a message from main over the main-to-peer-tasks broadcast channel.
+    /// Loop for the peer tasks. Awaits either a message from the peer or a
+    /// message from main over the main-to-peer-tasks broadcast channel.
     async fn run<S>(
         &mut self,
         mut peer: S,
@@ -3363,12 +3420,13 @@ impl PeerLoopHandler {
         // that it can relay the message to the sync loop. Should not happen
         // while global state lock is being held, as the channel message sending
         // might (theoretically) be blocked.
-        let (is_syncing, own_cumulative_proof_of_work) = self
+        let (is_syncing, own_cumulative_proof_of_work, is_searching_for_tip) = self
             .global_state_lock
             .lock(|s| {
                 (
                     s.net.sync_anchor.is_some(),
                     s.chain.tip().header().cumulative_proof_of_work,
+                    s.net.tip_search.is_some(),
                 )
             })
             .await;
@@ -3377,6 +3435,19 @@ impl PeerLoopHandler {
             self.to_main_tx
                 .send(PeerTaskToMain::NewPeer(self.peer_id))
                 .await?;
+        }
+
+        // Ask for a block to start from, if one is searched for.
+        if is_searching_for_tip
+            && !self.inbound_connection
+            && self
+                .peer_handshake_data
+                .version
+                .serves_tip_with_parent_accumulator()
+        {
+            peer.send(PeerMessage::TipWithParentAccumulatorRequest)
+                .await?;
+            peer_state_info.tip_requested = true;
         }
 
         // If peer indicates more canonical block, request a block notification
@@ -9563,8 +9634,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            // A reorganization reduces the window of recent mutator sets to
-            // the new tip, and its parent is not read from disk.
+            // The parent's mutator set is still known after a reorganization.
             let [block2_prime] = fake_valid_sequence_of_blocks_for_tests(
                 &block1,
                 Timestamp::hours(1),
@@ -9573,9 +9643,15 @@ mod tests {
             )
             .await;
             assert_ne!(block2.hash(), block2_prime.hash());
-            state_lock.set_new_tip(block2_prime).await.unwrap();
+            state_lock.set_new_tip(block2_prime.clone()).await.unwrap();
+            let response_after_reorganization =
+                PeerMessage::TipWithParentAccumulator(Box::new(BlockWithParentAccumulator {
+                    block: block2_prime.try_into().unwrap(),
+                    parent_accumulator: block1.mutator_set_accumulator_after().unwrap(),
+                }));
             let mock_after_reorganization = Mock::new(vec![
                 Action::Read(PeerMessage::TipWithParentAccumulatorRequest),
+                Action::Write(response_after_reorganization),
                 Action::Read(PeerMessage::Bye),
             ]);
             peer_loop_handler
@@ -9586,6 +9662,233 @@ mod tests {
                 )
                 .await
                 .unwrap();
+        }
+    }
+
+    mod tip_search {
+        use neptune_primitives::difficulty_control::ProofOfWork;
+        use num_traits::Zero;
+
+        use super::block_proposals::genesis_setup;
+        use super::block_proposals::TestSetup;
+        use super::*;
+        use crate::state::tip_search::TipCandidate;
+        use crate::state::tip_search::TipSearch;
+
+        const NETWORK: Network = Network::Testnet(42);
+
+        /// A peer loop for an outgoing connection of a node at genesis that
+        /// searches for a tip, and the first two blocks of a chain that the
+        /// node does not know.
+        async fn searching_node_and_foreign_chain() -> (TestSetup, [Block; 2]) {
+            let mut setup = genesis_setup(cli_args::Args::default_with_network(NETWORK)).await;
+            let blocks = fake_valid_sequence_of_blocks_for_tests(
+                &setup.genesis_block,
+                Timestamp::hours(1),
+                StdRng::seed_from_u64(5554001).random(),
+                NETWORK,
+            )
+            .await;
+            setup.peer_loop_handler.inbound_connection = false;
+            setup.peer_loop_handler.mock_now = Some(blocks[1].header().timestamp);
+            setup
+                .peer_loop_handler
+                .global_state_lock
+                .lock_guard_mut()
+                .await
+                .net
+                .tip_search = Some(TipSearch::new(2));
+
+            (setup, blocks)
+        }
+
+        fn tip_with_parent_accumulator(tip: &Block, parent: &Block) -> PeerMessage {
+            PeerMessage::TipWithParentAccumulator(Box::new(BlockWithParentAccumulator {
+                block: tip.clone().try_into().unwrap(),
+                parent_accumulator: parent.mutator_set_accumulator_after().unwrap(),
+            }))
+        }
+
+        fn latest_punishment(handler: &PeerLoopHandler) -> Option<NegativePeerSanction> {
+            handler
+                .global_state_lock
+                .peers()
+                .with_connected(|connected| {
+                    connected[&handler.peer_id]
+                        .standing()
+                        .latest_punishment
+                        .map(|(sanction, _)| sanction)
+                })
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn tip_is_requested_from_outgoing_peers_while_a_tip_is_searched_for() {
+            for (is_searching, inbound, peer_version) in [
+                (true, false, "0.19.1"),
+                (true, false, "0.19.0"),
+                (true, true, "0.19.1"),
+                (false, false, "0.19.1"),
+                (false, true, "0.19.1"),
+            ] {
+                let (mut setup, _) = searching_node_and_foreign_chain().await;
+                let handler = &mut setup.peer_loop_handler;
+                handler.inbound_connection = inbound;
+                handler.peer_handshake_data.version = VersionString::new_from_str(peer_version);
+                if !is_searching {
+                    handler
+                        .global_state_lock
+                        .lock_guard_mut()
+                        .await
+                        .net
+                        .tip_search = None;
+                }
+
+                let expect_request = is_searching && !inbound && peer_version == "0.19.1";
+                let mut actions = vec![Action::Read(PeerMessage::Bye)];
+                if expect_request {
+                    actions.insert(
+                        0,
+                        Action::Write(PeerMessage::TipWithParentAccumulatorRequest),
+                    );
+                }
+                handler
+                    .run(
+                        Mock::new(actions),
+                        setup.from_main_rx,
+                        &mut setup.peer_state,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(expect_request, setup.peer_state.tip_requested);
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn valid_tip_is_passed_to_main_loop_with_its_work_since_activation() {
+            let (mut setup, [block1, block2]) = searching_node_and_foreign_chain().await;
+            let mock = Mock::new(vec![
+                Action::Write(PeerMessage::TipWithParentAccumulatorRequest),
+                Action::Read(tip_with_parent_accumulator(&block2, &block1)),
+                Action::Read(PeerMessage::Bye),
+            ]);
+            setup
+                .peer_loop_handler
+                .run(mock, setup.from_main_rx, &mut setup.peer_state)
+                .await
+                .unwrap();
+
+            let expected = TipCandidate {
+                parent_accumulator: block1.mutator_set_accumulator_after().unwrap(),
+                work_since_activation: ProofOfWork::zero()
+                    + block1.header().difficulty
+                    + block2.header().difficulty,
+                block: block2,
+            };
+            assert_eq!(
+                PeerTaskToMain::TipCandidate(setup.peer_loop_handler.peer_id, Box::new(expected)),
+                setup.to_main_rx.try_recv().unwrap()
+            );
+            assert_eq!(None, latest_punishment(&setup.peer_loop_handler));
+            assert!(!setup.peer_state.tip_requested);
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn invalid_tip_is_sanctioned_and_not_passed_to_main_loop() {
+            let (mut setup, [_, block2]) = searching_node_and_foreign_chain().await;
+
+            // The accumulator is not that of the tip's parent.
+            let genesis = setup.genesis_block.clone();
+            let mock = Mock::new(vec![
+                Action::Write(PeerMessage::TipWithParentAccumulatorRequest),
+                Action::Read(tip_with_parent_accumulator(&block2, &genesis)),
+                Action::Read(PeerMessage::Bye),
+            ]);
+            setup
+                .peer_loop_handler
+                .run(mock, setup.from_main_rx, &mut setup.peer_state)
+                .await
+                .unwrap();
+
+            assert_eq!(Err(TryRecvError::Empty), setup.to_main_rx.try_recv());
+            assert_eq!(
+                Some(NegativePeerSanction::InvalidBlock((
+                    block2.header().height,
+                    block2.hash()
+                ))),
+                latest_punishment(&setup.peer_loop_handler)
+            );
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn tip_that_was_not_requested_is_sanctioned_and_not_passed_to_main_loop() {
+            let (mut setup, [block1, block2]) = searching_node_and_foreign_chain().await;
+
+            // No request is sent on an incoming connection.
+            setup.peer_loop_handler.inbound_connection = true;
+            let mock = Mock::new(vec![
+                Action::Read(tip_with_parent_accumulator(&block2, &block1)),
+                Action::Read(PeerMessage::Bye),
+            ]);
+            setup
+                .peer_loop_handler
+                .run(mock, setup.from_main_rx, &mut setup.peer_state)
+                .await
+                .unwrap();
+
+            assert_eq!(Err(TryRecvError::Empty), setup.to_main_rx.try_recv());
+            assert_eq!(
+                Some(NegativePeerSanction::UnwantedMessage),
+                latest_punishment(&setup.peer_loop_handler)
+            );
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn second_tip_for_one_request_is_sanctioned() {
+            let (mut setup, [block1, block2]) = searching_node_and_foreign_chain().await;
+            let response = tip_with_parent_accumulator(&block2, &block1);
+            let mock = Mock::new(vec![
+                Action::Write(PeerMessage::TipWithParentAccumulatorRequest),
+                Action::Read(response.clone()),
+                Action::Read(response),
+                Action::Read(PeerMessage::Bye),
+            ]);
+            setup
+                .peer_loop_handler
+                .run(mock, setup.from_main_rx, &mut setup.peer_state)
+                .await
+                .unwrap();
+
+            assert!(setup.to_main_rx.try_recv().is_ok());
+            assert_eq!(Err(TryRecvError::Empty), setup.to_main_rx.try_recv());
+            assert_eq!(
+                Some(NegativePeerSanction::UnwantedMessage),
+                latest_punishment(&setup.peer_loop_handler)
+            );
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn requested_tip_is_ignored_when_no_tip_is_searched_for_anymore() {
+            let (mut setup, [block1, block2]) = searching_node_and_foreign_chain().await;
+            let handler = &mut setup.peer_loop_handler;
+            handler
+                .global_state_lock
+                .lock_guard_mut()
+                .await
+                .net
+                .tip_search = None;
+            setup.peer_state.tip_requested = true;
+
+            let mock = Mock::new(vec![
+                Action::Read(tip_with_parent_accumulator(&block2, &block1)),
+                Action::Read(PeerMessage::Bye),
+            ]);
+            handler
+                .run(mock, setup.from_main_rx, &mut setup.peer_state)
+                .await
+                .unwrap();
+
+            assert_eq!(Err(TryRecvError::Empty), setup.to_main_rx.try_recv());
+            assert_eq!(None, latest_punishment(&setup.peer_loop_handler));
         }
     }
 
