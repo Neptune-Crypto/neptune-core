@@ -400,18 +400,29 @@ where
         addition_record.canonical_commitment == digest
     }
 
-    /// Revert the `AdditionRecord`s in a block by
+    /// Revert the given addition record, which must be the one added last.
     ///
-    /// - Removing the last leaf in the append-only commitment list
-    /// - If at a boundary where the active window slides, remove a chunk
-    ///   from the inactive window, and slide window back by putting the
-    ///   last inactive chunk in the active window.
+    /// # Panics
+    ///
+    /// If the addition record is not the one added last.
     pub async fn revert_add(&mut self, addition_record: &AdditionRecord) {
+        let leaf_index = self.aocl.num_leafs().await - 1;
+        let digest = self.aocl.get_leaf_async(leaf_index).await;
+        assert_eq!(addition_record.canonical_commitment, digest);
+
+        self.revert_last_add().await;
+    }
+
+    /// Revert the addition record that was added last.
+    ///
+    /// # Panics
+    ///
+    /// If no addition record was ever added.
+    pub async fn revert_last_add(&mut self) {
         let removed_add_index = self.aocl.num_leafs().await - 1;
 
         // 1. Remove last leaf from AOCL
-        let digest = self.aocl.remove_last_leaf_async().await.unwrap();
-        assert_eq!(addition_record.canonical_commitment, digest);
+        self.aocl.remove_last_leaf_async().await.unwrap();
 
         // 2. Possibly shrink bloom filter by moving a chunk back into active window
         //

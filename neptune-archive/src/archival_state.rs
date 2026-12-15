@@ -2109,29 +2109,120 @@ impl ArchivalState {
     }
 
     /// Undo what a block did to the archival mutator set, given the index sets
-    /// of the block's removal records and all of its addition records.
+    /// of the block's removal records and the number of addition records.
+    ///
+    /// The block must be the last one applied to the mutator set.
     ///
     /// # Panics
     ///
-    ///  - If the block is not the last one applied to the mutator set, meaning
-    ///    that either the addition record or the absolute index set was
-    ///    applied to the mutator set.
+    ///  - If an index of the index sets is not set in the mutator set.
+    ///  - If the mutator set holds fewer addition records than the given
+    ///    number.
     async fn revert_block_from_mutator_set(
         &mut self,
         removal_index_sets: &[AbsoluteIndexSet],
-        addition_records: &[AdditionRecord],
+        num_addition_records: u64,
     ) {
         self.archival_mutator_set
             .ams_mut()
             .revert_batch_remove(removal_index_sets)
             .await;
 
-        for addition_record in addition_records.iter().rev() {
+        for _ in 0..num_addition_records {
+            self.archival_mutator_set.ams_mut().revert_last_add().await;
+        }
+    }
+
+    /// Update the archival mutator set with a block, from the one after the
+    /// block's parent to the one after the block.
+    ///
+    /// Returns an error if the block spends an input twice. In this case, the
+    /// mutator set is not updated, it is then still the one after the block's
+    /// parent, and is labelled and persisted as such.
+    ///
+    /// # Panics
+    ///
+    ///  - If the block's addition records cannot be computed.
+    async fn apply_block_to_mutator_set(&mut self, block: &Block) -> Result<()> {
+        // Apply removals, with a defense-in-depth sanity check
+        if let Err(double_spend) = self
+            .archival_mutator_set
+            .ams_mut()
+            .batch_remove(&block.kernel.removal_index_sets())
+            .await
+        {
+            // Set right sync label on failure.
+            self.archival_mutator_set
+                .set_sync_label(block.header().prev_block_digest)
+                .await;
+            self.archival_mutator_set.persist().await;
+            bail!(
+                "Block {:x} at height {} spends an input twice: {double_spend:?}",
+                block.hash(),
+                block.header().height
+            );
+        }
+
+        let additions = block
+            .all_addition_records()
+            .expect("Block from state must have addition records");
+        for addition_record in &additions {
             self.archival_mutator_set
                 .ams_mut()
-                .revert_add(addition_record)
+                .add(addition_record)
                 .await;
         }
+
+        Ok(())
+    }
+
+    /// Label the archival mutator set as the one after the given block, and
+    /// persist it.
+    ///
+    /// # Panics
+    ///
+    ///  - If the archival mutator set is not the one after the block.
+    async fn persist_mutator_set_as_synced_to(&mut self, block: &Block) {
+        assert_eq!(
+            block.mutator_set_accumulator_after().unwrap().hash(),
+            self.archival_mutator_set.ams().hash().await,
+            "Calculated archival mutator set commitment must match that from newly added block. Block Digest: {:?}",
+            block.hash()
+        );
+
+        self.archival_mutator_set.set_sync_label(block.hash()).await;
+        self.archival_mutator_set.persist().await;
+    }
+
+    /// Update the archival mutator set with a new tip, of which no ancestor
+    /// needs to be stored.
+    ///
+    /// `abandoned` holds the removal index sets and the number of addition
+    /// records of each block that the new tip reorganizes away, latest block
+    /// first. These must be exactly the blocks applied to the mutator set
+    /// after the new block's parent. It is empty if the new tip is the child
+    /// of the block that the mutator set is synced to.
+    ///
+    /// Returns an error if the new block spends an input twice. The mutator
+    /// set is then the one after the new block's parent.
+    ///
+    /// # Panics
+    ///
+    ///  - If the resulting mutator set is not the one after the new block.
+    pub async fn update_mutator_set_without_stored_blocks(
+        &mut self,
+        new_block: &Block,
+        abandoned: &[(Vec<AbsoluteIndexSet>, u64)],
+    ) -> Result<()> {
+        for (removal_index_sets, num_addition_records) in abandoned {
+            self.revert_block_from_mutator_set(removal_index_sets, *num_addition_records)
+                .await;
+        }
+
+        self.apply_block_to_mutator_set(new_block).await?;
+        self.persist_mutator_set_as_synced_to(new_block).await;
+
+        Ok(())
     }
 
     /// Update the archival mutator set with a new block.
@@ -2209,7 +2300,7 @@ impl ArchivalState {
                 .expect("Block from state must have addition records");
             self.revert_block_from_mutator_set(
                 &rollback_block.kernel.removal_index_sets(),
-                &additions,
+                additions.len() as u64,
             )
             .await;
         }
@@ -2236,51 +2327,13 @@ impl ArchivalState {
                     .standard_format()
             );
 
-            // Apply removals, with a defense-in-depth sanity check
-            if let Err(double_spend) = self
-                .archival_mutator_set
-                .ams_mut()
-                .batch_remove(&apply_forward_block.kernel.removal_index_sets())
-                .await
-            {
-                // Set right sync label on failure.
-                self.archival_mutator_set
-                    .set_sync_label(apply_forward_block.header().prev_block_digest)
-                    .await;
-                self.archival_mutator_set.persist().await;
-                bail!(
-                    "Block {:x} at height {} spends an input twice: {double_spend:?}",
-                    apply_forward_block.hash(),
-                    apply_forward_block.header().height
-                );
-            }
-
-            // Add items, thus adding the output UTXOs to the mutator set
-            let additions = apply_forward_block
-                .all_addition_records()
-                .expect("Block from state must have addition records");
-            for addition_record in &additions {
-                self.archival_mutator_set
-                    .ams_mut()
-                    .add(addition_record)
-                    .await;
-            }
+            self.apply_block_to_mutator_set(&apply_forward_block)
+                .await?;
         }
 
         // Sanity check that archival mutator set has been updated consistently with the new block
         debug!("sanity check: was AMS updated consistently with new block?");
-        assert_eq!(
-            new_block.mutator_set_accumulator_after().unwrap().hash(),
-            self.archival_mutator_set.ams().hash().await,
-            "Calculated archival mutator set commitment must match that from newly added block. Block Digest: {:?}",
-            new_block.hash()
-        );
-
-        // Persist updated mutator set to disk, with sync label
-        self.archival_mutator_set
-            .set_sync_label(new_block.hash())
-            .await;
-        self.archival_mutator_set.persist().await;
+        self.persist_mutator_set_as_synced_to(new_block).await;
 
         Ok(())
     }
@@ -3462,13 +3515,112 @@ mod tests {
             let additions = block.all_addition_records().unwrap();
             assert!(!additions.is_empty());
             archive
-                .revert_block_from_mutator_set(&block.kernel.removal_index_sets(), &additions)
+                .revert_block_from_mutator_set(
+                    &block.kernel.removal_index_sets(),
+                    additions.len() as u64,
+                )
                 .await;
             assert_eq!(
                 parent.mutator_set_accumulator_after().unwrap().hash(),
                 archive.archival_mutator_set.ams().hash().await
             );
         }
+    }
+
+    /// The removal index sets and the number of addition records of the given
+    /// blocks, latest block first.
+    fn changes_latest_first(blocks: &[Block]) -> Vec<(Vec<AbsoluteIndexSet>, u64)> {
+        blocks
+            .iter()
+            .rev()
+            .map(|block| {
+                let num_additions = block.all_addition_records().unwrap().len();
+                (block.kernel.removal_index_sets(), num_additions as u64)
+            })
+            .collect()
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn mutator_set_follows_forks_of_every_depth_without_stored_blocks() {
+        const CHAIN_LENGTH: usize = 4;
+        let network = Network::Main;
+        let genesis = Block::genesis(network);
+        let mut chain = vec![genesis];
+        for _ in 0..CHAIN_LENGTH {
+            let block = block_with_num_puts(network, chain.last().unwrap(), 2, 3);
+            assert!(!block.kernel.removal_index_sets().is_empty());
+            chain.push(block);
+        }
+
+        // Fork on every block of the chain. Depth 0 abandons nothing.
+        for depth in 0..=CHAIN_LENGTH {
+            let mut archive = make_test_archival_state(network, false).await;
+            for block in &chain[1..] {
+                archive
+                    .update_mutator_set_without_stored_blocks(block, &[])
+                    .await
+                    .unwrap();
+                assert_eq!(block.hash(), archive.archival_mutator_set.get_sync_label());
+                assert!(archive.get_block(block.hash()).await.unwrap().is_none());
+            }
+
+            let (kept, abandoned) = chain.split_at(chain.len() - depth);
+            assert_eq!(depth, abandoned.len());
+            let fork = block_with_num_puts(network, kept.last().unwrap(), 2, 3);
+            archive
+                .update_mutator_set_without_stored_blocks(&fork, &changes_latest_first(abandoned))
+                .await
+                .unwrap();
+
+            assert_eq!(fork.hash(), archive.archival_mutator_set.get_sync_label());
+            assert_eq!(
+                fork.mutator_set_accumulator_after().unwrap().hash(),
+                archive.archival_mutator_set.ams().hash().await,
+                "fork depth {depth}"
+            );
+        }
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn double_spending_fork_is_refused_without_stored_blocks() {
+        use neptune_wallet::address::generation_address::GenerationSpendingKey;
+        use neptune_wallet::mock_block::make_mock_block_with_inputs_and_outputs;
+
+        let network = Network::Main;
+        let genesis = Block::genesis(network);
+        let mut archive = make_test_archival_state(network, false).await;
+        let block1 = block_with_num_puts(network, &genesis, 2, 3);
+        let block2 = block_with_num_puts(network, &block1, 2, 3);
+        for block in [&block1, &block2] {
+            archive
+                .update_mutator_set_without_stored_blocks(block, &[])
+                .await
+                .unwrap();
+        }
+
+        let spent_inputs = block1.body().transaction_kernel.inputs.clone();
+        let (fork, _) = make_mock_block_with_inputs_and_outputs(
+            &block1,
+            spent_inputs,
+            vec![],
+            None,
+            GenerationSpendingKey::derive_from_seed(random()),
+            random(),
+            network,
+        );
+        let abandoned = changes_latest_first(std::slice::from_ref(&block2));
+        assert!(
+            archive
+                .update_mutator_set_without_stored_blocks(&fork, &abandoned)
+                .await
+                .is_err()
+        );
+
+        assert_eq!(block1.hash(), archive.archival_mutator_set.get_sync_label());
+        assert_eq!(
+            block1.mutator_set_accumulator_after().unwrap().hash(),
+            archive.archival_mutator_set.ams().hash().await
+        );
     }
 
     async fn positive_prop_ms_update_to_tip(

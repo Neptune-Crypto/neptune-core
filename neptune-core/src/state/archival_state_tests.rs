@@ -89,6 +89,57 @@ pub(super) mod tests {
         Ok(())
     }
 
+    #[apply(shared_tokio_runtime)]
+    async fn recent_mutator_sets_roll_archival_mutator_set_back_without_stored_blocks() {
+        use neptune_mempool::recent_mutator_sets::RecentMutatorSets;
+        use neptune_mempool::recent_mutator_sets::MAX_TX_SYNC_DEPTH;
+        use neptune_wallet::mock_block::block_with_num_puts;
+
+        let network = Network::Main;
+        let cli_args = Args::default_with_network(network);
+        let genesis = Block::genesis(network);
+        let mut chain = vec![genesis.clone()];
+        for _ in 0..MAX_TX_SYNC_DEPTH {
+            chain.push(block_with_num_puts(network, chain.last().unwrap(), 2, 3));
+        }
+
+        // Fork on every block that the window holds, the tip included.
+        for (i, parent) in chain.iter().enumerate() {
+            let mut archival_state = make_test_archival_state(&cli_args).await;
+            let mut window = RecentMutatorSets::new(&genesis);
+            for block in &chain[1..] {
+                let abandoned = window
+                    .changes_after(block.header().prev_block_digest)
+                    .unwrap();
+                assert!(abandoned.is_empty());
+                archival_state
+                    .update_mutator_set_without_stored_blocks(block, &abandoned)
+                    .await
+                    .unwrap();
+                window.update(block);
+            }
+
+            let fork = block_with_num_puts(network, parent, 2, 3);
+            let abandoned = window.changes_after(parent.hash()).unwrap();
+            assert_eq!(MAX_TX_SYNC_DEPTH - i, abandoned.len());
+            archival_state
+                .update_mutator_set_without_stored_blocks(&fork, &abandoned)
+                .await
+                .unwrap();
+            window.update(&fork);
+
+            assert_eq!(
+                fork.hash(),
+                archival_state.archival_mutator_set.get_sync_label()
+            );
+            assert_eq!(
+                window.tip_mutator_set_hash(),
+                archival_state.archival_mutator_set.ams().hash().await,
+                "fork on block {i}"
+            );
+        }
+    }
+
     #[traced_test]
     #[apply(shared_tokio_runtime)]
     async fn update_mutator_set_db_write_test() {
