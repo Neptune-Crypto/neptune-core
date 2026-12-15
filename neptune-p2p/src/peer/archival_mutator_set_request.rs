@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use libp2p_identity::PeerId;
+use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
 use rayon::prelude::*;
 use serde::Deserialize;
 use serde::Serialize;
@@ -140,9 +141,13 @@ impl ArchivalMutatorSetRequest {
 
 /// State describing the downloading of an archival mutator set from another
 /// peer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchivalMutatorSetDownload {
     pub block_hash: Digest,
+
+    /// The mutator set accumulator after the block, which the downloaded set
+    /// must match.
+    pub expected: MutatorSetAccumulator,
     pub nonce: Digest,
     pub next_offset: u64,
 }

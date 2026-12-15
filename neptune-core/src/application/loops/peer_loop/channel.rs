@@ -4,6 +4,7 @@ use neptune_consensus::block::block_header::BlockHeader;
 use neptune_consensus::block::Block;
 use neptune_consensus::chaintx::link_tx::LinkTx;
 use neptune_consensus::transaction::Transaction;
+use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
 use neptune_p2p::block_proposal_notification::BlockProposalNotification;
 use neptune_p2p::peer::link_tx_notification::LinkTxNotification;
 use neptune_p2p::peer::transaction_notification::TransactionNotification;
@@ -25,12 +26,12 @@ pub(crate) enum MainToPeerTask {
         height: BlockHeight,
     },
 
-    /// Ask one peer for its archival mutator set as of a block. Reserved for
-    /// nodes that sync without downloading all blocks.
-    #[allow(dead_code)]
+    /// Ask one peer for its archival mutator set as of a block.
     RequestArchivalMutatorSet {
         target_peer: PeerId,
         block_hash: Digest,
+
+        msa_after: MutatorSetAccumulator,
     },
     RequestBlockNotification,
 

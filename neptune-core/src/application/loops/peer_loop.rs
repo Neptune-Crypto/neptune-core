@@ -156,13 +156,15 @@ pub(crate) struct PeerRefused(pub(crate) ConnectionRefusedReason);
 const MAX_ARCHIVAL_MUTATOR_SET_WORK: u8 = 27;
 
 /// The most bytes a streamed archival mutator set can take with the leaf
-/// counts of the given accumulator: the AOCL leafs, the chunks with their
-/// removal indices, of which each addition can cause at most `NUM_TRIALS`,
-/// plus the window and the sync label.
+/// counts of the given accumulator.
 fn archival_mutator_set_max_stream_len(expected: &MutatorSetAccumulator) -> u64 {
-    let additions = expected.aocl.num_leafs();
-    let chunks = expected.swbf_inactive.num_leafs();
-    (41 + 4 * u64::from(NUM_TRIALS)) * additions + 16 * chunks + 4 * 1024 * 1024
+    let num_additions = expected.aocl.num_leafs();
+    let num_chunks = expected.swbf_inactive.num_leafs();
+    // 41 * num_additions: Size of all additions
+    // 4 * NUM_TRIALS * num_additions: max size of all Bloom filter indices
+    // 16 * num_chunks: Per-chunk overhead (tag and length indicator)
+    // 4MiB active window, length prefix, sync label
+    (41 + 4 * u64::from(NUM_TRIALS)) * num_additions + 16 * num_chunks + 4 * 1024 * 1024
 }
 
 /// Handles messages from peers via TCP
@@ -1541,7 +1543,7 @@ impl PeerLoopHandler {
             PeerMessage::ArchivalMutatorSet(frame) => {
                 log_slow_scope!(fn_name!() + "::PeerMessage::ArchivalMutatorSet");
 
-                let Some(download) = peer_state_info.archival_mutator_set_download else {
+                let Some(download) = peer_state_info.archival_mutator_set_download.clone() else {
                     debug!("Ignoring unsolicited archival mutator set frame");
                     self.punish(NegativePeerSanction::UnwantedMessage).await?;
                     return Ok(KEEP_CONNECTION_ALIVE);
@@ -1556,21 +1558,7 @@ impl PeerLoopHandler {
                     return Ok(KEEP_CONNECTION_ALIVE);
                 }
 
-                // The accumulator after the block is what the set must match,
-                // and it bounds the set's size.
-                let expected = self
-                    .global_state_lock
-                    .lock_guard()
-                    .await
-                    .chain
-                    .mutator_set_after_by_block_hash(frame.block_hash)
-                    .await;
-                let Some(expected) = expected else {
-                    warn!("Dropping archival mutator set download: block unknown");
-                    peer_state_info.archival_mutator_set_download = None;
-                    return Ok(KEEP_CONNECTION_ALIVE);
-                };
-                if frame.total_len > archival_mutator_set_max_stream_len(&expected) {
+                if frame.total_len > archival_mutator_set_max_stream_len(&download.expected) {
                     warn!("Archival mutator set larger than the block allows");
                     peer_state_info.archival_mutator_set_download = None;
                     self.punish(NegativePeerSanction::InvalidArchivalMutatorSet)
@@ -1589,16 +1577,16 @@ impl PeerLoopHandler {
                 info!("Received share of archival mutator set");
 
                 if received < frame.total_len {
-                    peer_state_info.archival_mutator_set_download =
-                        Some(ArchivalMutatorSetDownload {
-                            next_offset: received,
-                            ..download
-                        });
                     let request = ArchivalMutatorSetRequest {
                         block_hash: download.block_hash,
                         nonce: download.nonce,
                         offset: received,
                     };
+                    peer_state_info.archival_mutator_set_download =
+                        Some(ArchivalMutatorSetDownload {
+                            next_offset: received,
+                            ..download
+                        });
                     peer.send(PeerMessage::ArchivalMutatorSetRequest(request))
                         .await?;
                     return Ok(KEEP_CONNECTION_ALIVE);
@@ -1612,7 +1600,7 @@ impl PeerLoopHandler {
                     .await
                     .chain
                     .archival_state_mut()
-                    .import_mutator_set(frame.block_hash, expected)
+                    .import_mutator_set(frame.block_hash, download.expected)
                     .await?;
                 if !valid {
                     warn!("Archival mutator set received from peer does not validate");
@@ -3205,6 +3193,7 @@ impl PeerLoopHandler {
             MainToPeerTask::RequestArchivalMutatorSet {
                 target_peer,
                 block_hash,
+                msa_after: expected,
             } => {
                 log_slow_scope!(fn_name!() + "::MainToPeerTask::RequestArchivalMutatorSet");
                 if target_peer != self.peer_id {
@@ -3237,6 +3226,7 @@ impl PeerLoopHandler {
                 .await?;
                 peer_state_info.archival_mutator_set_download = Some(ArchivalMutatorSetDownload {
                     block_hash,
+                    expected,
                     nonce: request.nonce,
                     next_offset: 0,
                 });
@@ -7138,18 +7128,6 @@ mod tests {
             let mut setup = genesis_setup(cli_args::Args::default_with_network(NETWORK)).await;
             setup.peer_loop_handler.peer_handshake_data.extra_data =
                 HandshakeData::extra_data(true, Some(0));
-            for block in blocks().await {
-                setup
-                    .peer_loop_handler
-                    .global_state_lock
-                    .lock_guard_mut()
-                    .await
-                    .chain
-                    .archival_state_mut()
-                    .write_block_not_tip(&block)
-                    .await
-                    .unwrap();
-            }
             setup
         }
 
@@ -7204,6 +7182,7 @@ mod tests {
                     MainToPeerTask::RequestArchivalMutatorSet {
                         target_peer,
                         block_hash: tip_hash,
+                        msa_after: blocks().await[3].mutator_set_accumulator_after().unwrap(),
                     },
                     &mut receiver_mock,
                     &mut receiver.peer_state,
@@ -7228,6 +7207,11 @@ mod tests {
             let set = &state.chain.archival_state().archival_mutator_set;
             assert_eq!(tip_hash, set.get_sync_label());
             assert_eq!(expected.hash(), set.ams().accumulator().await.hash());
+            let stored_block = state.chain.archival_state().get_block(tip_hash).await;
+            assert!(
+                stored_block.unwrap().is_none(),
+                "the set is adopted for a block that the receiver does not have"
+            );
             assert_eq!(
                 receiver_standing_before,
                 standing(&receiver),
@@ -7287,6 +7271,7 @@ mod tests {
                     MainToPeerTask::RequestArchivalMutatorSet {
                         target_peer,
                         block_hash: tip_hash,
+                        msa_after: blocks().await[3].mutator_set_accumulator_after().unwrap(),
                     },
                     &mut mock,
                     &mut receiver.peer_state,
@@ -7345,6 +7330,7 @@ mod tests {
                     MainToPeerTask::RequestArchivalMutatorSet {
                         target_peer,
                         block_hash: tip_hash,
+                        msa_after: blocks().await[3].mutator_set_accumulator_after().unwrap(),
                     },
                     &mut mock,
                     &mut receiver.peer_state,
@@ -7403,6 +7389,7 @@ mod tests {
                     MainToPeerTask::RequestArchivalMutatorSet {
                         target_peer,
                         block_hash: tip_hash,
+                        msa_after: blocks().await[3].mutator_set_accumulator_after().unwrap(),
                     },
                     &mut mock,
                     &mut receiver.peer_state,
@@ -7459,6 +7446,7 @@ mod tests {
                     MainToPeerTask::RequestArchivalMutatorSet {
                         target_peer,
                         block_hash: tip_hash,
+                        msa_after: blocks().await[3].mutator_set_accumulator_after().unwrap(),
                     },
                     &mut mock,
                     &mut receiver.peer_state,
@@ -7584,6 +7572,7 @@ mod tests {
                     MainToPeerTask::RequestArchivalMutatorSet {
                         target_peer,
                         block_hash: Block::genesis(NETWORK).hash(),
+                        msa_after: MutatorSetAccumulator::default(),
                     },
                     &mut mock,
                     &mut receiver.peer_state,

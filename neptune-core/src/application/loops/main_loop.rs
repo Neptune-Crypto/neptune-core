@@ -1091,19 +1091,38 @@ impl MainLoopHandler {
                 }
             }
             PeerTaskToMain::TipCandidate(peer_id, candidate) => {
-                let mut state = self.global_state_lock.lock_guard_mut().await;
-                let chosen = state
-                    .net
-                    .tip_search
-                    .as_mut()
-                    .and_then(|tip_search| tip_search.offer(peer_id, *candidate));
-                if let Some(chosen) = chosen {
-                    info!(
-                        "Found a block to start from: {:x} of height {}",
-                        chosen.block.hash(),
-                        chosen.block.header().height
-                    );
-                }
+                let (target_peer, block_hash, block_height, msa_after) = {
+                    let mut state = self.global_state_lock.lock_guard_mut().await;
+                    let chosen = state
+                        .net
+                        .tip_search
+                        .as_mut()
+                        .and_then(|tip_search| tip_search.offer(peer_id, *candidate));
+                    let Some((target_peer, chosen)) = chosen else {
+                        return Ok(());
+                    };
+
+                    let block_hash = chosen.block.hash();
+
+                    let msa_after = chosen
+                        .block
+                        .mutator_set_accumulator_after()
+                        .expect("Valid block must have a mutator set after");
+
+                    (
+                        target_peer,
+                        block_hash,
+                        chosen.block.header().height,
+                        msa_after,
+                    )
+                };
+                info!("Found a block to start from: {block_hash:x} of height {block_height}",);
+
+                self.main_to_peer_broadcast(MainToPeerTask::RequestArchivalMutatorSet {
+                    target_peer,
+                    block_hash,
+                    msa_after,
+                });
             }
         }
 
@@ -3196,10 +3215,11 @@ mod tests {
     }
 
     #[apply(shared_tokio_runtime)]
-    async fn tip_candidates_from_peers_are_recorded_in_the_tip_search() {
+    async fn mutator_set_is_requested_from_the_peer_that_offered_the_chosen_tip() {
         use libp2p::PeerId;
         use neptune_primitives::difficulty_control::ProofOfWork;
         use num_traits::Zero;
+        use tokio::sync::broadcast::error::TryRecvError;
 
         use crate::state::tip_search::TipCandidate;
         use crate::state::tip_search::TipSearch;
@@ -3207,40 +3227,88 @@ mod tests {
         let network = Network::Main;
         let TestSetup {
             mut main_loop_handler,
+            mut main_to_peer_rx,
             ..
         } = setup(0, 0, cli_args::Args::default_with_network(network)).await;
         let mut mutable_main_loop_state = main_loop_handler.mutable();
         let genesis = Block::genesis(network);
-        let light = TipCandidate {
-            parent_accumulator: genesis.mutator_set_accumulator_after().unwrap(),
-            work_since_activation: ProofOfWork::zero(),
-            block: genesis.clone(),
+        let mutator_set_after = genesis.mutator_set_accumulator_after().unwrap();
+        let candidate_with_work = |num_blocks: usize| {
+            let mut work_since_activation = ProofOfWork::zero();
+            for _ in 0..num_blocks {
+                work_since_activation = work_since_activation + genesis.header().difficulty;
+            }
+            let candidate = TipCandidate {
+                parent_accumulator: mutator_set_after.clone(),
+                work_since_activation,
+                block: genesis.clone(),
+            };
+            Box::new(candidate)
         };
-        let heavy = TipCandidate {
-            work_since_activation: ProofOfWork::zero() + genesis.header().difficulty,
-            ..light.clone()
-        };
+        let [light_peer, heavy_peer, late_peer] = [(); 3].map(|()| PeerId::random());
 
         // Without a search, a candidate is dropped.
-        let from_peer = |candidate: &TipCandidate| {
-            PeerTaskToMain::TipCandidate(PeerId::random(), Box::new(candidate.clone()))
+        main_loop_handler
+            .handle_peer_task_message(
+                PeerTaskToMain::TipCandidate(heavy_peer, candidate_with_work(2)),
+                &mut mutable_main_loop_state,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            Err(TryRecvError::Empty),
+            main_to_peer_rx.try_recv().map(drop)
+        );
+
+        // One candidate is not enough for a search that requires two.
+        main_loop_handler
+            .global_state_lock
+            .lock_guard_mut()
+            .await
+            .net
+            .tip_search = Some(TipSearch::new(2));
+        main_loop_handler
+            .handle_peer_task_message(
+                PeerTaskToMain::TipCandidate(light_peer, candidate_with_work(1)),
+                &mut mutable_main_loop_state,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            Err(TryRecvError::Empty),
+            main_to_peer_rx.try_recv().map(drop)
+        );
+
+        main_loop_handler
+            .handle_peer_task_message(
+                PeerTaskToMain::TipCandidate(heavy_peer, candidate_with_work(2)),
+                &mut mutable_main_loop_state,
+            )
+            .await
+            .unwrap();
+        let MainToPeerTask::RequestArchivalMutatorSet {
+            target_peer,
+            block_hash,
+            msa_after,
+        } = main_to_peer_rx.try_recv().unwrap()
+        else {
+            panic!("Expected a request for the archival mutator set");
         };
+        assert_eq!(heavy_peer, target_peer);
+        assert_eq!(genesis.hash(), block_hash);
+        assert_eq!(mutator_set_after, msa_after);
+
+        // A candidate that arrives after the choice changes nothing.
         main_loop_handler
-            .handle_peer_task_message(from_peer(&heavy), &mut mutable_main_loop_state)
+            .handle_peer_task_message(
+                PeerTaskToMain::TipCandidate(late_peer, candidate_with_work(3)),
+                &mut mutable_main_loop_state,
+            )
             .await
             .unwrap();
-        let mut state = main_loop_handler.global_state_lock.lock_guard_mut().await;
-        assert!(state.net.tip_search.is_none());
-
-        state.net.tip_search = Some(TipSearch::new(2));
-        drop(state);
-        main_loop_handler
-            .handle_peer_task_message(from_peer(&heavy), &mut mutable_main_loop_state)
-            .await
-            .unwrap();
-
-        let mut state_after = main_loop_handler.global_state_lock.lock_guard_mut().await;
-        let tip_search = state_after.net.tip_search.as_mut().unwrap();
-        assert_eq!(Some(&heavy), tip_search.offer(PeerId::random(), light));
+        assert_eq!(
+            Err(TryRecvError::Empty),
+            main_to_peer_rx.try_recv().map(drop)
+        );
     }
 }
