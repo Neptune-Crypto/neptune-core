@@ -182,9 +182,10 @@ pub(crate) enum PeerTaskToMain {
     /// because its tip has changed.
     ArchivalMutatorSetRefused(PeerId),
 
-    /// The peer can not provide the blocks that this node requested to catch
-    /// up.
-    BlockBatchUnavailable(PeerId),
+    /// The peer's tip has more work than the own tip, but no path to it from a
+    /// recent tip can be adopted. The peer task *must* have validated the
+    /// peer's tip.
+    CannotConnectToTipOf(PeerId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,7 +218,7 @@ impl PeerTaskToMain {
             PeerTaskToMain::TipCandidate(..) => "tip candidate",
             PeerTaskToMain::ArchivalMutatorSet(_) => "archival mutator set",
             PeerTaskToMain::ArchivalMutatorSetRefused(_) => "archival mutator set refused",
-            PeerTaskToMain::BlockBatchUnavailable(_) => "block batch unavailable",
+            PeerTaskToMain::CannotConnectToTipOf(_) => "cannot connect to tip",
         }
         .to_string()
     }

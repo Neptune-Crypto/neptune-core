@@ -1666,16 +1666,19 @@ impl GlobalState {
         cumulative_pow: ProofOfWork,
         now: Timestamp,
     ) -> bool {
-        let is_catching_up = self
-            .net
-            .light_state_catch_up
-            .as_ref()
-            .is_some_and(|catch_up| !catch_up.is_stalled(now));
-
         self.cli.node_type == NodeType::Light
             && self.net.tip_search.is_none()
-            && !is_catching_up
+            && !self.is_catching_up(now)
             && self.sync_mode_criterion(height, cumulative_pow)
+    }
+
+    /// Whether a light node is downloading blocks from a peer to catch up with
+    /// it. False if the peer has taken too long.
+    pub(crate) fn is_catching_up(&self, now: Timestamp) -> bool {
+        self.net
+            .light_state_catch_up
+            .as_ref()
+            .is_some_and(|catch_up| !catch_up.is_stalled(now))
     }
 
     /// Return the address where all guesser rewards and transaction proof

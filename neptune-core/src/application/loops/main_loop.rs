@@ -74,6 +74,7 @@ use crate::state::light_state_catch_up::LightStateCatchUp;
 use crate::state::mining::block_proposal::BlockProposal;
 use crate::state::networking_state::SyncAnchor;
 use crate::state::sync_status::SyncStatus;
+use crate::state::tip_search::TipSearch;
 use crate::state::wallet::MAX_DERIVATION_INDEX_BUMP;
 use crate::state::GlobalState;
 use crate::state::GlobalStateLock;
@@ -900,8 +901,9 @@ impl MainLoopHandler {
                     self.main_to_peer_broadcast(MainToPeerTask::RequestBlockNotification);
                 }
             }
-            PeerTaskToMain::BlockBatchUnavailable(peer_id) => {
+            PeerTaskToMain::CannotConnectToTipOf(peer_id) => {
                 self.stop_catching_up_with(peer_id).await;
+                self.maybe_start_tip_search().await;
             }
             PeerTaskToMain::ArchivalMutatorSetRefused(peer_id) => {
                 self.restart_tip_search_after_loss_of(peer_id).await;
@@ -1123,6 +1125,7 @@ impl MainLoopHandler {
 
                 let (target_peer, block_hash, block_height, msa_after) = {
                     let mut state = self.global_state_lock.lock_guard_mut().await;
+                    let own_work = state.chain.tip().header().cumulative_proof_of_work;
                     let chosen = state
                         .net
                         .tip_search
@@ -1131,6 +1134,12 @@ impl MainLoopHandler {
                     let Some((target_peer, chosen)) = chosen else {
                         return Ok(());
                     };
+
+                    if chosen.block.header().cumulative_proof_of_work <= own_work {
+                        info!("Found no block with more work than the own tip.");
+                        state.net.tip_search = None;
+                        return Ok(());
+                    }
 
                     let block_hash = chosen.block.hash();
 
@@ -1268,6 +1277,27 @@ impl MainLoopHandler {
         }
 
         is_with_peer
+    }
+
+    /// Search for a new block to start from, unless one is chosen already or the
+    /// node is catching up with a peer.
+    async fn maybe_start_tip_search(&mut self) {
+        {
+            let mut state = self.global_state_lock.lock_guard_mut().await;
+            let is_catching_up = state.is_catching_up(Timestamp::now());
+
+            // One peer suffices, as only a block with more work than the own
+            // tip is adopted.
+            let tip_search = &mut state.net.tip_search;
+            let is_chosen = tip_search.as_ref().is_some_and(|s| s.chosen().is_some());
+            if is_catching_up || is_chosen {
+                return;
+            }
+            tip_search.get_or_insert_with(|| TipSearch::new(1));
+        }
+
+        info!("Cannot connect to a chain with more work. Asking all peers for their tips.");
+        self.main_to_peer_broadcast(MainToPeerTask::RequestTip);
     }
 
     /// Restart the search for a tip, if there is one and its best candidate is
@@ -3389,7 +3419,6 @@ mod tests {
         use tokio::sync::broadcast::error::TryRecvError;
 
         use crate::state::tip_search::TipCandidate;
-        use crate::state::tip_search::TipSearch;
 
         let network = Network::Main;
         let TestSetup {
@@ -3399,7 +3428,8 @@ mod tests {
         } = setup(0, 0, cli_args::Args::default_with_network(network)).await;
         let mut mutable_main_loop_state = main_loop_handler.mutable();
         let genesis = Block::genesis(network);
-        let mutator_set_after = genesis.mutator_set_accumulator_after().unwrap();
+        let block = invalid_empty_block(&genesis, network);
+        let mutator_set_after = block.mutator_set_accumulator_after().unwrap();
         let candidate_with_work = |num_blocks: usize| {
             let mut work_since_activation = ProofOfWork::zero();
             for _ in 0..num_blocks {
@@ -3408,7 +3438,7 @@ mod tests {
             let candidate = TipCandidate {
                 parent_accumulator: mutator_set_after.clone(),
                 work_since_activation,
-                block: genesis.clone(),
+                block: block.clone(),
             };
             Box::new(candidate)
         };
@@ -3462,7 +3492,7 @@ mod tests {
             panic!("Expected a request for the archival mutator set");
         };
         assert_eq!(heavy_peer, target_peer);
-        assert_eq!(genesis.hash(), block_hash);
+        assert_eq!(block.hash(), block_hash);
         assert_eq!(mutator_set_after, msa_after);
 
         // A candidate that arrives after the choice changes nothing.
@@ -3545,7 +3575,6 @@ mod tests {
         use num_traits::Zero;
 
         use crate::state::tip_search::TipCandidate;
-        use crate::state::tip_search::TipSearch;
 
         let network = Network::Main;
         let cli = cli_args::Args {
@@ -3771,16 +3800,106 @@ mod tests {
         };
 
         let dropped = PeerTaskToMain::DroppedPeer;
-        let unavailable = PeerTaskToMain::BlockBatchUnavailable;
+        let cannot_connect = PeerTaskToMain::CannotConnectToTipOf;
         for (stalls, message, expected) in [
             (false, None, first_peer),
             (true, None, second_peer),
             (false, Some(dropped(first_peer)), second_peer),
             (false, Some(dropped(second_peer)), first_peer),
-            (false, Some(unavailable(first_peer)), second_peer),
-            (false, Some(unavailable(second_peer)), first_peer),
+            (false, Some(cannot_connect(second_peer)), first_peer),
         ] {
             assert_eq!(expected, peer_after(stalls, message).await);
+        }
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn tip_search_is_started_when_node_cannot_connect_to_the_tip_of_a_peer() {
+        use neptune_consensus::block::test_helpers::block_mmra_with_num_leafs;
+
+        let cli = cli_args::Args {
+            node_type: NodeType::Light,
+            ..cli_args::Args::default_with_network(Network::Main)
+        };
+        let [peer, other_peer] = [(); 2].map(|()| PeerId::random());
+        let hour_ago = Timestamp::now() - Timestamp::hours(1);
+        let unanswered = TipSearch::new(2);
+        let mut settled = TipSearch::new(1);
+        settled.offer(other_peer, *candidate_of_height(1));
+        for (catching_up_with, requested_at, tip_search, is_started) in [
+            (None, Timestamp::now(), None, true),
+            (None, Timestamp::now(), Some(unanswered), true),
+            (None, Timestamp::now(), Some(settled), false),
+            (Some(peer), Timestamp::now(), None, true),
+            (Some(other_peer), Timestamp::now(), None, false),
+            (Some(other_peer), hour_ago, None, true),
+        ] {
+            let was_searching = tip_search.is_some();
+            let TestSetup {
+                mut main_loop_handler,
+                mut main_to_peer_rx,
+                ..
+            } = setup(0, 0, cli.clone()).await;
+            let mut main_loop_state = main_loop_handler.mutable();
+            {
+                let mut state = main_loop_handler.global_state_lock.lock_guard_mut().await;
+                state.net.tip_search = tip_search;
+                state.net.light_state_catch_up = catching_up_with.map(|peer| LightStateCatchUp {
+                    peer,
+                    anchor: block_mmra_with_num_leafs(3, vec![]),
+                    requested_at,
+                });
+            }
+
+            main_loop_handler
+                .handle_peer_task_message(
+                    PeerTaskToMain::CannotConnectToTipOf(peer),
+                    &mut main_loop_state,
+                )
+                .await
+                .unwrap();
+            let sent = main_to_peer_rx.try_recv();
+            assert_eq!(is_started, matches!(sent, Ok(MainToPeerTask::RequestTip)));
+            assert_eq!(is_started, sent.is_ok());
+            let state = main_loop_handler.global_state_lock.lock_guard().await;
+            assert_eq!(is_started || was_searching, state.net.tip_search.is_some());
+        }
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn tip_search_ends_without_a_download_if_no_block_has_more_work() {
+        let network = Network::Main;
+        let genesis = Block::genesis(network);
+        let own_tip = invalid_empty_block(&genesis, network);
+        let heavier = invalid_empty_block(&own_tip, network);
+        let cli = cli_args::Args {
+            node_type: NodeType::Light,
+            ..cli_args::Args::default_with_network(network)
+        };
+        for (block, has_more_work) in [(&genesis, false), (&own_tip, false), (&heavier, true)] {
+            let TestSetup {
+                mut main_loop_handler,
+                mut main_to_peer_rx,
+                ..
+            } = setup(0, 0, cli.clone()).await;
+            let mut main_loop_state = main_loop_handler.mutable();
+            {
+                let mut state = main_loop_handler.global_state_lock.lock_guard_mut().await;
+                state.set_new_tip(own_tip.clone()).await.unwrap();
+                state.net.tip_search = Some(TipSearch::new(1));
+            }
+
+            let mut candidate = candidate_of_height(1);
+            candidate.block = block.clone();
+            main_loop_handler
+                .handle_peer_task_message(
+                    PeerTaskToMain::TipCandidate(PeerId::random(), candidate),
+                    &mut main_loop_state,
+                )
+                .await
+                .unwrap();
+            assert_eq!(has_more_work, main_to_peer_rx.try_recv().is_ok());
+            let state = main_loop_handler.global_state_lock.lock_guard().await;
+            assert_eq!(has_more_work, state.net.tip_search.is_some());
         }
     }
 
@@ -3856,7 +3975,6 @@ mod tests {
         use num_traits::Zero;
 
         use crate::state::tip_search::TipCandidate;
-        use crate::state::tip_search::TipSearch;
 
         let network = Network::Main;
         let [chosen_peer, other_peer] = [(); 2].map(|()| PeerId::random());

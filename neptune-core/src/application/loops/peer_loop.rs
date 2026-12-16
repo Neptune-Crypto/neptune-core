@@ -1236,7 +1236,8 @@ impl PeerLoopHandler {
     ///
     /// If the path would lead below the recent tips, or be longer than the sync
     /// mode threshold, no more blocks are requested. The peer is not punished,
-    /// as such a path can belong to the canonical chain.
+    /// as such a path can belong to the canonical chain. The main loop is told
+    /// if it ends with a valid block that has more work than the own tip.
     ///
     /// # Locking:
     ///
@@ -1311,13 +1312,25 @@ impl PeerLoopHandler {
                 return Ok(None);
             }
 
-            let last = path[0].header().height;
-            let hash = path[0].hash();
+            // The last block is validated once its parent is received.
+            let is_validated = path.len() > 1;
+            let last = path.swap_remove(0);
             path.clear();
-            warn!("Cannot connect block {last} / {hash:x} to the recent tips.");
+            let (height, hash) = (last.header().height, last.hash());
+            warn!("Cannot connect block {height} / {hash:x} to the recent tips.");
             self.global_state_lock
                 .pending_requests()
-                .resolve(&AnnouncedObject::Block { hash, height: last });
+                .resolve(&AnnouncedObject::Block { hash, height });
+
+            let is_more_canonical = self
+                .global_state_lock
+                .lock(|s| s.incoming_block_is_more_canonical(&last))
+                .await;
+            if is_validated && is_more_canonical {
+                self.to_main_tx
+                    .send(PeerTaskToMain::CannotConnectToTipOf(self.peer_id))
+                    .await?;
+            }
             return Ok(None);
         }
 
@@ -2645,7 +2658,7 @@ impl PeerLoopHandler {
                 );
                 if self.anchor_for_catching_up().await.is_some() {
                     self.to_main_tx
-                        .send(PeerTaskToMain::BlockBatchUnavailable(self.peer_id))
+                        .send(PeerTaskToMain::CannotConnectToTipOf(self.peer_id))
                         .await?;
                 }
 
@@ -3786,6 +3799,9 @@ impl PeerLoopHandler {
     /// loop. Punish the peer if the blocks were not requested, do not form a
     /// path from a recent tip, or do not lead to the peer's tip.
     ///
+    /// If the blocks have too little work to replace the own tip, tell the main
+    /// loop that this node cannot connect to the peer's tip.
+    ///
     /// The peer's tip is valid, and so are all its ancestors. The proofs of the
     /// blocks are not verified.
     ///
@@ -3840,7 +3856,18 @@ impl PeerLoopHandler {
             blocks.push(block);
         }
 
-        self.pass_valid_blocks_to_main_loop(blocks).await?;
+        // The last block can be a recent tip already, if it was also received
+        // from another peer.
+        let is_passed = self.pass_valid_blocks_to_main_loop(blocks).await?.is_some();
+        let is_recent_tip = self
+            .global_state_lock
+            .lock(|s| s.chain.recent_mutator_sets().contains_block(parent))
+            .await;
+        if !is_passed && !is_recent_tip {
+            self.to_main_tx
+                .send(PeerTaskToMain::CannotConnectToTipOf(self.peer_id))
+                .await?;
+        }
 
         Ok(())
     }
@@ -10891,6 +10918,67 @@ mod tests {
         }
 
         #[apply(shared_tokio_runtime)]
+        async fn main_loop_is_told_when_blocks_to_catch_up_have_too_little_work() {
+            let (_, blocks) = light_node_far_behind().await;
+            let genesis = Block::genesis(NETWORK);
+            let own_chain = valid_blocks(&genesis, 3, 5559002).await;
+            let peer_chain = batch(&blocks, 0).await;
+            for num_received in 1..=4 {
+                let mut setup = light_node_at(NETWORK, &own_chain).await;
+                catch_up_with_peer(&mut setup, blocks.last().unwrap()).await;
+                let response = peer_chain[..num_received].to_vec();
+                let response = Action::Read(PeerMessage::BlockResponseBatch(response));
+                let expected = if num_received <= own_chain.len() {
+                    PeerTaskToMain::CannotConnectToTipOf(setup.peer_loop_handler.peer_id)
+                } else {
+                    PeerTaskToMain::NewBlocks(blocks[..num_received].to_vec())
+                };
+                assert_eq!(
+                    (Some(expected), None),
+                    run(&mut setup, vec![response]).await
+                );
+            }
+
+            // Nothing is wrong if the blocks were received from another peer too.
+            for num_received in 1..=3 {
+                let mut setup = light_node_at(NETWORK, &blocks[..3]).await;
+                catch_up_with_peer(&mut setup, blocks.last().unwrap()).await;
+                let response = peer_chain[..num_received].to_vec();
+                let response = Action::Read(PeerMessage::BlockResponseBatch(response));
+                assert_eq!((None, None), run(&mut setup, vec![response]).await);
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn main_loop_is_told_of_a_fork_with_more_work_below_the_recent_tips() {
+            let genesis = Block::genesis(NETWORK);
+            let num_own = MAX_NUM_ANCESTORS + 1;
+            let own_chain = valid_blocks(&genesis, num_own, 5559003).await;
+            let fork = valid_blocks(&genesis, num_own + 1, 5559004).await;
+            for (num_blocks, has_more_work) in [(num_own, false), (num_own + 1, true)] {
+                let mut setup = light_node_at(NETWORK, &own_chain).await;
+                let (last, ancestors) = fork[..num_blocks].split_last().unwrap();
+                let mut actions = vec![received(last)];
+                for ancestor in ancestors.iter().rev() {
+                    actions.extend([request_for(ancestor), received(ancestor)]);
+                }
+                let peer_id = setup.peer_loop_handler.peer_id;
+                let expected =
+                    has_more_work.then_some(PeerTaskToMain::CannotConnectToTipOf(peer_id));
+                assert_eq!((expected, None), run(&mut setup, actions).await);
+                assert!(setup.peer_state.fork_reconciliation_blocks.is_empty());
+            }
+
+            // A block that only claims to have more work has no effect.
+            let mut setup = light_node_at(NETWORK, &own_chain).await;
+            let mut unvalidated = fork[0].clone();
+            unvalidated.kernel_mut().header.cumulative_proof_of_work =
+                fork[num_own].header().cumulative_proof_of_work;
+            let actions = vec![received(&unvalidated)];
+            assert_eq!((None, None), run(&mut setup, actions).await);
+        }
+
+        #[apply(shared_tokio_runtime)]
         async fn main_loop_is_told_when_peer_cannot_provide_blocks_to_catch_up() {
             for is_catching_up in [true, false] {
                 let (mut setup, blocks) = light_node_far_behind().await;
@@ -10900,7 +10988,7 @@ mod tests {
                 let refusal = Action::Read(PeerMessage::UnableToSatisfyBatchRequest);
                 let peer_id = setup.peer_loop_handler.peer_id;
                 let expected =
-                    is_catching_up.then_some(PeerTaskToMain::BlockBatchUnavailable(peer_id));
+                    is_catching_up.then_some(PeerTaskToMain::CannotConnectToTipOf(peer_id));
                 assert_eq!((expected, None), run(&mut setup, vec![refusal]).await);
             }
         }

@@ -8,6 +8,7 @@ use neptune_cash::application::loops::sync_loop::test_helpers::seed_sync_directo
 use neptune_cash::state::sync_status::SyncStatus;
 use neptune_consensus::proof_abstractions::tx_proving_capability::TxProvingCapability;
 use neptune_primitives::network::Network;
+use neptune_primitives::timestamp::Timestamp;
 use tracing::info;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -402,8 +403,13 @@ pub async fn light_node_catches_up_after_missing_many_blocks() {
             .await
             .unwrap();
     };
-    mine(2).await;
+    // Let Bob follow the chain from the genesis block, so that no answer from
+    // Alice is outstanding when he is frozen.
     let mut bob = GenesisNode::start_node(bob_args).await.unwrap();
+    bob.wait_until_peers_connected(1, timeout_secs)
+        .await
+        .unwrap();
+    mine(2).await;
     bob.wait_until_block_height(2, timeout_secs).await.unwrap();
 
     // Bob misses more blocks than fit in one batch.
@@ -416,4 +422,61 @@ pub async fn light_node_catches_up_after_missing_many_blocks() {
     let bob_state = bob.gsl.lock_guard().await;
     let alice_tip = alice.gsl.lock_guard().await.chain.tip().hash();
     assert_eq!(alice_tip, bob_state.chain.tip().hash());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+pub async fn light_node_leaves_abandoned_branch_deeper_than_its_recent_tips() {
+    logging::tracing_logger();
+    let timeout_secs = 60;
+
+    // Alice's chain is either slightly longer than Bob's, or so much longer
+    // that Bob does not request her tip by its height.
+    for num_alice_blocks in [13, 30] {
+        let mut alice_args = GenesisNode::default_args().await;
+        alice_args.tx_proving_capability = Some(TxProvingCapability::SingleProof);
+        alice_args.sync_mode_threshold = 40;
+        let mut bob_args = GenesisNode::default_args().await;
+        bob_args.tx_proving_capability = Some(TxProvingCapability::SingleProof);
+        bob_args.sync_mode_threshold = 15;
+        bob_args.node_type = NodeType::Light;
+        bob_args.peers = vec![GenesisNode::quic_address(alice_args.quic_port)];
+        bob_args.restrict_peers_to_list = true;
+
+        let mut alice = GenesisNode::start_node(alice_args).await.unwrap();
+        let mine = async |node: &mut GenesisNode, num_blocks| {
+            let mut api = node.gsl.api_mut();
+            api.regtest_mut()
+                .mine_blocks_to_wallet(num_blocks, false)
+                .await
+                .unwrap();
+        };
+        // Let Bob follow the chain from the genesis block. A peer does not serve
+        // its archival mutator set to him twice within a short time.
+        let mut bob = GenesisNode::start_node(bob_args).await.unwrap();
+        bob.wait_until_peers_connected(1, timeout_secs)
+            .await
+            .unwrap();
+        mine(&mut alice, 2).await;
+        bob.wait_until_block_height(2, timeout_secs).await.unwrap();
+
+        // Alice and Bob mine on different branches.
+        bob.gsl.api_mut().regtest_mut().freeze().await;
+        mine(&mut alice, num_alice_blocks).await;
+        mine(&mut bob, 12).await;
+        let bob_balances = bob.gsl.api().wallet().balances(Timestamp::now()).await;
+        assert!(bob_balances.confirmed_total.is_positive());
+        bob.gsl.api_mut().regtest_mut().unfreeze().await;
+        mine(&mut alice, 1).await;
+
+        let height = u64::from(num_alice_blocks) + 3;
+        bob.wait_until_block_height(height, timeout_secs)
+            .await
+            .unwrap();
+        let alice_tip = alice.gsl.lock_guard().await.chain.tip().hash();
+        assert_eq!(alice_tip, bob.gsl.lock_guard().await.chain.tip().hash());
+
+        // The rewards from the abandoned branch are gone.
+        let balances_after = bob.gsl.api().wallet().balances(Timestamp::now()).await;
+        assert!(!balances_after.confirmed_total.is_positive());
+    }
 }
