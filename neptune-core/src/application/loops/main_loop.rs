@@ -11,6 +11,7 @@ use std::time::Duration;
 use anyhow::Result;
 use itertools::Either;
 use itertools::Itertools;
+use libp2p::PeerId;
 use neptune_consensus::block::guesser_receiver_data::GuesserReceiverData;
 use neptune_consensus::block::Block;
 use neptune_consensus::proof_abstractions::tasm::program::TritonProgram;
@@ -885,6 +886,10 @@ impl MainLoopHandler {
                 if let Some(sync_loop) = &main_loop_state.maybe_sync_loop {
                     sync_loop.send_remove_peer(peer_id).await;
                 }
+                self.restart_tip_search_after_loss_of(peer_id).await;
+            }
+            PeerTaskToMain::ArchivalMutatorSetRefused(peer_id) => {
+                self.restart_tip_search_after_loss_of(peer_id).await;
             }
             PeerTaskToMain::Transaction(pt2m_transaction) => {
                 log_slow_scope!(fn_name!() + "::PeerTaskToMain::Transaction");
@@ -1148,10 +1153,30 @@ impl MainLoopHandler {
                 }
 
                 self.main_to_miner_tx.send(MainToMiner::NewBlock);
+
+                // Get the blocks that were found during the download.
+                self.main_to_peer_broadcast(MainToPeerTask::RequestBlockNotification);
             }
         }
 
         Ok(())
+    }
+
+    /// Restart the search for a tip, if there is one and its best candidate is
+    /// from the given peer, which can not provide the archival mutator set.
+    async fn restart_tip_search_after_loss_of(&mut self, peer_id: PeerId) {
+        let is_restarted = {
+            let mut state = self.global_state_lock.lock_guard_mut().await;
+            state
+                .net
+                .tip_search
+                .as_mut()
+                .is_some_and(|tip_search| tip_search.restart_if_best_is_from(peer_id))
+        };
+        if is_restarted {
+            info!("Cannot start from the tip of {peer_id}. Asking all peers for their tips.");
+            self.main_to_peer_broadcast(MainToPeerTask::RequestTip);
+        }
     }
 
     /// Scheduled task for upgrading the proofs of transactions in the mempool.
@@ -3250,7 +3275,6 @@ mod tests {
 
     #[apply(shared_tokio_runtime)]
     async fn mutator_set_is_requested_from_the_peer_that_offered_the_chosen_tip() {
-        use libp2p::PeerId;
         use neptune_primitives::difficulty_control::ProofOfWork;
         use num_traits::Zero;
         use tokio::sync::broadcast::error::TryRecvError;
@@ -3408,7 +3432,6 @@ mod tests {
     #[traced_test]
     #[apply(shared_tokio_runtime)]
     async fn downloaded_mutator_set_makes_chosen_block_the_tip_and_restarts_miner() {
-        use libp2p::PeerId;
         use neptune_archive::archival_state::ArchivalState;
         use neptune_primitives::difficulty_control::ProofOfWork;
         use neptune_wallet::mock_block::block_with_num_puts;
@@ -3452,6 +3475,7 @@ mod tests {
         let TestSetup {
             mut main_loop_handler,
             mut main_to_miner_rx,
+            mut main_to_peer_rx,
             ..
         } = setup(0, 0, cli).await;
         let mut main_loop_state = main_loop_handler.mutable();
@@ -3518,5 +3542,63 @@ mod tests {
             main_to_miner_rx.try_recv(),
             Ok(MainToMiner::NewBlock)
         ));
+
+        // Blocks may have been found during the download.
+        assert!(matches!(
+            main_to_peer_rx.try_recv(),
+            Ok(MainToPeerTask::RequestBlockNotification)
+        ));
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn tip_search_is_restarted_when_the_chosen_peer_is_lost_or_refuses() {
+        use neptune_primitives::difficulty_control::ProofOfWork;
+        use num_traits::Zero;
+
+        use crate::state::tip_search::TipCandidate;
+        use crate::state::tip_search::TipSearch;
+
+        let network = Network::Main;
+        let [chosen_peer, other_peer] = [(); 2].map(|()| PeerId::random());
+        for (message, is_restarted) in [
+            (PeerTaskToMain::DroppedPeer(chosen_peer), true),
+            (PeerTaskToMain::ArchivalMutatorSetRefused(chosen_peer), true),
+            (PeerTaskToMain::DroppedPeer(other_peer), false),
+            (PeerTaskToMain::ArchivalMutatorSetRefused(other_peer), false),
+        ] {
+            let TestSetup {
+                mut main_loop_handler,
+                mut main_to_peer_rx,
+                ..
+            } = setup(0, 0, cli_args::Args::default_with_network(network)).await;
+            let mut main_loop_state = main_loop_handler.mutable();
+
+            let block = Block::genesis(network);
+            let candidate = TipCandidate {
+                parent_accumulator: block.mutator_set_accumulator_after().unwrap(),
+                work_since_activation: ProofOfWork::zero(),
+                block,
+            };
+            let mut tip_search = TipSearch::new(1);
+            assert!(tip_search.offer(chosen_peer, candidate).is_some());
+            main_loop_handler
+                .global_state_lock
+                .lock_guard_mut()
+                .await
+                .net
+                .tip_search = Some(tip_search);
+
+            main_loop_handler
+                .handle_peer_task_message(message, &mut main_loop_state)
+                .await
+                .unwrap();
+            let sent = main_to_peer_rx.try_recv();
+            assert_eq!(is_restarted, matches!(sent, Ok(MainToPeerTask::RequestTip)));
+            assert_eq!(is_restarted, sent.is_ok());
+
+            let state = main_loop_handler.global_state_lock.lock_guard().await;
+            let search_after = state.net.tip_search.as_ref().unwrap();
+            assert_eq!(is_restarted, search_after.chosen().is_none());
+        }
     }
 }

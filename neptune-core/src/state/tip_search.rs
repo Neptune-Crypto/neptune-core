@@ -74,6 +74,23 @@ impl TipSearch {
             .map(|(best_peer, best)| (*best_peer, best))
     }
 
+    /// Forget all candidates, if the best one was offered by the given peer.
+    ///
+    /// Returns whether the candidates were forgotten. If so, the peers must be
+    /// asked for candidates again.
+    pub(crate) fn restart_if_best_is_from(&mut self, peer: PeerId) -> bool {
+        let is_from_peer = self
+            .best
+            .as_ref()
+            .is_some_and(|(best_peer, _)| *best_peer == peer);
+        if is_from_peer {
+            self.peers.clear();
+            self.best = None;
+        }
+
+        is_from_peer
+    }
+
     /// The chosen candidate. `None` until enough peers have shared.
     pub(crate) fn chosen(&self) -> Option<&TipCandidate> {
         self.best
@@ -142,6 +159,28 @@ pub(crate) mod tests {
                         assert_eq!(expected, chosen);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn search_is_restarted_only_when_the_peer_with_the_best_candidate_is_lost() {
+        let [light_peer, heavy_peer] = [(); 2].map(|()| PeerId::random());
+        for num_peers_required in [2, 3] {
+            let mut search = TipSearch::new(num_peers_required);
+            assert!(!search.restart_if_best_is_from(heavy_peer));
+            search.offer(light_peer, candidate(1));
+            search.offer(heavy_peer, candidate(2));
+
+            let is_chosen = search.chosen().is_some();
+            assert!(!search.restart_if_best_is_from(light_peer));
+            assert_eq!(is_chosen, search.chosen().is_some());
+
+            // All offers are forgotten, so that many peers must offer again.
+            assert!(search.restart_if_best_is_from(heavy_peer));
+            for num_offers in 1..=num_peers_required {
+                let chosen = search.offer(PeerId::random(), candidate(1));
+                assert_eq!(num_offers == num_peers_required, chosen.is_some());
             }
         }
     }

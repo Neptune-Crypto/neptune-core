@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 
 use libp2p_identity::PeerId;
 use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
+use neptune_primitives::timestamp::Timestamp;
 use rayon::prelude::*;
 use serde::Deserialize;
 use serde::Serialize;
@@ -150,6 +151,9 @@ pub struct ArchivalMutatorSetDownload {
     pub expected: MutatorSetAccumulator,
     pub nonce: Digest,
     pub next_offset: u64,
+
+    /// When the next frame was requested.
+    pub requested_at: Timestamp,
 }
 
 /// One frame of the receiver's archival mutator set stream: its AOCL leafs,

@@ -35,6 +35,9 @@ pub(crate) enum MainToPeerTask {
     },
     RequestBlockNotification,
 
+    /// Ask all peers for their tips, to choose one to start from.
+    RequestTip,
+
     /// sanction a peer for failing to respond to sync request
     PeerSynchronizationTimeout(PeerId),
 
@@ -87,6 +90,7 @@ impl MainToPeerTask {
             MainToPeerTask::DisconnectAll() => "disconnect all",
             MainToPeerTask::BlockProposalNotification(_) => "block proposal notification",
             MainToPeerTask::RequestBlockNotification => "request for block notification",
+            MainToPeerTask::RequestTip => "request for tip",
             MainToPeerTask::SyncCoverage { .. } => "sync coverage",
             MainToPeerTask::SyncBlock { .. } => "sync block",
             MainToPeerTask::UnableToServeValidatedBlock { .. } => "unable to serve validated block",
@@ -108,6 +112,7 @@ impl MainToPeerTask {
             MainToPeerTask::Disconnect(_) => false,
             MainToPeerTask::DisconnectAll() => false,
             MainToPeerTask::RequestBlockNotification => false,
+            MainToPeerTask::RequestTip => true,
             MainToPeerTask::SyncCoverage { .. } => true,
             MainToPeerTask::SyncBlock { .. } => true,
             MainToPeerTask::UnableToServeValidatedBlock { .. } => true,
@@ -162,6 +167,10 @@ pub(crate) enum PeerTaskToMain {
     /// The archival mutator set as of a block was downloaded and can be
     /// installed. The peer task *must* have validated the mutator set.
     ArchivalMutatorSet(Digest),
+
+    /// The peer refused to send the archival mutator set as of its tip,
+    /// because its tip has changed.
+    ArchivalMutatorSetRefused(PeerId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,6 +202,7 @@ impl PeerTaskToMain {
             PeerTaskToMain::Ban(_) => "node wants to ban a malicious peer",
             PeerTaskToMain::TipCandidate(..) => "tip candidate",
             PeerTaskToMain::ArchivalMutatorSet(_) => "archival mutator set",
+            PeerTaskToMain::ArchivalMutatorSetRefused(_) => "archival mutator set refused",
         }
         .to_string()
     }

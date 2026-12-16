@@ -156,6 +156,10 @@ pub(crate) struct PeerRefused(pub(crate) ConnectionRefusedReason);
 /// peer's archival mutator set, whatever the peer announces.
 const MAX_ARCHIVAL_MUTATOR_SET_WORK: u8 = 27;
 
+/// How long a peer may take to send one frame of its archival mutator set. Long
+/// enough for a slow connection, as starting over is expensive for both sides.
+const ARCHIVAL_MUTATOR_SET_FRAME_TIMEOUT: Timestamp = Timestamp::minutes(10);
+
 /// The most bytes a streamed archival mutator set can take with the leaf
 /// counts of the given accumulator.
 fn archival_mutator_set_max_stream_len(expected: &MutatorSetAccumulator) -> u64 {
@@ -1800,6 +1804,7 @@ impl PeerLoopHandler {
                     peer_state_info.archival_mutator_set_download =
                         Some(ArchivalMutatorSetDownload {
                             next_offset: received,
+                            requested_at: self.now(),
                             ..download
                         });
                     peer.send(PeerMessage::ArchivalMutatorSetRequest(request))
@@ -1910,6 +1915,8 @@ impl PeerLoopHandler {
                     }
                     _ => unreachable!(),
                 };
+                self.give_up_refused_download(block_notification.hash, peer_state_info)
+                    .await?;
                 let (tip_header, sync_anchor_height) = {
                     let state = self.global_state_lock.lock_guard().await;
                     (
@@ -1955,6 +1962,12 @@ impl PeerLoopHandler {
                 let is_light_node = self.global_state_lock.cli().node_type == NodeType::Light;
                 if claimed_height_and_pow_exceed_sync_mode_threshold && is_light_node {
                     info!("Announced block is too far ahead for a light node to connect to.");
+
+                    // A peer that did not answer may be able to now that it has
+                    // a new tip.
+                    if peer_state_info.tip_requested {
+                        self.request_tip_if_searching(peer, peer_state_info).await?;
+                    }
                     return Ok(KEEP_CONNECTION_ALIVE);
                 }
                 if cooldown_expired && claimed_height_and_pow_exceed_sync_mode_threshold {
@@ -3466,9 +3479,15 @@ impl PeerLoopHandler {
                     expected,
                     nonce: request.nonce,
                     next_offset: 0,
+                    requested_at: self.now(),
                 });
                 peer.send(PeerMessage::ArchivalMutatorSetRequest(request))
                     .await?;
+
+                // A peer does not tell that it refuses, which it does if its
+                // tip has changed. Since it answers in order, its tip reveals
+                // the refusal.
+                peer.send(PeerMessage::BlockNotificationRequest).await?;
                 Ok(KEEP_CONNECTION_ALIVE)
             }
             MainToPeerTask::RequestBlockByHeight {
@@ -3577,6 +3596,10 @@ impl PeerLoopHandler {
                 debug!("Sent PeerMessage::BlockProposalNotification");
                 Ok(KEEP_CONNECTION_ALIVE)
             }
+            MainToPeerTask::RequestTip => {
+                self.request_tip_if_searching(peer, peer_state_info).await?;
+                Ok(KEEP_CONNECTION_ALIVE)
+            }
             MainToPeerTask::RequestBlockNotification => {
                 debug!("Sending PeerMessage::BlockNotificationRequest");
                 peer.send(PeerMessage::BlockNotificationRequest).await?;
@@ -3630,6 +3653,74 @@ impl PeerLoopHandler {
         }
     }
 
+    /// Ask the peer for a block to start from, if one is searched for.
+    ///
+    /// Does nothing if the peer opened the connection, or if it cannot provide
+    /// both the block and the archival mutator set.
+    async fn request_tip_if_searching<S>(
+        &self,
+        peer: &mut S,
+        peer_state_info: &mut MutablePeerState,
+    ) -> Result<()>
+    where
+        S: Sink<PeerMessage> + Unpin,
+        <S as Sink<PeerMessage>>::Error: std::error::Error + Sync + Send + 'static,
+    {
+        let am_searching = self
+            .global_state_lock
+            .lock(|s| s.net.tip_search.is_some())
+            .await;
+        let handshake = &self.peer_handshake_data;
+        let is_suitable = !self.inbound_connection
+            && handshake.version.serves_tip_with_parent_accumulator()
+            && handshake
+                .archival_mutator_set_work()
+                .is_some_and(|work| work <= MAX_ARCHIVAL_MUTATOR_SET_WORK);
+        if am_searching && is_suitable {
+            peer.send(PeerMessage::TipWithParentAccumulatorRequest)
+                .await?;
+            peer_state_info.tip_requested = true;
+        }
+
+        Ok(())
+    }
+
+    /// Give up the download of the peer's archival mutator set, if the peer
+    /// refused to start it. It did if it announces another block than the one
+    /// the set was requested for before it has sent anything.
+    async fn give_up_refused_download(
+        &self,
+        announced_block: Digest,
+        peer_state_info: &mut MutablePeerState,
+    ) -> Result<()> {
+        let is_refused = peer_state_info
+            .archival_mutator_set_download
+            .as_ref()
+            .is_some_and(|download| {
+                download.next_offset == 0 && download.block_hash != announced_block
+            });
+        if is_refused {
+            info!("Peer has a new tip, and refused to send its archival mutator set");
+            peer_state_info.archival_mutator_set_download = None;
+            self.to_main_tx
+                .send(PeerTaskToMain::ArchivalMutatorSetRefused(self.peer_id))
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    /// Whether the peer has taken too long to send the next part of its archival
+    /// mutator set.
+    fn download_is_stalled(&self, peer_state_info: &MutablePeerState) -> bool {
+        peer_state_info
+            .archival_mutator_set_download
+            .as_ref()
+            .is_some_and(|download| {
+                self.now() - download.requested_at > ARCHIVAL_MUTATOR_SET_FRAME_TIMEOUT
+            })
+    }
+
     /// Loop for the peer tasks. Awaits either a message from the peer or a
     /// message from main over the main-to-peer-tasks broadcast channel.
     async fn run<S>(
@@ -3647,13 +3738,12 @@ impl PeerLoopHandler {
         // that it can relay the message to the sync loop. Should not happen
         // while global state lock is being held, as the channel message sending
         // might (theoretically) be blocked.
-        let (is_syncing, own_cumulative_proof_of_work, is_searching_for_tip) = self
+        let (is_syncing, own_cumulative_proof_of_work) = self
             .global_state_lock
             .lock(|s| {
                 (
                     s.net.sync_anchor.is_some(),
                     s.chain.tip().header().cumulative_proof_of_work,
-                    s.net.tip_search.is_some(),
                 )
             })
             .await;
@@ -3664,18 +3754,8 @@ impl PeerLoopHandler {
                 .await?;
         }
 
-        // Ask for a block to start from, if one is searched for.
-        if is_searching_for_tip
-            && !self.inbound_connection
-            && self
-                .peer_handshake_data
-                .version
-                .serves_tip_with_parent_accumulator()
-        {
-            peer.send(PeerMessage::TipWithParentAccumulatorRequest)
-                .await?;
-            peer_state_info.tip_requested = true;
-        }
+        self.request_tip_if_searching(&mut peer, peer_state_info)
+            .await?;
 
         // If peer indicates more canonical block, request a block notification
         // to catch up ASAP.
@@ -3708,6 +3788,10 @@ impl PeerLoopHandler {
             select! {
                 // Take over requests that other peers did not answer in time.
                 _ = retry_stale_requests.tick() => {
+                    if self.download_is_stalled(peer_state_info) {
+                        warn!("Closing connection to {}: no archival mutator set received", self.peer_id);
+                        break;
+                    }
                     self.request_due_objects(&mut peer).await?;
                 }
 
@@ -7443,6 +7527,7 @@ mod tests {
             );
             let mut receiver_mock = Mock::new(vec![
                 Action::Write(PeerMessage::ArchivalMutatorSetRequest(own_request)),
+                Action::Write(PeerMessage::BlockNotificationRequest),
                 Action::Read(PeerMessage::ArchivalMutatorSet(Box::new(frame))),
                 Action::Read(PeerMessage::Bye),
             ]);
@@ -7517,6 +7602,9 @@ mod tests {
                 actions.push(Action::Write(PeerMessage::ArchivalMutatorSetRequest(
                     request,
                 )));
+                if frame.offset == 0 {
+                    actions.push(Action::Write(PeerMessage::BlockNotificationRequest));
+                }
                 actions.push(Action::Read(PeerMessage::ArchivalMutatorSet(Box::new(
                     frame,
                 ))));
@@ -7571,6 +7659,7 @@ mod tests {
             );
             let mut mock = Mock::new(vec![
                 Action::Write(PeerMessage::ArchivalMutatorSetRequest(own_request)),
+                Action::Write(PeerMessage::BlockNotificationRequest),
                 Action::Read(PeerMessage::ArchivalMutatorSet(Box::new(frame))),
                 Action::Read(PeerMessage::Bye),
             ]);
@@ -7630,6 +7719,7 @@ mod tests {
             );
             let mut mock = Mock::new(vec![
                 Action::Write(PeerMessage::ArchivalMutatorSetRequest(own_request)),
+                Action::Write(PeerMessage::BlockNotificationRequest),
                 Action::Read(PeerMessage::ArchivalMutatorSet(Box::new(frame))),
                 Action::Read(PeerMessage::Bye),
             ]);
@@ -7667,6 +7757,114 @@ mod tests {
             assert_eq!(genesis_hash, set.get_sync_label());
         }
 
+        fn download_of(block: &Block) -> ArchivalMutatorSetDownload {
+            ArchivalMutatorSetDownload {
+                block_hash: block.hash(),
+                expected: block.mutator_set_accumulator_after().unwrap(),
+                nonce: Digest::default(),
+                next_offset: 0,
+                requested_at: Timestamp::now(),
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn a_peer_that_announces_another_block_before_sending_anything_has_refused() {
+            let requested = &blocks().await[3];
+            let other = Block::genesis(NETWORK);
+            for (next_offset, announced, is_refused) in [
+                (0, &other, true),
+                (0, requested, false),
+                (1, &other, false),
+                (1, requested, false),
+            ] {
+                let mut receiver = receiving_node().await;
+                receiver.peer_state.archival_mutator_set_download =
+                    Some(ArchivalMutatorSetDownload {
+                        next_offset,
+                        ..download_of(requested)
+                    });
+                receiver
+                    .peer_loop_handler
+                    .give_up_refused_download(announced.hash(), &mut receiver.peer_state)
+                    .await
+                    .unwrap();
+
+                let download = &receiver.peer_state.archival_mutator_set_download;
+                assert_eq!(is_refused, download.is_none());
+                let peer_id = receiver.peer_loop_handler.peer_id;
+                let expected =
+                    is_refused.then_some(PeerTaskToMain::ArchivalMutatorSetRefused(peer_id));
+                assert_eq!(
+                    Vec::from_iter(expected),
+                    messages_to_main(&mut receiver),
+                    "next offset: {next_offset}"
+                );
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn main_loop_is_told_when_a_block_notification_reveals_a_refusal() {
+            let mut receiver = receiving_node().await;
+            receiver.peer_state.archival_mutator_set_download =
+                Some(download_of(&blocks().await[3]));
+            let genesis = Block::genesis(NETWORK);
+            let announcement = BlockHeaderWithBlockHashWitness::new(
+                *genesis.header(),
+                HeaderToBlockHashWitness::from(&genesis),
+            );
+            let mock = Mock::new(vec![
+                Action::Read(PeerMessage::BlockNotificationWithPowWitness(Box::new(
+                    announcement,
+                ))),
+                Action::Read(PeerMessage::Bye),
+            ]);
+            receiver
+                .peer_loop_handler
+                .run(
+                    mock,
+                    receiver.from_main_rx.resubscribe(),
+                    &mut receiver.peer_state,
+                )
+                .await
+                .unwrap();
+
+            let peer_id = receiver.peer_loop_handler.peer_id;
+            assert_eq!(
+                vec![PeerTaskToMain::ArchivalMutatorSetRefused(peer_id)],
+                messages_to_main(&mut receiver)
+            );
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn a_download_is_stalled_only_after_the_timeout_of_one_frame() {
+            let mut receiver = receiving_node().await;
+            let start = Timestamp::now();
+            let timeout = ARCHIVAL_MUTATOR_SET_FRAME_TIMEOUT;
+            for (now, is_stalled) in [
+                (start, false),
+                (start + timeout, false),
+                (start + timeout + Timestamp::millis(1), true),
+            ] {
+                receiver.peer_loop_handler.mock_now = Some(now);
+                receiver.peer_state.archival_mutator_set_download = None;
+                assert!(!receiver
+                    .peer_loop_handler
+                    .download_is_stalled(&receiver.peer_state));
+
+                receiver.peer_state.archival_mutator_set_download =
+                    Some(ArchivalMutatorSetDownload {
+                        requested_at: start,
+                        ..download_of(&Block::genesis(NETWORK))
+                    });
+                assert_eq!(
+                    is_stalled,
+                    receiver
+                        .peer_loop_handler
+                        .download_is_stalled(&receiver.peer_state)
+                );
+            }
+        }
+
         #[traced_test]
         #[apply(shared_tokio_runtime)]
         async fn an_empty_frame_is_punished_and_not_asked_for_again() {
@@ -7687,6 +7885,7 @@ mod tests {
             );
             let mut mock = Mock::new(vec![
                 Action::Write(PeerMessage::ArchivalMutatorSetRequest(own_request)),
+                Action::Write(PeerMessage::BlockNotificationRequest),
                 Action::Read(PeerMessage::ArchivalMutatorSet(Box::new(frame))),
                 Action::Read(PeerMessage::Bye),
             ]);
@@ -9975,6 +10174,8 @@ mod tests {
             )
             .await;
             setup.peer_loop_handler.inbound_connection = false;
+            setup.peer_loop_handler.peer_handshake_data.extra_data =
+                HandshakeData::extra_data(true, Some(0));
             setup.peer_loop_handler.mock_now = Some(blocks[1].header().timestamp);
             setup
                 .peer_loop_handler
@@ -10008,17 +10209,23 @@ mod tests {
 
         #[apply(shared_tokio_runtime)]
         async fn tip_is_requested_from_outgoing_peers_while_a_tip_is_searched_for() {
-            for (is_searching, inbound, peer_version) in [
-                (true, false, "0.19.1"),
-                (true, false, "0.19.0"),
-                (true, true, "0.19.1"),
-                (false, false, "0.19.1"),
-                (false, true, "0.19.1"),
+            let max_work = MAX_ARCHIVAL_MUTATOR_SET_WORK;
+            for (is_searching, inbound, peer_version, mutator_set_work, expect_request) in [
+                (true, false, "0.19.1", Some(0), true),
+                (true, false, "0.19.1", Some(max_work), true),
+                (true, false, "0.19.1", Some(max_work + 1), false),
+                (true, false, "0.19.1", None, false),
+                (true, false, "0.19.0", Some(0), false),
+                (true, true, "0.19.1", Some(0), false),
+                (false, false, "0.19.1", Some(0), false),
+                (false, true, "0.19.1", Some(0), false),
             ] {
                 let (mut setup, _) = searching_node_and_foreign_chain().await;
                 let handler = &mut setup.peer_loop_handler;
                 handler.inbound_connection = inbound;
                 handler.peer_handshake_data.version = VersionString::new_from_str(peer_version);
+                handler.peer_handshake_data.extra_data =
+                    HandshakeData::extra_data(true, mutator_set_work);
                 if !is_searching {
                     handler
                         .global_state_lock
@@ -10028,7 +10235,6 @@ mod tests {
                         .tip_search = None;
                 }
 
-                let expect_request = is_searching && !inbound && peer_version == "0.19.1";
                 let mut actions = vec![Action::Read(PeerMessage::Bye)];
                 if expect_request {
                     actions.insert(
@@ -10125,6 +10331,93 @@ mod tests {
                 Some(NegativePeerSanction::UnwantedMessage),
                 latest_punishment(&setup.peer_loop_handler)
             );
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn tip_is_requested_again_when_main_loop_restarts_the_search() {
+            let (mut setup, [block1, block2]) = searching_node_and_foreign_chain().await;
+            let answer = tip_with_parent_accumulator(&block2, &block1);
+            let mut mock = Mock::new(vec![
+                Action::Write(PeerMessage::TipWithParentAccumulatorRequest),
+                Action::Read(answer),
+                Action::Read(PeerMessage::Bye),
+            ]);
+            setup
+                .peer_loop_handler
+                .handle_main_task_message(
+                    MainToPeerTask::RequestTip,
+                    &mut mock,
+                    &mut setup.peer_state,
+                )
+                .await
+                .unwrap();
+            assert!(setup.peer_state.tip_requested);
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn peer_that_did_not_answer_is_asked_again_when_it_announces_a_block() {
+            for has_answered in [false, true] {
+                let cli = cli_args::Args {
+                    node_type: NodeType::Light,
+                    ..cli_args::Args::default_with_network(NETWORK)
+                };
+                let (searching, [_, block2]) = searching_node_and_foreign_chain().await;
+                let mut setup = genesis_setup(cli).await;
+                let handler = &mut setup.peer_loop_handler;
+                handler.inbound_connection = false;
+                handler.peer_handshake_data = searching.peer_loop_handler.peer_handshake_data;
+                handler
+                    .global_state_lock
+                    .lock_guard_mut()
+                    .await
+                    .net
+                    .tip_search = Some(TipSearch::new(2));
+                setup.peer_state.tip_requested = !has_answered;
+
+                // The parent of the announced block is unknown.
+                let threshold = handler.global_state_lock.cli().sync_mode_threshold;
+                let mut far_ahead = block2;
+                far_ahead.kernel_mut().header.height = BlockHeight::from(threshold as u64 + 1);
+                let announcement = BlockHeaderWithBlockHashWitness::new(
+                    *far_ahead.header(),
+                    HeaderToBlockHashWitness::from(&far_ahead),
+                );
+                let mut actions = vec![];
+                if !has_answered {
+                    actions.push(Action::Write(PeerMessage::TipWithParentAccumulatorRequest));
+                }
+                let mut mock = Mock::new(actions);
+                handler
+                    .handle_peer_message(
+                        PeerMessage::BlockNotificationWithPowWitness(Box::new(announcement)),
+                        &mut mock,
+                        &mut setup.peer_state,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(!has_answered, setup.peer_state.tip_requested);
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn main_loop_is_told_of_dropped_peer_while_a_tip_is_searched_for() {
+            for is_searching in [true, false] {
+                let (mut setup, _) = searching_node_and_foreign_chain().await;
+                let handler = &setup.peer_loop_handler;
+                let mut state_lock = handler.global_state_lock.clone();
+                if !is_searching {
+                    state_lock.lock_guard_mut().await.net.tip_search = None;
+                }
+                close_peer_connected_callback(
+                    state_lock,
+                    handler.peer_address.clone(),
+                    &handler.to_main_tx,
+                )
+                .await;
+
+                let expected = is_searching.then_some(PeerTaskToMain::DroppedPeer(handler.peer_id));
+                assert_eq!(expected, setup.to_main_rx.try_recv().ok());
+            }
         }
 
         #[apply(shared_tokio_runtime)]
