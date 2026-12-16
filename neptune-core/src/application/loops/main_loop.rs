@@ -531,7 +531,7 @@ impl MainLoopHandler {
             let mut gsm = self.global_state_lock.lock_guard_mut().await;
 
             // bail out if incoming block is not more canonical than present tip.
-            if !gsm.incoming_block_is_more_canonical(&new_block) {
+            if !gsm.incoming_block_is_more_canonical(&new_block) || !gsm.can_connect(&new_block) {
                 drop(gsm); // drop lock right away before send.
                 warn!("Got new block from miner that was not child of tip. Discarding.");
                 self.main_to_miner_tx.send(MainToMiner::Continue);
@@ -677,6 +677,13 @@ impl MainLoopHandler {
                         // This message handler should not be concerned with
                         // sync mode, and so it should reject non-canonical
                         // blocks.
+                        return Ok(());
+                    }
+
+                    // The tip can have changed since the peer task found the
+                    // parent of the first block.
+                    if !global_state_mut.can_connect(&blocks[0]) {
+                        warn!("Ignoring blocks from peer whose parent is no longer known.");
                         return Ok(());
                     }
 
@@ -2346,6 +2353,15 @@ impl MainLoopHandler {
         // Flush all databases
         self.global_state_lock.flush_databases().await?;
 
+        // Keep what allows reorganizations to be followed after a restart.
+        let stored = {
+            let state = self.global_state_lock.lock_guard().await;
+            state.store_recent_mutator_sets().await
+        };
+        if let Err(e) = stored {
+            warn!("Could not store recent mutator sets: {e}");
+        }
+
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         // Child tasks should have finished by now. If not, abort them.
@@ -3328,6 +3344,65 @@ mod tests {
             Err(TryRecvError::Empty),
             main_to_peer_rx.try_recv().map(drop)
         );
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn light_node_ignores_blocks_that_do_not_connect_to_its_recent_tips() {
+        use crate::application::config::node_type::NodeType;
+
+        let network = Network::Main;
+        let cli = cli_args::Args {
+            node_type: NodeType::Light,
+            ..cli_args::Args::default_with_network(network)
+        };
+        let mut main_loop_handler = setup(0, 0, cli).await.main_loop_handler;
+        let mut main_loop_state = main_loop_handler.mutable();
+        let genesis = Block::genesis(network);
+        let block1 = invalid_empty_block(&genesis, network);
+        let block2 = invalid_empty_block(&block1, network);
+        let block3 = invalid_empty_block(&block2, network);
+
+        let unconnected = vec![block2.clone(), block3.clone()];
+        let connected = vec![block1, block2, block3.clone()];
+        for (blocks, expected_tip) in [(unconnected, &genesis), (connected, &block3)] {
+            main_loop_handler
+                .handle_peer_task_message(PeerTaskToMain::NewBlocks(blocks), &mut main_loop_state)
+                .await
+                .unwrap();
+            let state = main_loop_handler.global_state_lock.lock_guard().await;
+            assert_eq!(expected_tip.hash(), state.chain.tip_hash());
+        }
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn shutdown_stores_the_recent_mutator_sets() {
+        use neptune_mempool::recent_mutator_sets::RecentMutatorSets;
+
+        let network = Network::Main;
+        let cli = cli_args::Args::default_with_network(network);
+        let mut main_loop_handler = setup(0, 0, cli).await.main_loop_handler;
+        let genesis = Block::genesis(network);
+        let block1 = invalid_empty_block(&genesis, network);
+        main_loop_handler
+            .global_state_lock
+            .set_new_tip(block1.clone())
+            .await
+            .unwrap();
+
+        main_loop_handler
+            .graceful_shutdown(vec![], None)
+            .await
+            .unwrap();
+
+        let path = {
+            let state = main_loop_handler.global_state_lock.lock_guard().await;
+            let data_dir = state.chain.archival_state().data_dir();
+            data_dir.recent_mutator_sets_file_path()
+        };
+        let stored: RecentMutatorSets =
+            bincode::deserialize(&std::fs::read(path).unwrap()).unwrap();
+        assert!(stored.ends_with(block1.hash()));
+        assert!(stored.contains_block(genesis.hash()));
     }
 
     #[traced_test]

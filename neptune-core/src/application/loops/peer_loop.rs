@@ -80,6 +80,7 @@ use tracing::error;
 use tracing::info;
 use tracing::warn;
 
+use crate::application::config::node_type::NodeType;
 use crate::application::config::parser::multiaddr::multiaddr_to_socketaddr;
 use crate::application::loops::connect_to_peers::close_peer_connected_callback;
 use crate::application::loops::main_loop::MAX_NUM_DIGESTS_IN_BATCH_REQUEST;
@@ -313,6 +314,34 @@ impl PeerLoopHandler {
         }
         self.blocks_served += count;
         Ok(true)
+    }
+
+    /// Send the tip to the peer if it is the requested block. Otherwise, and if
+    /// the tip is the genesis block, send nothing.
+    async fn serve_tip_if<S>(
+        &self,
+        is_requested: impl Fn(&Block) -> bool,
+        peer: &mut S,
+    ) -> Result<()>
+    where
+        S: Sink<PeerMessage> + Unpin,
+        <S as Sink<PeerMessage>>::Error: std::error::Error + Sync + Send + 'static,
+    {
+        let tip = {
+            let state = self.global_state_lock.lock_guard().await;
+            let tip = state.chain.tip();
+            let is_transferable = !tip.header().height.is_genesis();
+            (is_transferable && is_requested(tip)).then(|| tip.to_owned())
+        };
+        match tip {
+            Some(tip) => {
+                let tip = Box::new(tip.try_into()?);
+                peer.send(PeerMessage::Block(tip)).await?;
+            }
+            None => debug!("Peer requested block that is not stored"),
+        }
+
+        Ok(())
     }
 
     /// Request all announced objects whose turn it is to be requested from this
@@ -847,6 +876,26 @@ impl PeerLoopHandler {
             previous_block = new_block;
         }
 
+        self.pass_valid_blocks_to_main_loop(received_blocks).await
+    }
+
+    /// Send the blocks to the main loop if the last one is more canonical than
+    /// the tip, and reward the peer for them.
+    ///
+    /// The blocks must be valid, and each must be the parent of the next one.
+    ///
+    /// # Return Value
+    ///  - `Ok(Some(block_height))` with the height of the last block, if the
+    ///    blocks were sent to the main loop;
+    ///  - `Ok(None)` if they were not.
+    ///
+    /// # Panics
+    ///
+    ///  - Panics if called with the empty list.
+    async fn pass_valid_blocks_to_main_loop(
+        &mut self,
+        received_blocks: Vec<Block>,
+    ) -> Result<Option<BlockHeight>> {
         // Every received block is valid, so whoever served them delivered what
         // they announced.
         {
@@ -967,9 +1016,7 @@ impl PeerLoopHandler {
                 .global_state_lock
                 .lock_guard()
                 .await
-                .chain
-                .archival_state()
-                .block_is_stored(received_block.hash())
+                .is_known_block(received_block.hash())
                 .await;
             if known {
                 debug!(
@@ -984,6 +1031,12 @@ impl PeerLoopHandler {
                     });
                 return Ok(None);
             }
+        }
+
+        if self.global_state_lock.cli().node_type == NodeType::Light {
+            return self
+                .try_connect_to_recent_tips(*received_block, peer, peer_state)
+                .await;
         }
 
         // Does the received block match the fork reconciliation list?
@@ -1112,6 +1165,162 @@ impl PeerLoopHandler {
         // event, then the peer might have one (or more (unlikely)) blocks that
         // we do not have. We should thus request those blocks.
         if fork_reconciliation_event && peer_state.highest_shared_block_height > new_block_height {
+            peer.send(PeerMessage::BlockRequestByHeight(
+                peer_state.highest_shared_block_height,
+            ))
+            .await?;
+        }
+
+        Ok(Some(new_block_height))
+    }
+
+    /// Validate the last block of a path through its chain proof, if the
+    /// received block is what makes the mutator set after its parent known.
+    /// Punish the peer if the block is invalid.
+    ///
+    /// The path runs from its last block backwards, and the received block is
+    /// the parent of its final element. If the path is empty, the received
+    /// block is itself the last block. The accumulator is the one after the
+    /// received block's parent, if known.
+    ///
+    /// Returns false iff a block is invalid.
+    async fn validate_last_of_path(
+        &self,
+        path: &[Block],
+        received_block: &Block,
+        parent_accumulator: Option<&MutatorSetAccumulator>,
+    ) -> Result<bool> {
+        let (last, accumulator) = match (path, parent_accumulator) {
+            ([], Some(accumulator)) => (received_block, Ok(accumulator.to_owned())),
+            ([last], _) => (last, received_block.mutator_set_accumulator_after()),
+            _ => return Ok(true),
+        };
+
+        let network = self.global_state_lock.cli().network;
+        let validation = match accumulator {
+            Ok(accumulator) => last
+                .validate_tip_with_chain_proof(&accumulator, self.now(), network)
+                .await
+                .map(|_| ()),
+            Err(e) => Err(e.into()),
+        };
+        let Err(e) = validation else {
+            return Ok(true);
+        };
+
+        let height = last.header().height;
+        warn!("Received invalid block of height {height}: {e}");
+        self.punish(NegativePeerSanction::InvalidBlock((height, last.hash())))
+            .await?;
+
+        Ok(false)
+    }
+
+    /// Take a block received from a peer and (attempt to) find a path from one
+    /// of the recent tips to it, without reading any blocks from disk.
+    ///
+    /// If the parent is not a recent tip, it is requested from the peer, and
+    /// the received block is kept in the fork reconciliation list until then.
+    /// Once a path is found, its blocks are passed to the main loop.
+    ///
+    /// Only the last block of the path is validated, through its chain proof.
+    /// It names its ancestors by their hashes, and they are valid if it is.
+    ///
+    /// If the path would lead below the recent tips, or be longer than the sync
+    /// mode threshold, no more blocks are requested. The peer is not punished,
+    /// as such a path can belong to the canonical chain.
+    ///
+    /// # Locking:
+    ///
+    ///   * Acquires `global_state_lock` for read.
+    ///
+    /// # Return Value
+    ///
+    ///  - `Ok(Some(block_height))` with the height of the last block of the
+    ///    path, if the path was passed to the main loop;
+    ///  - `Ok(None)` otherwise.
+    async fn try_connect_to_recent_tips<S>(
+        &mut self,
+        received_block: Block,
+        peer: &mut S,
+        peer_state: &mut MutablePeerState,
+    ) -> Result<Option<BlockHeight>>
+    where
+        S: Sink<PeerMessage> + TryStream<Ok = PeerMessage> + Unpin,
+        <S as Sink<PeerMessage>>::Error: std::error::Error + Sync + Send + 'static,
+        <S as TryStream>::Error: std::error::Error,
+    {
+        let network = self.global_state_lock.cli().network;
+        let header = *received_block.header();
+        if header.height < ConsensusRuleSet::epsilon_activation_block_height(network) {
+            warn!(
+                "Ignoring block of height {}: a light node cannot validate blocks this old",
+                header.height
+            );
+            return Ok(None);
+        }
+
+        let path = &mut peer_state.fork_reconciliation_blocks;
+        if path
+            .last()
+            .is_some_and(|child| child.header().prev_block_digest != received_block.hash())
+        {
+            debug!("Ignoring block that is not the requested parent");
+            return Ok(None);
+        }
+
+        let (parent_accumulator, oldest_height) = {
+            let state = self.global_state_lock.lock_guard().await;
+            let recent = state.chain.recent_mutator_sets();
+            let num_ancestors = recent.num_ancestors() as u64;
+            (
+                recent.mutator_set_by_block_digest(header.prev_block_digest),
+                state
+                    .chain
+                    .tip_height()
+                    .value()
+                    .saturating_sub(num_ancestors),
+            )
+        };
+
+        let is_valid = self
+            .validate_last_of_path(path, &received_block, parent_accumulator.as_ref())
+            .await?;
+        if !is_valid {
+            path.clear();
+            return Ok(None);
+        }
+
+        path.push(received_block);
+
+        if parent_accumulator.is_none() {
+            let parent_height = header.height.value() - 1;
+            let sync_mode_threshold = self.global_state_lock.cli().sync_mode_threshold as u64;
+            let requestable = oldest_height..oldest_height + sync_mode_threshold;
+            if requestable.contains(&parent_height) {
+                peer.send(PeerMessage::BlockRequestByHash(header.prev_block_digest))
+                    .await?;
+                return Ok(None);
+            }
+
+            let last = path[0].header().height;
+            let hash = path[0].hash();
+            path.clear();
+            warn!("Cannot connect block {last} / {hash:x} to the recent tips.");
+            self.global_state_lock
+                .pending_requests()
+                .resolve(&AnnouncedObject::Block { hash, height: last });
+            return Ok(None);
+        }
+
+        let mut blocks = std::mem::take(path);
+        blocks.reverse();
+        let Some(new_block_height) = self.pass_valid_blocks_to_main_loop(blocks).await? else {
+            return Ok(None);
+        };
+
+        // Request the block that the peer announced in the meantime, if any.
+        if peer_state.highest_shared_block_height > new_block_height {
             peer.send(PeerMessage::BlockRequestByHeight(
                 peer_state.highest_shared_block_height,
             ))
@@ -1845,6 +2054,12 @@ impl PeerLoopHandler {
                     return Ok(KEEP_CONNECTION_ALIVE);
                 }
 
+                if self.global_state_lock.cli().node_type == NodeType::Light {
+                    self.serve_tip_if(|tip| tip.hash() == block_digest, peer)
+                        .await?;
+                    return Ok(KEEP_CONNECTION_ALIVE);
+                }
+
                 let block = self
                     .global_state_lock
                     .lock_guard()
@@ -1895,6 +2110,12 @@ impl PeerLoopHandler {
 
                 if block_height.is_genesis() {
                     self.punish(NegativePeerSanction::RequestForGenesisBlock)
+                        .await?;
+                    return Ok(KEEP_CONNECTION_ALIVE);
+                }
+
+                if self.global_state_lock.cli().node_type == NodeType::Light {
+                    self.serve_tip_if(|tip| tip.header().height == block_height, peer)
                         .await?;
                     return Ok(KEEP_CONNECTION_ALIVE);
                 }
@@ -2650,7 +2871,7 @@ impl PeerLoopHandler {
                     if !state
                         .chain
                         .recent_mutator_sets()
-                        .contains(tx_notification.mutator_set_hash)
+                        .is_recent_enough_for_tx(tx_notification.mutator_set_hash)
                     {
                         debug!(
                             "transaction refers to a mutator set that is neither the tip's \
@@ -9948,6 +10169,271 @@ mod tests {
 
             assert_eq!(Err(TryRecvError::Empty), setup.to_main_rx.try_recv());
             assert_eq!(None, latest_punishment(&setup.peer_loop_handler));
+        }
+    }
+
+    mod blocks_without_block_history {
+        use neptune_consensus::block::BlockProof;
+        use neptune_consensus::transaction::validity::neptune_proof::NeptuneProof;
+        use neptune_mempool::recent_mutator_sets::MAX_NUM_ANCESTORS;
+
+        use super::block_proposals::genesis_setup;
+        use super::block_proposals::TestSetup;
+        use super::*;
+        use crate::tests::shared::blocks::fake_valid_sequence_of_blocks_for_tests_dyn;
+
+        const NETWORK: Network = Network::Testnet(42);
+
+        /// The given number of valid blocks on top of the predecessor.
+        async fn valid_blocks(predecessor: &Block, num_blocks: usize, seed: u64) -> Vec<Block> {
+            let mut rng = StdRng::seed_from_u64(seed);
+            fake_valid_sequence_of_blocks_for_tests_dyn(
+                predecessor,
+                Timestamp::hours(1),
+                (0..num_blocks).map(|_| rng.random()).collect(),
+                NETWORK,
+            )
+            .await
+        }
+
+        /// The peer loop of a light node that followed the blocks from genesis.
+        async fn light_node_at(network: Network, blocks: &[Block]) -> TestSetup {
+            let cli = cli_args::Args {
+                node_type: NodeType::Light,
+                ..cli_args::Args::default_with_network(network)
+            };
+            let mut setup = genesis_setup(cli).await;
+            for block in blocks {
+                setup
+                    .peer_loop_handler
+                    .global_state_lock
+                    .set_new_tip(block.clone())
+                    .await
+                    .unwrap();
+            }
+            let genesis_timestamp = setup.genesis_block.header().timestamp;
+            setup.peer_loop_handler.mock_now = Some(genesis_timestamp + Timestamp::days(30));
+
+            setup
+        }
+
+        fn received(block: &Block) -> Action<PeerMessage> {
+            let block = block.clone().try_into().unwrap();
+            Action::Read(PeerMessage::Block(Box::new(block)))
+        }
+
+        fn request_for(block: &Block) -> Action<PeerMessage> {
+            Action::Write(PeerMessage::BlockRequestByHash(block.hash()))
+        }
+
+        /// Run the peer loop through the actions, and return what it sent to
+        /// the main loop, if anything, and the change to the peer's standing.
+        async fn run(
+            setup: &mut TestSetup,
+            mut actions: Vec<Action<PeerMessage>>,
+        ) -> (Option<PeerTaskToMain>, Option<NegativePeerSanction>) {
+            actions.push(Action::Read(PeerMessage::Bye));
+            setup
+                .peer_loop_handler
+                .run(
+                    Mock::new(actions),
+                    setup.peer_broadcast_tx.subscribe(),
+                    &mut setup.peer_state,
+                )
+                .await
+                .unwrap();
+
+            let handler = &setup.peer_loop_handler;
+            let punishment = handler
+                .global_state_lock
+                .peers()
+                .with_connected(|connected| {
+                    connected[&handler.peer_id]
+                        .standing()
+                        .latest_punishment
+                        .map(|(sanction, _)| sanction)
+                });
+            (setup.to_main_rx.try_recv().ok(), punishment)
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn fork_from_every_recent_tip_is_passed_to_main_loop() {
+            let genesis = Block::genesis(NETWORK);
+            let own_chain = valid_blocks(&genesis, 2, 5556001).await;
+
+            // Fork points: genesis, block 1 and the tip.
+            for fork_point in 0..=2 {
+                let mut setup = light_node_at(NETWORK, &own_chain).await;
+                let predecessor = [&genesis, &own_chain[0], &own_chain[1]][fork_point];
+                let fork = valid_blocks(predecessor, 3 - fork_point, 5556002).await;
+
+                let (last, ancestors) = fork.split_last().unwrap();
+                let mut actions = vec![received(last)];
+                for ancestor in ancestors.iter().rev() {
+                    actions.extend([request_for(ancestor), received(ancestor)]);
+                }
+                let (sent, punishment) = run(&mut setup, actions).await;
+                assert_eq!(Some(PeerTaskToMain::NewBlocks(fork)), sent);
+                assert_eq!(None, punishment);
+                assert!(setup.peer_state.fork_reconciliation_blocks.is_empty());
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn invalid_block_is_sanctioned_and_nothing_is_passed_to_main_loop() {
+            let genesis = Block::genesis(NETWORK);
+            let blocks = valid_blocks(&genesis, 3, 5556003).await;
+
+            // The block is validated at once if its parent is the tip, and
+            // otherwise when its parent is received. No grandparent is requested.
+            for num_known in [2, 1, 0] {
+                let mut invalid = blocks[2].clone();
+                invalid.kernel_mut().header.timestamp += Timestamp::millis(1);
+                let mut setup = light_node_at(NETWORK, &blocks[..num_known]).await;
+                let mut actions = vec![received(&invalid)];
+                if num_known < 2 {
+                    actions.extend([request_for(&blocks[1]), received(&blocks[1])]);
+                }
+                let (sent, punishment) = run(&mut setup, actions).await;
+                assert_eq!(None, sent);
+                let height = invalid.header().height;
+                assert_eq!(
+                    Some(NegativePeerSanction::InvalidBlock((height, invalid.hash()))),
+                    punishment
+                );
+                assert!(setup.peer_state.fork_reconciliation_blocks.is_empty());
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn block_that_is_not_the_requested_parent_is_ignored() {
+            let genesis = Block::genesis(NETWORK);
+            let blocks = valid_blocks(&genesis, 3, 5556004).await;
+            let others = valid_blocks(&genesis, 3, 5556005).await;
+            let mut setup = light_node_at(NETWORK, &[]).await;
+
+            // Offer other blocks in place of each requested parent.
+            let actions = vec![
+                received(&blocks[2]),
+                request_for(&blocks[1]),
+                received(&others[1]),
+                received(&others[0]),
+                received(&blocks[1]),
+                request_for(&blocks[0]),
+                received(&others[0]),
+                received(&others[2]),
+                received(&blocks[0]),
+            ];
+            let (sent, punishment) = run(&mut setup, actions).await;
+            assert_eq!(Some(PeerTaskToMain::NewBlocks(blocks)), sent);
+            assert_eq!(None, punishment);
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn recent_tip_is_not_processed_again() {
+            let blocks = valid_blocks(&Block::genesis(NETWORK), 2, 5556006).await;
+            let mut setup = light_node_at(NETWORK, &blocks).await;
+            let actions = blocks.iter().map(received).collect();
+            assert_eq!((None, None), run(&mut setup, actions).await);
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn fork_below_the_recent_tips_is_given_up_without_sanction() {
+            // The oldest recent tip is block 1, so forks from genesis are too
+            // deep.
+            let genesis = Block::genesis(NETWORK);
+            let own_chain = valid_blocks(&genesis, MAX_NUM_ANCESTORS + 1, 5556007).await;
+            let mut setup = light_node_at(NETWORK, &own_chain).await;
+            let fork = valid_blocks(&genesis, 2, 5556008).await;
+
+            let actions = vec![
+                received(&fork[1]),
+                request_for(&fork[0]),
+                received(&fork[0]),
+            ];
+            assert_eq!((None, None), run(&mut setup, actions).await);
+            assert!(setup.peer_state.fork_reconciliation_blocks.is_empty());
+
+            // Block 1 cannot connect, so no parent is requested.
+            let only_block1 = vec![received(&fork[0])];
+            assert_eq!((None, None), run(&mut setup, only_block1).await);
+            assert!(setup.peer_state.fork_reconciliation_blocks.is_empty());
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn no_parent_is_requested_if_the_path_exceeds_the_sync_mode_threshold() {
+            use neptune_consensus::block::test_helpers::invalid_empty_block;
+
+            for num_missing in [99, 100, 101] {
+                let mut block = invalid_empty_block(&Block::genesis(NETWORK), NETWORK);
+                block.kernel_mut().header.height = BlockHeight::from(num_missing + 1);
+                block.kernel_mut().header.prev_block_digest = Digest::default();
+                block.set_proof(BlockProof::SingleProof(NeptuneProof::invalid()));
+
+                let mut setup = light_node_at(NETWORK, &[]).await;
+                assert_eq!(
+                    100,
+                    setup
+                        .peer_loop_handler
+                        .global_state_lock
+                        .cli()
+                        .sync_mode_threshold
+                );
+                let mut actions = vec![received(&block)];
+                let is_requested = num_missing < 100;
+                if is_requested {
+                    actions.push(Action::Write(PeerMessage::BlockRequestByHash(
+                        Digest::default(),
+                    )));
+                }
+                assert_eq!((None, None), run(&mut setup, actions).await);
+                let kept = &setup.peer_state.fork_reconciliation_blocks;
+                assert_eq!(is_requested, !kept.is_empty());
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn block_below_the_activation_height_is_ignored_without_sanction() {
+            use neptune_consensus::block::test_helpers::invalid_empty_block;
+
+            let network = Network::Main;
+            let mut block1 = invalid_empty_block(&Block::genesis(network), network);
+            block1.set_proof(BlockProof::SingleProof(NeptuneProof::invalid()));
+            let activation_height = ConsensusRuleSet::epsilon_activation_block_height(network);
+            assert!(block1.header().height < activation_height);
+
+            let mut setup = light_node_at(network, &[]).await;
+            let actions = vec![received(&block1)];
+            assert_eq!((None, None), run(&mut setup, actions).await);
+            assert!(setup.peer_state.fork_reconciliation_blocks.is_empty());
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn request_for_genesis_tip_is_not_answered() {
+            let mut setup = light_node_at(NETWORK, &[]).await;
+            let hash = setup.genesis_block.hash();
+            let actions = vec![Action::Read(PeerMessage::BlockRequestByHash(hash))];
+            assert_eq!((None, None), run(&mut setup, actions).await);
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn tip_is_served_and_requests_for_other_blocks_are_not_sanctioned() {
+            let blocks = valid_blocks(&Block::genesis(NETWORK), 2, 5556009).await;
+            let mut setup = light_node_at(NETWORK, &blocks).await;
+            let tip = PeerMessage::Block(Box::new(blocks[1].clone().try_into().unwrap()));
+
+            let by_hash = |block: &Block| PeerMessage::BlockRequestByHash(block.hash());
+            let by_height =
+                |block: &Block| PeerMessage::BlockRequestByHeight(block.header().height);
+            let actions = vec![
+                Action::Read(by_hash(&blocks[0])),
+                Action::Read(by_height(&blocks[0])),
+                Action::Read(by_hash(&blocks[1])),
+                Action::Write(tip.clone()),
+                Action::Read(by_height(&blocks[1])),
+                Action::Write(tip),
+            ];
+            assert_eq!((None, None), run(&mut setup, actions).await);
         }
     }
 

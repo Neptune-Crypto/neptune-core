@@ -17,17 +17,24 @@ use neptune_consensus::block::Block;
 use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
 use neptune_mutator_set::removal_record::RemovalRecord;
 use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
+use serde::Deserialize;
+use serde::Serialize;
 use tasm_lib::prelude::Digest;
 
 /// How many blocks behind the tip a transaction's mutator set may be for the
 /// transaction to be judged against it. Policy, not consensus.
-///
-/// Memory grows with the depth: each block held keeps its inputs' index
-/// sets, under a kilobyte per input.
 pub const MAX_TX_SYNC_DEPTH: usize = 3;
 
+/// How many of the tip's ancestors the window holds at most, and thereby the
+/// number of blocks in the deepest reorganization it can undo.
+///
+/// Each ancestor takes up around 50 kB, and rarely more than 100 kB.
+pub const MAX_NUM_ANCESTORS: usize = 10;
+
+const _: () = assert!(MAX_TX_SYNC_DEPTH <= MAX_NUM_ANCESTORS);
+
 /// The index sets a block removed and the mutator set that resulted.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Entry {
     block_hash: Digest,
     mutator_set_hash: Digest,
@@ -37,12 +44,12 @@ struct Entry {
     removed: Option<Vec<AbsoluteIndexSet>>,
 }
 
-/// The mutator set at the tip and at up to [`MAX_TX_SYNC_DEPTH`] of its
+/// The mutator set at the tip and at up to [`MAX_NUM_ANCESTORS`] of its
 /// nearest ancestors, with the index sets removed between them.
 ///
 /// Cheap to clone: entries are shared, so a caller can take a snapshot and
 /// release the chain-state lock before verifying a proof.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecentMutatorSets {
     /// Oldest first, tip last. Never empty.
     entries: VecDeque<Arc<Entry>>,
@@ -103,7 +110,7 @@ impl RecentMutatorSets {
 
     fn push(&mut self, entry: Entry) {
         self.entries.push_back(Arc::new(entry));
-        while self.entries.len() > MAX_TX_SYNC_DEPTH + 1 {
+        while self.entries.len() > MAX_NUM_ANCESTORS + 1 {
             self.entries.pop_front();
         }
 
@@ -127,6 +134,13 @@ impl RecentMutatorSets {
         self.entries
             .back()
             .expect("Window must hold at least the tip")
+    }
+
+    /// Whether the block with the given hash is the last one in the window.
+    pub fn ends_with(&self, block_hash: Digest) -> bool {
+        self.entries
+            .back()
+            .is_some_and(|tip| tip.block_hash == block_hash)
     }
 
     pub fn tip_block_hash(&self) -> Digest {
@@ -159,8 +173,17 @@ impl RecentMutatorSets {
             .map(|position| self.entries.len() - 1 - position)
     }
 
-    pub fn contains(&self, mutator_set_hash: Digest) -> bool {
-        self.position(mutator_set_hash).is_some()
+    /// Whether a transaction built against the mutator set with the given hash
+    /// is at most [`MAX_TX_SYNC_DEPTH`] blocks behind the tip.
+    pub fn is_recent_enough_for_tx(&self, mutator_set_hash: Digest) -> bool {
+        self.depth_of(mutator_set_hash)
+            .is_some_and(|depth| depth <= MAX_TX_SYNC_DEPTH)
+    }
+
+    pub fn contains_block(&self, block_hash: Digest) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.block_hash == block_hash)
     }
 
     pub fn mutator_set(&self, mutator_set_hash: Digest) -> Option<&MutatorSetAccumulator> {
@@ -292,11 +315,6 @@ mod tests {
 
     use super::*;
 
-    const _: () = assert!(
-        MAX_TX_SYNC_DEPTH >= 1,
-        "these tests need at least one ancestor in the window"
-    );
-
     fn chain(network: Network, length: usize) -> Vec<Block> {
         let mut blocks = vec![Block::genesis(network)];
         for _ in 0..length {
@@ -317,15 +335,17 @@ mod tests {
         assert_eq!(genesis.hash(), window.tip_block_hash());
         assert_eq!(genesis_msh, window.tip_mutator_set_hash());
         assert_eq!(Some(0), window.depth_of(genesis_msh));
-        assert!(window.contains(genesis_msh));
-        assert!(!window.contains(Digest::default()));
+        assert!(window.is_recent_enough_for_tx(genesis_msh));
+        assert!(!window.is_recent_enough_for_tx(Digest::default()));
+        assert!(window.ends_with(genesis.hash()));
+        assert!(!window.ends_with(Digest::default()));
         assert_eq!(None, window.depth_of(Digest::default()));
     }
 
     #[test]
     fn window_keeps_at_most_max_depth_ancestors() {
         let network = Network::Main;
-        let blocks = chain(network, MAX_TX_SYNC_DEPTH + 3);
+        let blocks = chain(network, MAX_NUM_ANCESTORS + 3);
         let mut window = RecentMutatorSets::new(&blocks[0]);
         let msh = |block: &Block| block.mutator_set_accumulator_after().unwrap().hash();
 
@@ -333,15 +353,19 @@ mod tests {
             window.update(block);
             assert_eq!(block.hash(), window.tip_block_hash());
             assert_eq!(msh(block), window.tip_mutator_set_hash());
-            assert_eq!(i.min(MAX_TX_SYNC_DEPTH), window.num_ancestors());
+            assert_eq!(i.min(MAX_NUM_ANCESTORS), window.num_ancestors());
         }
 
-        // The last MAX_TX_SYNC_DEPTH + 1 blocks are held, at the right depths.
+        // The last MAX_NUM_ANCESTORS + 1 blocks are held, at the right depths.
         let tip_index = blocks.len() - 1;
         for (i, block) in blocks.iter().enumerate() {
-            let expected = (tip_index - i <= MAX_TX_SYNC_DEPTH).then_some(tip_index - i);
+            let expected = (tip_index - i <= MAX_NUM_ANCESTORS).then_some(tip_index - i);
             assert_eq!(expected, window.depth_of(msh(block)), "block {i}");
-            assert_eq!(expected.is_some(), window.contains(msh(block)));
+            assert_eq!(
+                tip_index - i <= MAX_TX_SYNC_DEPTH,
+                window.is_recent_enough_for_tx(msh(block))
+            );
+            assert_eq!(expected.is_some(), window.contains_block(block.hash()));
             assert_eq!(expected.is_some(), window.mutator_set(msh(block)).is_some());
             assert_eq!(
                 expected.is_some(),
@@ -353,7 +377,7 @@ mod tests {
     #[test]
     fn reorganization_keeps_the_blocks_up_to_the_new_tips_parent() {
         let network = Network::Main;
-        let blocks = chain(network, MAX_TX_SYNC_DEPTH);
+        let blocks = chain(network, MAX_NUM_ANCESTORS);
         let msh = |block: &Block| block.mutator_set_accumulator_after().unwrap().hash();
 
         // A child of every held block. All but the last abandon blocks.
@@ -367,12 +391,12 @@ mod tests {
 
             assert_eq!(fork.hash(), window.tip_block_hash());
             assert_eq!(
-                std::cmp::min(i + 1, MAX_TX_SYNC_DEPTH),
+                std::cmp::min(i + 1, MAX_NUM_ANCESTORS),
                 window.num_ancestors()
             );
             for (j, block) in blocks.iter().enumerate() {
                 let depth = (j <= i).then(|| i + 1 - j);
-                let expected = depth.filter(|depth| *depth <= MAX_TX_SYNC_DEPTH);
+                let expected = depth.filter(|depth| *depth <= MAX_NUM_ANCESTORS);
                 assert_eq!(
                     expected,
                     window.depth_of(msh(block)),
@@ -387,7 +411,7 @@ mod tests {
     #[test]
     fn tip_on_a_parent_not_held_reduces_the_window_to_the_new_tip() {
         let network = Network::Main;
-        let blocks = chain(network, MAX_TX_SYNC_DEPTH + 2);
+        let blocks = chain(network, MAX_NUM_ANCESTORS + 2);
         let mut window = RecentMutatorSets::new(&blocks[0]);
         for block in &blocks[1..] {
             window.update(block);
@@ -399,9 +423,38 @@ mod tests {
 
         assert_eq!(0, window.num_ancestors());
         assert_eq!(fork.hash(), window.tip_block_hash());
-        let old_tip = blocks.last().unwrap();
-        let old_tip_msh = old_tip.mutator_set_accumulator_after().unwrap().hash();
-        assert!(!window.contains(old_tip_msh));
+        assert!(!window.contains_block(blocks.last().unwrap().hash()));
+    }
+
+    #[test]
+    fn encoded_window_holds_the_same_after_decoding() {
+        let network = Network::Main;
+        let blocks = chain(network, MAX_NUM_ANCESTORS);
+        let mut window = RecentMutatorSets::new(&blocks[0]);
+        for block in &blocks[1..] {
+            window.update(block);
+        }
+
+        let encoded = bincode::serialize(&window).unwrap();
+        let decoded: RecentMutatorSets = bincode::deserialize(&encoded).unwrap();
+        assert_eq!(window.num_ancestors(), decoded.num_ancestors());
+        for block in &blocks {
+            let hash = block.hash();
+            assert_eq!(window.ends_with(hash), decoded.ends_with(hash));
+            assert_eq!(window.changes_after(hash), decoded.changes_after(hash));
+            assert_eq!(
+                window.mutator_set_by_block_digest(hash),
+                decoded.mutator_set_by_block_digest(hash)
+            );
+        }
+    }
+
+    #[test]
+    fn decoded_window_without_entries_does_not_end_with_any_block() {
+        let no_entries: VecDeque<Arc<Entry>> = VecDeque::new();
+        let encoded = bincode::serialize(&no_entries).unwrap();
+        let decoded: RecentMutatorSets = bincode::deserialize(&encoded).unwrap();
+        assert!(!decoded.ends_with(Digest::default()));
     }
 
     #[test]
@@ -412,7 +465,7 @@ mod tests {
         window.update(&blocks[1]);
         window.update(&blocks[2]);
         window.update(&blocks[2]);
-        assert_eq!(2.min(MAX_TX_SYNC_DEPTH), window.num_ancestors());
+        assert_eq!(2.min(MAX_NUM_ANCESTORS), window.num_ancestors());
         assert_eq!(blocks[2].hash(), window.tip_block_hash());
     }
 
@@ -503,7 +556,7 @@ mod tests {
                 .map(|i| AdditionRecord::new(Digest::new([(seed * 1000 + i).into(); 5])))
                 .collect::<Vec<_>>()
         };
-        let depth = MAX_TX_SYNC_DEPTH as u64;
+        let depth = MAX_NUM_ANCESTORS as u64;
         // The spent record must be synced to the state it is applied to.
         let mut spent = records[3].clone();
         let mut synced_to = window.tip_mutator_set().clone();
@@ -515,7 +568,7 @@ mod tests {
             window.push_update(update);
         }
         window.push_update(MutatorSetUpdate::new(vec![spent], additions(depth, 17)));
-        assert_eq!(Some(MAX_TX_SYNC_DEPTH), window.depth_of(old_msh));
+        assert_eq!(Some(MAX_NUM_ANCESTORS), window.depth_of(old_msh));
 
         assert_eq!(
             Err(CatchUpError::SpentSince(3)),

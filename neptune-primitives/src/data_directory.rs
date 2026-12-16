@@ -228,6 +228,12 @@ impl DataDirectory {
         self.database_dir_path().join("tip.bin")
     }
 
+    /// Where the mutator sets after the tip and its nearest ancestors are kept
+    /// while the node is not running.
+    pub fn recent_mutator_sets_file_path(&self) -> PathBuf {
+        self.database_dir_path().join("recent_mutator_sets.bin")
+    }
+
     ///////////////////////////////////////////////////////////////////////////
     ///
     /// The archival block MMR database directory path

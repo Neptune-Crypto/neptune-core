@@ -92,14 +92,14 @@ pub(super) mod tests {
     #[apply(shared_tokio_runtime)]
     async fn recent_mutator_sets_roll_archival_mutator_set_back_without_stored_blocks() {
         use neptune_mempool::recent_mutator_sets::RecentMutatorSets;
-        use neptune_mempool::recent_mutator_sets::MAX_TX_SYNC_DEPTH;
+        use neptune_mempool::recent_mutator_sets::MAX_NUM_ANCESTORS;
         use neptune_wallet::mock_block::block_with_num_puts;
 
         let network = Network::Main;
         let cli_args = Args::default_with_network(network);
         let genesis = Block::genesis(network);
         let mut chain = vec![genesis.clone()];
-        for _ in 0..MAX_TX_SYNC_DEPTH {
+        for _ in 0..MAX_NUM_ANCESTORS {
             chain.push(block_with_num_puts(network, chain.last().unwrap(), 2, 3));
         }
 
@@ -121,7 +121,7 @@ pub(super) mod tests {
 
             let fork = block_with_num_puts(network, parent, 2, 3);
             let abandoned = window.changes_after(parent.hash()).unwrap();
-            assert_eq!(MAX_TX_SYNC_DEPTH - i, abandoned.len());
+            assert_eq!(MAX_NUM_ANCESTORS - i, abandoned.len());
             archival_state
                 .update_mutator_set_without_stored_blocks(&fork, &abandoned)
                 .await

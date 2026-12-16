@@ -1004,7 +1004,10 @@ impl GlobalState {
 
         let net = NetworkingState::new();
 
-        let light_state: LightState = LightState::new(latest_block, cli.network);
+        let mut light_state: LightState = LightState::new(latest_block, cli.network);
+        light_state
+            .restore_recent_mutator_sets(&data_directory.recent_mutator_sets_file_path())
+            .await;
         let chain = BlockchainArchivalState {
             light_state,
             archival_state,
@@ -1860,6 +1863,28 @@ impl GlobalState {
     pub fn incoming_block_is_more_canonical(&self, incoming_block: &Block) -> bool {
         let winner = Block::fork_choice_rule(self.chain.tip(), incoming_block);
         winner.hash() != self.chain.tip().hash()
+    }
+
+    /// Whether the block is already stored or, on a light node, whether it is
+    /// one of the recent tips.
+    pub(crate) async fn is_known_block(&self, block_hash: Digest) -> bool {
+        match self.cli.node_type {
+            NodeType::Archival => {
+                self.chain
+                    .archival_state()
+                    .block_is_stored(block_hash)
+                    .await
+            }
+            NodeType::Light => self.chain.recent_mutator_sets().contains_block(block_hash),
+        }
+    }
+
+    /// Whether a light node can make the block its tip, which takes that its
+    /// parent is one of the recent tips. Always true for archival nodes.
+    pub(crate) fn can_connect(&self, block: &Block) -> bool {
+        let parent = block.header().prev_block_digest;
+        self.cli.node_type == NodeType::Archival
+            || self.chain.recent_mutator_sets().contains_block(parent)
     }
 
     /// Retrieve block height of last change to wallet balance.
@@ -2993,6 +3018,16 @@ impl GlobalState {
         // flush wallet databases
         self.wallet_state.wallet_db.persist().await;
         Ok(())
+    }
+
+    /// Store the mutator sets after the tip and its nearest ancestors, for use
+    /// when the node is started again.
+    pub(crate) async fn store_recent_mutator_sets(&self) -> Result<()> {
+        let data_dir = self.chain.archival_state().data_dir();
+        self.chain
+            .light_state()
+            .store_recent_mutator_sets(&data_dir.recent_mutator_sets_file_path())
+            .await
     }
 
     pub async fn flush_databases(&mut self) -> Result<()> {
@@ -4892,6 +4927,7 @@ mod tests {
 
     mod without_block_history {
         use neptune_archive::archival_state::ArchivalState;
+        use neptune_mempool::recent_mutator_sets::MAX_NUM_ANCESTORS;
         use neptune_primitives::data_directory::DataDirectory;
         use neptune_wallet::mock_block::block_with_num_puts;
 
@@ -5118,10 +5154,10 @@ mod tests {
 
         #[apply(shared_tokio_runtime)]
         async fn reorganizations_among_recent_tips_are_followed() {
-            // The node adopts block 1 and follows the chain to block 4. Then
-            // forks replace the last one, two and three blocks.
-            let chain = chain(4);
-            for fork_parent in 1..=3 {
+            // The node adopts block 1 and follows the chain. Then forks replace
+            // any number of the last blocks, up to the limit.
+            let chain = chain(1 + MAX_NUM_ANCESTORS);
+            for fork_parent in 1..=MAX_NUM_ANCESTORS {
                 let (mut node, data_dir) = adopter_of(&chain[..=1]).await;
                 for block in &chain[2..] {
                     node.set_new_tip(block.clone()).await.unwrap();
@@ -5140,6 +5176,57 @@ mod tests {
         }
 
         #[apply(shared_tokio_runtime)]
+        async fn reorganizations_are_followed_after_restart() {
+            let chain = chain(1 + MAX_NUM_ANCESTORS);
+            for fork_parent in 1..=MAX_NUM_ANCESTORS {
+                let data_dir = {
+                    let (mut node, data_dir) = adopter_of(&chain[..=1]).await;
+                    for block in &chain[2..] {
+                        node.set_new_tip(block.clone()).await.unwrap();
+                    }
+                    node.flush_databases().await.unwrap();
+                    node.store_recent_mutator_sets().await.unwrap();
+                    data_dir
+                };
+
+                let mut restarted = node_on(&data_dir).await;
+                let fork = block_with_num_puts(NETWORK, &chain[fork_parent], 2, 3);
+                assert!(restarted.can_connect(&fork));
+                restarted.set_new_tip(fork.clone()).await.unwrap();
+                assert_tip_without_block_history(&restarted, &fork).await;
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn stored_recent_mutator_sets_are_only_used_if_they_end_with_the_tip() {
+            let chain = chain(3);
+            let on_parent = block_with_num_puts(NETWORK, &chain[2], 2, 3);
+            for content in ["of tip", "of parent", "undecodable", "missing"] {
+                let data_dir = {
+                    let (mut node, data_dir) = adopter_of(&chain[..=1]).await;
+                    node.set_new_tip(chain[2].clone()).await.unwrap();
+                    if content == "of parent" {
+                        node.store_recent_mutator_sets().await.unwrap();
+                    }
+                    node.set_new_tip(chain[3].clone()).await.unwrap();
+                    if content == "of tip" {
+                        node.store_recent_mutator_sets().await.unwrap();
+                    }
+                    if content == "undecodable" {
+                        let path = data_dir.recent_mutator_sets_file_path();
+                        std::fs::write(path, [1, 2, 3]).unwrap();
+                    }
+                    node.flush_databases().await.unwrap();
+                    data_dir
+                };
+
+                let restarted = node_on(&data_dir).await;
+                assert_tip_without_block_history(&restarted, &chain[3]).await;
+                assert_eq!(content == "of tip", restarted.can_connect(&on_parent));
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
         async fn tip_whose_parent_is_not_a_recent_tip_is_refused_and_changes_nothing() {
             let chain = chain(3);
             let (mut node, data_dir) = adopter_of(&chain).await;
@@ -5148,6 +5235,7 @@ mod tests {
             let sibling = block_with_num_puts(NETWORK, &chain[2], 2, 3);
             let unrelated = block_with_num_puts(NETWORK, &sibling, 2, 3);
             for refused in [sibling, unrelated, chain[0].clone()] {
+                assert!(!node.can_connect(&refused));
                 assert!(node.set_new_tip(refused).await.is_err());
                 assert_tip_without_block_history(&node, &chain[3]).await;
                 assert_eq!(Some(chain[3].hash()), stored_tip(&data_dir).await);

@@ -1,8 +1,12 @@
+use std::path::Path;
+
+use anyhow::Result;
 use neptune_consensus::block::Block;
 use neptune_mempool::recent_mutator_sets::RecentMutatorSets;
 use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
 use neptune_primitives::network::Network;
 use neptune_primitives::timestamp::Timestamp;
+use tracing::warn;
 
 /// LightState represents the latest accepted block,
 /// along with bookkeeping information about it
@@ -45,6 +49,27 @@ impl LightState {
 
     pub(super) fn recent_mutator_sets(&self) -> &RecentMutatorSets {
         &self.recent_mutator_sets
+    }
+
+    /// Write the recent mutator sets to the file, in place of its content.
+    pub(super) async fn store_recent_mutator_sets(&self, path: &Path) -> Result<()> {
+        let encoded = bincode::serialize(&self.recent_mutator_sets)?;
+        tokio::fs::write(path, encoded).await?;
+
+        Ok(())
+    }
+
+    /// Read the recent mutator sets from the file, if it holds those that end
+    /// with the tip. Otherwise change nothing.
+    pub(super) async fn restore_recent_mutator_sets(&mut self, path: &Path) {
+        let Ok(encoded) = tokio::fs::read(path).await else {
+            return;
+        };
+        match bincode::deserialize::<RecentMutatorSets>(&encoded) {
+            Ok(stored) if stored.ends_with(self.tip.hash()) => self.recent_mutator_sets = stored,
+            Ok(_) => (),
+            Err(error) => warn!("Stored recent mutator sets do not decode: {error}"),
+        }
     }
 
     /// A reference to the most canonical block seen on the network.

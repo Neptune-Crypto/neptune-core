@@ -196,7 +196,10 @@ pub async fn admissible(
 
     let synced_to_tip = kernel.mutator_set_hash == tip_mutator_set_hash;
 
-    let Some(judged_against) = recent_mutator_sets.mutator_set(kernel.mutator_set_hash) else {
+    let Some(judged_against) = recent_mutator_sets
+        .mutator_set(kernel.mutator_set_hash)
+        .filter(|_| recent_mutator_sets.is_recent_enough_for_tx(kernel.mutator_set_hash))
+    else {
         return Err(TxAdmissionError::NotSynced);
     };
 
@@ -654,7 +657,7 @@ mod tests {
             admission(&at_tip, &recent).await
         );
 
-        // Addition-only blocks land, as many as the window holds.
+        // Addition-only blocks land, as many as a transaction may be behind.
         let base = recent.clone();
         for seed in 0..MAX_TX_SYNC_DEPTH as u64 {
             land(
@@ -704,18 +707,18 @@ mod tests {
             admission(&empty, &recent).await
         );
 
-        // One more block pushes the ancestor out of the window.
+        // One more block makes the ancestor too old, although it is held.
         land(
             &mut recent,
             &mut synced_to,
             &mut at_the_tip,
             MutatorSetUpdate::new(vec![], additions(100, 1)),
         );
-        assert_eq!(None, recent.depth_of(ancestor_hash));
-        let evicted = spending(at_the_tip.clone(), ancestor_hash, now);
+        assert_eq!(Some(MAX_TX_SYNC_DEPTH + 1), recent.depth_of(ancestor_hash));
+        let too_old = spending(at_the_tip.clone(), ancestor_hash, now);
         assert_eq!(
             Err(TxAdmissionError::NotSynced),
-            admission(&evicted, &recent).await
+            admission(&too_old, &recent).await
         );
 
         // A block spends one of the transaction's inputs, making the
