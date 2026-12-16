@@ -13,6 +13,7 @@ use tasm_lib::twenty_first::prelude::MmrMembershipProof;
 use tasm_lib::twenty_first::util_types::mmr::mmr_accumulator::MmrAccumulator;
 
 use crate::application::loops::sync_loop::sync_progress::SyncProgress;
+use crate::state::light_state_catch_up::LightStateCatchUp;
 use crate::state::sync_status::SyncStatus;
 use crate::state::tip_search::TipSearch;
 
@@ -113,6 +114,10 @@ pub struct NetworkingState {
     /// p2p protocol. Only the main task may update this value.
     pub(crate) tip_search: Option<TipSearch>,
 
+    /// Only set on light nodes, while the node downloads the blocks between
+    /// its tip and that of a peer. Only the main task may update this value.
+    pub(crate) light_state_catch_up: Option<LightStateCatchUp>,
+
     /// Tracks status of sync process: whether it is active, or how far it has
     /// progressed. This value may be updated by the main task or by peers.
     pub sync_status: SyncStatus,
@@ -134,6 +139,7 @@ impl NetworkingState {
         Self {
             sync_anchor: None,
             tip_search: None,
+            light_state_catch_up: None,
             sync_status: SyncStatus::Unknown,
             instance_id: rng().random(),
             own_peer_id: PeerId::random(),

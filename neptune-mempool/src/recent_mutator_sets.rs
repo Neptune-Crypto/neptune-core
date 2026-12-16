@@ -180,6 +180,15 @@ impl RecentMutatorSets {
             .is_some_and(|depth| depth <= MAX_TX_SYNC_DEPTH)
     }
 
+    /// The hashes of the blocks stored here, the tip's first.
+    pub fn block_hashes(&self) -> Vec<Digest> {
+        self.entries
+            .iter()
+            .rev()
+            .map(|entry| entry.block_hash)
+            .collect()
+    }
+
     pub fn contains_block(&self, block_hash: Digest) -> bool {
         self.entries
             .iter()

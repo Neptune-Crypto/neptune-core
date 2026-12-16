@@ -30,10 +30,12 @@ use neptune_mempool::upgrade_priority::UpgradePriority;
 use neptune_p2p::peer::handshake_data::HandshakeData;
 use neptune_p2p::peer::link_tx_notification::LinkTxNotification;
 use neptune_p2p::peer::transaction_notification::TransactionNotification;
+use neptune_p2p::peer::BlockRequestBatch;
 use neptune_primitives::timestamp::Timestamp;
 use proof_upgrader::get_upgrade_task_from_mempool;
 use proof_upgrader::UpgradeJob;
 use tasm_lib::prelude::Digest;
+use tasm_lib::twenty_first::prelude::Mmr;
 use tokio::net::TcpListener;
 use tokio::select;
 use tokio::signal;
@@ -68,6 +70,7 @@ use crate::application::network::channel::NetworkActorCommand;
 use crate::application::network::channel::NetworkEvent;
 use crate::macros::fn_name;
 use crate::macros::log_slow_scope;
+use crate::state::light_state_catch_up::LightStateCatchUp;
 use crate::state::mining::block_proposal::BlockProposal;
 use crate::state::networking_state::SyncAnchor;
 use crate::state::sync_status::SyncStatus;
@@ -704,8 +707,12 @@ impl MainLoopHandler {
                         );
                     }
 
-                    // Update status.
-                    global_state_mut.net.sync_status = SyncStatus::Synced;
+                    // Update status, unless more blocks must be downloaded.
+                    let last_height = last_block.header().height;
+                    let catch_up = global_state_mut.net.light_state_catch_up.as_ref();
+                    if catch_up.is_none_or(|catch_up| catch_up.target_height() <= last_height) {
+                        global_state_mut.net.sync_status = SyncStatus::Synced;
+                    }
 
                     // Ask miner to stop work until state update is completed
                     self.main_to_miner_tx.send(MainToMiner::WaitForContinue);
@@ -769,7 +776,8 @@ impl MainLoopHandler {
                     )
                 };
 
-                if consolidate {
+                let is_catching_up = self.continue_catching_up().await;
+                if consolidate && !is_catching_up {
                     let timestamp = Timestamp::now();
                     let mut tx_initiator = self.global_state_lock().api_mut().tx_initiator();
                     tokio::task::spawn(async move {
@@ -887,6 +895,13 @@ impl MainLoopHandler {
                     sync_loop.send_remove_peer(peer_id).await;
                 }
                 self.restart_tip_search_after_loss_of(peer_id).await;
+                if self.stop_catching_up_with(peer_id).await {
+                    // Learn which other peers are ahead.
+                    self.main_to_peer_broadcast(MainToPeerTask::RequestBlockNotification);
+                }
+            }
+            PeerTaskToMain::BlockBatchUnavailable(peer_id) => {
+                self.stop_catching_up_with(peer_id).await;
             }
             PeerTaskToMain::ArchivalMutatorSetRefused(peer_id) => {
                 self.restart_tip_search_after_loss_of(peer_id).await;
@@ -1103,6 +1118,9 @@ impl MainLoopHandler {
                 }
             }
             PeerTaskToMain::TipCandidate(peer_id, candidate) => {
+                self.maybe_start_catching_up(peer_id, &candidate.block)
+                    .await;
+
                 let (target_peer, block_hash, block_height, msa_after) = {
                     let mut state = self.global_state_lock.lock_guard_mut().await;
                     let chosen = state
@@ -1160,6 +1178,96 @@ impl MainLoopHandler {
         }
 
         Ok(())
+    }
+
+    /// Start downloading the blocks between the own tip and the peer's, if this
+    /// is a light node that is far behind. The peer's tip must be valid.
+    async fn maybe_start_catching_up(&mut self, peer: PeerId, peer_tip: &Block) {
+        let now = Timestamp::now();
+        {
+            let mut state = self.global_state_lock.lock_guard_mut().await;
+            let header = peer_tip.header();
+            if !state.should_catch_up_with(header.height, header.cumulative_proof_of_work, now) {
+                return;
+            }
+
+            info!(
+                "Catching up with peer {peer}, from block {} to {}",
+                state.chain.tip_height(),
+                header.height
+            );
+            let mut anchor = peer_tip.body().block_mmr_accumulator.clone();
+            anchor.append(peer_tip.hash());
+            state.net.light_state_catch_up = Some(LightStateCatchUp {
+                peer,
+                anchor,
+                requested_at: now,
+            });
+            state.net.sync_status = SyncStatus::Unknown;
+        }
+
+        self.continue_catching_up().await;
+    }
+
+    /// Request the next blocks if the node is catching up with a peer, or stop
+    /// catching up if the peer's tip is reached.
+    ///
+    /// Returns whether blocks were requested.
+    async fn continue_catching_up(&mut self) -> bool {
+        let next = {
+            let mut state = self.global_state_lock.lock_guard_mut().await;
+            let own_height = state.chain.tip_height();
+            let known_blocks = state.chain.recent_mutator_sets().block_hashes();
+            let Some(catch_up) = state.net.light_state_catch_up.as_mut() else {
+                return false;
+            };
+
+            let num_missing = catch_up.target_height() - own_height;
+            if num_missing <= 0 {
+                info!("Caught up with peer {}", catch_up.peer);
+                state.net.light_state_catch_up = None;
+                None
+            } else {
+                // The peer refuses to send blocks that the anchor does not
+                // contain.
+                catch_up.requested_at = Timestamp::now();
+                let request = BlockRequestBatch {
+                    known_blocks,
+                    max_response_len: usize::try_from(num_missing).unwrap_or(usize::MAX),
+                    anchor: catch_up.anchor.clone(),
+                };
+                Some((catch_up.peer, request))
+            }
+        };
+
+        let Some((target_peer, request)) = next else {
+            // Get the blocks that were found in the meantime.
+            self.main_to_peer_broadcast(MainToPeerTask::RequestBlockNotification);
+            return false;
+        };
+
+        self.main_to_peer_broadcast(MainToPeerTask::RequestBlockBatch {
+            target_peer,
+            request,
+        });
+
+        true
+    }
+
+    /// Stop catching up if it is with the given peer. Returns whether it was.
+    async fn stop_catching_up_with(&mut self, peer: PeerId) -> bool {
+        let mut state = self.global_state_lock.lock_guard_mut().await;
+        let is_with_peer = state
+            .net
+            .light_state_catch_up
+            .as_ref()
+            .is_some_and(|catch_up| catch_up.peer == peer);
+        if is_with_peer {
+            warn!("Peer {peer} no longer provides the blocks needed to catch up.");
+            state.net.light_state_catch_up = None;
+        }
+
+        is_with_peer
     }
 
     /// Restart the search for a tip, if there is one and its best candidate is
@@ -2438,6 +2546,7 @@ mod tests {
 
     use super::*;
     use crate::application::config::cli_args;
+    use crate::application::config::node_type::NodeType;
     use crate::tests::shared::blocks::block_with_outputs;
     use crate::tests::shared::blocks::invalid_empty_block1_with_guesser_fraction;
     use crate::tests::shared::globalstate::get_dummy_peer_incoming;
@@ -3372,8 +3481,6 @@ mod tests {
 
     #[apply(shared_tokio_runtime)]
     async fn light_node_ignores_blocks_that_do_not_connect_to_its_recent_tips() {
-        use crate::application::config::node_type::NodeType;
-
         let network = Network::Main;
         let cli = cli_args::Args {
             node_type: NodeType::Light,
@@ -3437,7 +3544,6 @@ mod tests {
         use neptune_wallet::mock_block::block_with_num_puts;
         use num_traits::Zero;
 
-        use crate::application::config::node_type::NodeType;
         use crate::state::tip_search::TipCandidate;
         use crate::state::tip_search::TipSearch;
 
@@ -3548,6 +3654,200 @@ mod tests {
             main_to_peer_rx.try_recv(),
             Ok(MainToPeerTask::RequestBlockNotification)
         ));
+    }
+
+    /// A tip candidate of the given height, not connected to any known block.
+    fn candidate_of_height(height: u64) -> Box<crate::state::tip_search::TipCandidate> {
+        use neptune_consensus::block::test_helpers::block_mmra_with_num_leafs;
+        use neptune_primitives::difficulty_control::ProofOfWork;
+        use num_traits::Zero;
+
+        let genesis = Block::genesis(Network::Main);
+        let mut block = invalid_empty_block(&genesis, Network::Main);
+        block.kernel_mut().header.height = height.into();
+        block.kernel_mut().body.block_mmr_accumulator = block_mmra_with_num_leafs(height, vec![]);
+        Box::new(crate::state::tip_search::TipCandidate {
+            block,
+            parent_accumulator: genesis.mutator_set_accumulator_after().unwrap(),
+            work_since_activation: ProofOfWork::zero(),
+        })
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn only_a_light_node_far_behind_starts_to_catch_up() {
+        let network = Network::Main;
+        let threshold = 100;
+        for (node_type, height, is_started) in [
+            (NodeType::Light, threshold + 1, true),
+            (NodeType::Light, threshold, false),
+            (NodeType::Archival, threshold + 1, false),
+        ] {
+            let cli = cli_args::Args {
+                node_type,
+                sync_mode_threshold: threshold as usize,
+                ..cli_args::Args::default_with_network(network)
+            };
+            let TestSetup {
+                mut main_loop_handler,
+                mut main_to_peer_rx,
+                ..
+            } = setup(0, 0, cli).await;
+            let mut main_loop_state = main_loop_handler.mutable();
+            main_loop_handler
+                .global_state_lock
+                .lock_guard_mut()
+                .await
+                .net
+                .sync_status = SyncStatus::Synced;
+            let candidate = candidate_of_height(height);
+            let mut expected_anchor = candidate.block.body().block_mmr_accumulator.clone();
+            expected_anchor.append(candidate.block.hash());
+            let peer = PeerId::random();
+            main_loop_handler
+                .handle_peer_task_message(
+                    PeerTaskToMain::TipCandidate(peer, candidate),
+                    &mut main_loop_state,
+                )
+                .await
+                .unwrap();
+
+            let sent = main_to_peer_rx.try_recv();
+            assert_eq!(is_started, sent.is_ok());
+            let state = main_loop_handler.global_state_lock.lock_guard().await;
+            let is_synced = state.net.sync_status == SyncStatus::Synced;
+            assert_ne!(is_started, is_synced);
+            if let Ok(sent) = sent {
+                let MainToPeerTask::RequestBlockBatch {
+                    target_peer,
+                    request,
+                } = sent
+                else {
+                    panic!("Expected a request for blocks");
+                };
+                assert_eq!(peer, target_peer);
+                assert_eq!(vec![Block::genesis(network).hash()], request.known_blocks);
+                assert_eq!(height as usize, request.max_response_len);
+                assert_eq!(expected_anchor, request.anchor);
+            }
+        }
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn node_catches_up_with_one_peer_until_it_stalls_or_is_lost() {
+        let cli = cli_args::Args {
+            node_type: NodeType::Light,
+            ..cli_args::Args::default_with_network(Network::Main)
+        };
+        let [first_peer, second_peer] = [(); 2].map(|()| PeerId::random());
+        let peer_after = async |stalls: bool, message: Option<PeerTaskToMain>| {
+            let mut main_loop_handler = setup(0, 0, cli.clone()).await.main_loop_handler;
+            let mut main_loop_state = main_loop_handler.mutable();
+            let offer = |peer| PeerTaskToMain::TipCandidate(peer, candidate_of_height(200));
+            main_loop_handler
+                .handle_peer_task_message(offer(first_peer), &mut main_loop_state)
+                .await
+                .unwrap();
+            if stalls {
+                let mut state = main_loop_handler.global_state_lock.lock_guard_mut().await;
+                state
+                    .net
+                    .light_state_catch_up
+                    .as_mut()
+                    .unwrap()
+                    .requested_at = Timestamp::now() - Timestamp::hours(1);
+            }
+            if let Some(message) = message {
+                main_loop_handler
+                    .handle_peer_task_message(message, &mut main_loop_state)
+                    .await
+                    .unwrap();
+            }
+            main_loop_handler
+                .handle_peer_task_message(offer(second_peer), &mut main_loop_state)
+                .await
+                .unwrap();
+            let state = main_loop_handler.global_state_lock.lock_guard().await;
+            state.net.light_state_catch_up.as_ref().unwrap().peer
+        };
+
+        let dropped = PeerTaskToMain::DroppedPeer;
+        let unavailable = PeerTaskToMain::BlockBatchUnavailable;
+        for (stalls, message, expected) in [
+            (false, None, first_peer),
+            (true, None, second_peer),
+            (false, Some(dropped(first_peer)), second_peer),
+            (false, Some(dropped(second_peer)), first_peer),
+            (false, Some(unavailable(first_peer)), second_peer),
+            (false, Some(unavailable(second_peer)), first_peer),
+        ] {
+            assert_eq!(expected, peer_after(stalls, message).await);
+        }
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn blocks_are_requested_until_the_tip_of_the_peer_is_reached() {
+        use neptune_consensus::block::test_helpers::block_mmra_with_num_leafs;
+        use neptune_wallet::mock_block::block_with_num_puts;
+
+        let network = Network::Main;
+        let cli = cli_args::Args {
+            node_type: NodeType::Light,
+            ..cli_args::Args::default_with_network(network)
+        };
+        let TestSetup {
+            mut main_loop_handler,
+            mut main_to_peer_rx,
+            ..
+        } = setup(0, 0, cli).await;
+        let mut main_loop_state = main_loop_handler.mutable();
+        let genesis = Block::genesis(network);
+        let block1 = block_with_num_puts(network, &genesis, 2, 3);
+        let block2 = block_with_num_puts(network, &block1, 2, 3);
+        let anchor = block_mmra_with_num_leafs(3, vec![]);
+        main_loop_handler
+            .global_state_lock
+            .lock_guard_mut()
+            .await
+            .net
+            .light_state_catch_up = Some(LightStateCatchUp {
+            peer: PeerId::random(),
+            anchor,
+            requested_at: Timestamp::now(),
+        });
+
+        let mut requests_after = async |block: &Block| {
+            main_loop_handler
+                .handle_peer_task_message(
+                    PeerTaskToMain::NewBlocks(vec![block.clone()]),
+                    &mut main_loop_state,
+                )
+                .await
+                .unwrap();
+            let state = main_loop_handler.global_state_lock.lock_guard().await;
+            assert_eq!(block.hash(), state.chain.tip_hash());
+            let is_catching_up = state.net.light_state_catch_up.is_some();
+            let is_synced = state.net.sync_status == SyncStatus::Synced;
+            assert_ne!(is_catching_up, is_synced);
+            let sent = std::iter::from_fn(|| main_to_peer_rx.try_recv().ok())
+                .filter(|sent| !matches!(sent, MainToPeerTask::Block(_)))
+                .collect_vec();
+            (sent, is_catching_up)
+        };
+
+        let (sent, is_catching_up) = requests_after(&block1).await;
+        let [MainToPeerTask::RequestBlockBatch { request, .. }] = sent.as_slice() else {
+            panic!("Expected a request for blocks");
+        };
+        assert_eq!(vec![block1.hash(), genesis.hash()], request.known_blocks);
+        assert_eq!(1, request.max_response_len);
+        assert!(is_catching_up);
+
+        let (sent_last, is_still_catching_up) = requests_after(&block2).await;
+        assert!(matches!(
+            sent_last.as_slice(),
+            [MainToPeerTask::RequestBlockNotification]
+        ));
+        assert!(!is_still_catching_up);
     }
 
     #[apply(shared_tokio_runtime)]

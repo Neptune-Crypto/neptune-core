@@ -469,9 +469,14 @@ pub(crate) async fn close_peer_connected_callback(
     // Whatever was requested from this peer will not arrive anymore.
     global_state_lock.pending_requests().forget_peer(peer_id);
 
-    // If syncing or searching for a tip, tell main loop about dropped peer.
+    // If syncing, searching for a tip, or catching up, tell main loop about
+    // dropped peer.
     let may_serve_critical_blocks = global_state_lock
-        .lock(|s| s.net.sync_anchor.is_some() || s.net.tip_search.is_some())
+        .lock(|s| {
+            s.net.sync_anchor.is_some()
+                || s.net.tip_search.is_some()
+                || s.net.light_state_catch_up.is_some()
+        })
         .await;
     if may_serve_critical_blocks {
         to_main_tx

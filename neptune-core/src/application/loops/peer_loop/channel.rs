@@ -8,6 +8,7 @@ use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
 use neptune_p2p::block_proposal_notification::BlockProposalNotification;
 use neptune_p2p::peer::link_tx_notification::LinkTxNotification;
 use neptune_p2p::peer::transaction_notification::TransactionNotification;
+use neptune_p2p::peer::BlockRequestBatch;
 use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::difficulty_control::ProofOfWork;
 use tasm_lib::triton_vm::prelude::Digest;
@@ -37,6 +38,13 @@ pub(crate) enum MainToPeerTask {
 
     /// Ask all peers for their tips, to choose one to start from.
     RequestTip,
+
+    /// Ask one peer for the blocks after the first known block that is
+    /// canonical to the peer.
+    RequestBlockBatch {
+        target_peer: PeerId,
+        request: BlockRequestBatch,
+    },
 
     /// sanction a peer for failing to respond to sync request
     PeerSynchronizationTimeout(PeerId),
@@ -91,6 +99,7 @@ impl MainToPeerTask {
             MainToPeerTask::BlockProposalNotification(_) => "block proposal notification",
             MainToPeerTask::RequestBlockNotification => "request for block notification",
             MainToPeerTask::RequestTip => "request for tip",
+            MainToPeerTask::RequestBlockBatch { .. } => "request for block batch",
             MainToPeerTask::SyncCoverage { .. } => "sync coverage",
             MainToPeerTask::SyncBlock { .. } => "sync block",
             MainToPeerTask::UnableToServeValidatedBlock { .. } => "unable to serve validated block",
@@ -113,6 +122,7 @@ impl MainToPeerTask {
             MainToPeerTask::DisconnectAll() => false,
             MainToPeerTask::RequestBlockNotification => false,
             MainToPeerTask::RequestTip => true,
+            MainToPeerTask::RequestBlockBatch { .. } => true,
             MainToPeerTask::SyncCoverage { .. } => true,
             MainToPeerTask::SyncBlock { .. } => true,
             MainToPeerTask::UnableToServeValidatedBlock { .. } => true,
@@ -171,6 +181,10 @@ pub(crate) enum PeerTaskToMain {
     /// The peer refused to send the archival mutator set as of its tip,
     /// because its tip has changed.
     ArchivalMutatorSetRefused(PeerId),
+
+    /// The peer can not provide the blocks that this node requested to catch
+    /// up.
+    BlockBatchUnavailable(PeerId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -203,6 +217,7 @@ impl PeerTaskToMain {
             PeerTaskToMain::TipCandidate(..) => "tip candidate",
             PeerTaskToMain::ArchivalMutatorSet(_) => "archival mutator set",
             PeerTaskToMain::ArchivalMutatorSetRefused(_) => "archival mutator set refused",
+            PeerTaskToMain::BlockBatchUnavailable(_) => "block batch unavailable",
         }
         .to_string()
     }

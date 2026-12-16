@@ -2,6 +2,7 @@ pub mod block_selector;
 pub mod blockchain_state;
 pub mod claim_error;
 pub mod light_state;
+pub(crate) mod light_state_catch_up;
 pub mod mining;
 pub mod networking_state;
 pub mod peers;
@@ -1653,6 +1654,28 @@ impl GlobalState {
             claimed_cumulative_pow,
             self.cli().sync_mode_threshold,
         )
+    }
+
+    /// Whether this is a light node that must download blocks from a peer with
+    /// this tip to catch up with it, and is not doing so already.
+    ///
+    /// False while the node searches for a block to start from.
+    pub(crate) fn should_catch_up_with(
+        &self,
+        height: BlockHeight,
+        cumulative_pow: ProofOfWork,
+        now: Timestamp,
+    ) -> bool {
+        let is_catching_up = self
+            .net
+            .light_state_catch_up
+            .as_ref()
+            .is_some_and(|catch_up| !catch_up.is_stalled(now));
+
+        self.cli.node_type == NodeType::Light
+            && self.net.tip_search.is_none()
+            && !is_catching_up
+            && self.sync_mode_criterion(height, cumulative_pow)
     }
 
     /// Return the address where all guesser rewards and transaction proof

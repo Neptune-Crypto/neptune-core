@@ -853,6 +853,9 @@ pub struct MutablePeerState {
     /// Whether this peer was asked for its tip with the parent's mutator set
     /// accumulator, and has not answered.
     pub tip_requested: bool,
+
+    /// When this peer was last asked for a batch of blocks to catch up.
+    pub block_batch_requested_at: Option<std::time::Instant>,
 }
 
 impl MutablePeerState {
@@ -864,6 +867,7 @@ impl MutablePeerState {
             archival_mutator_set_download: None,
             successful_sync_challenge_response_time: None,
             tip_requested: false,
+            block_batch_requested_at: None,
         }
     }
 }

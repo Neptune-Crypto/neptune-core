@@ -104,6 +104,10 @@ use crate::state::GlobalState;
 use crate::state::GlobalStateLock;
 
 const STANDARD_BLOCK_BATCH_SIZE: usize = 35;
+
+/// The least time between two requests to a peer for a batch of blocks, when
+/// catching up.
+const BLOCK_BATCH_REQUEST_INTERVAL: Duration = Duration::from_millis(2500);
 const MAX_PEER_LIST_LENGTH: usize = 10;
 
 /// A batch response and request must carry at least this many blocks.
@@ -1626,64 +1630,7 @@ impl PeerLoopHandler {
                 Ok(KEEP_CONNECTION_ALIVE)
             }
             PeerMessage::TipWithParentAccumulator(response) => {
-                if !std::mem::take(&mut peer_state_info.tip_requested) {
-                    warn!("Got a tip with parent accumulator that was not requested");
-                    self.punish(NegativePeerSanction::UnwantedMessage).await?;
-                    return Ok(KEEP_CONNECTION_ALIVE);
-                }
-
-                let is_searching = self
-                    .global_state_lock
-                    .lock(|s| s.net.tip_search.is_some())
-                    .await;
-                if !is_searching {
-                    debug!("Ignoring tip with parent accumulator; no tip is searched for");
-                    return Ok(KEEP_CONNECTION_ALIVE);
-                }
-
-                let BlockWithParentAccumulator {
-                    block,
-                    parent_accumulator,
-                } = *response;
-                let block = match Block::try_from(block) {
-                    Ok(block) => block,
-                    Err(e) => {
-                        warn!("Peer sent invalid block: {e:?}");
-                        self.punish(NegativePeerSanction::InvalidTransferBlock)
-                            .await?;
-                        return Ok(KEEP_CONNECTION_ALIVE);
-                    }
-                };
-
-                let network = self.global_state_lock.cli().network;
-                let validation = block
-                    .validate_tip_with_chain_proof(&parent_accumulator, self.now(), network)
-                    .await;
-                let work_since_activation = match validation {
-                    Ok(work_since_activation) => work_since_activation,
-                    Err(error) => {
-                        warn!("Tip from {} is invalid: {error}", self.peer_id);
-                        self.punish(NegativePeerSanction::InvalidBlock((
-                            block.header().height,
-                            block.hash(),
-                        )))
-                        .await?;
-                        return Ok(KEEP_CONNECTION_ALIVE);
-                    }
-                };
-
-                let candidate = TipCandidate {
-                    block,
-                    parent_accumulator,
-                    work_since_activation,
-                };
-                self.to_main_tx
-                    .send(PeerTaskToMain::TipCandidate(
-                        self.peer_id,
-                        Box::new(candidate),
-                    ))
-                    .await?;
-
+                self.receive_tip(*response, peer_state_info).await?;
                 Ok(KEEP_CONNECTION_ALIVE)
             }
             PeerMessage::ArchivalMutatorSetRequest(request) => {
@@ -1968,6 +1915,9 @@ impl PeerLoopHandler {
                     if peer_state_info.tip_requested {
                         self.request_tip_if_searching(peer, peer_state_info).await?;
                     }
+
+                    self.request_tip_if_behind(&block_notification, peer, peer_state_info)
+                        .await?;
                     return Ok(KEEP_CONNECTION_ALIVE);
                 }
                 if cooldown_expired && claimed_height_and_pow_exceed_sync_mode_threshold {
@@ -2452,6 +2402,11 @@ impl PeerLoopHandler {
                     return Ok(KEEP_CONNECTION_ALIVE);
                 }
 
+                if self.global_state_lock.cli().node_type == NodeType::Light {
+                    self.receive_catch_up_blocks(authenticated_blocks).await?;
+                    return Ok(KEEP_CONNECTION_ALIVE);
+                }
+
                 // Verify that we are in fact in syncing mode
                 // TODO: Separate peer messages into those allowed under syncing
                 // and those that are not
@@ -2688,6 +2643,11 @@ impl PeerLoopHandler {
                     "Peer {} reports inability to satisfy batch request.",
                     self.peer_id
                 );
+                if self.anchor_for_catching_up().await.is_some() {
+                    self.to_main_tx
+                        .send(PeerTaskToMain::BlockBatchUnavailable(self.peer_id))
+                        .await?;
+                }
 
                 Ok(KEEP_CONNECTION_ALIVE)
             }
@@ -3596,6 +3556,26 @@ impl PeerLoopHandler {
                 debug!("Sent PeerMessage::BlockProposalNotification");
                 Ok(KEEP_CONNECTION_ALIVE)
             }
+            MainToPeerTask::RequestBlockBatch {
+                target_peer,
+                mut request,
+            } => {
+                if target_peer != self.peer_id {
+                    return Ok(KEEP_CONNECTION_ALIVE);
+                }
+
+                // Don't exceed the number of blocks a peer serves per minute.
+                let elapsed = peer_state_info
+                    .block_batch_requested_at
+                    .map_or(BLOCK_BATCH_REQUEST_INTERVAL, |then| then.elapsed());
+                tokio::time::sleep(BLOCK_BATCH_REQUEST_INTERVAL.saturating_sub(elapsed)).await;
+                peer_state_info.block_batch_requested_at = Some(std::time::Instant::now());
+
+                request.max_response_len =
+                    cmp::min(request.max_response_len, STANDARD_BLOCK_BATCH_SIZE);
+                peer.send(PeerMessage::BlockRequestBatch(request)).await?;
+                Ok(KEEP_CONNECTION_ALIVE)
+            }
             MainToPeerTask::RequestTip => {
                 self.request_tip_if_searching(peer, peer_state_info).await?;
                 Ok(KEEP_CONNECTION_ALIVE)
@@ -3681,6 +3661,186 @@ impl PeerLoopHandler {
                 .await?;
             peer_state_info.tip_requested = true;
         }
+
+        Ok(())
+    }
+
+    /// Ask the peer for its tip if this is a light node that must download
+    /// blocks to catch up with the announced block, and is not doing so already.
+    async fn request_tip_if_behind<S>(
+        &self,
+        announced: &PeerBlockNotification,
+        peer: &mut S,
+        peer_state_info: &mut MutablePeerState,
+    ) -> Result<()>
+    where
+        S: Sink<PeerMessage> + Unpin,
+        <S as Sink<PeerMessage>>::Error: std::error::Error + Sync + Send + 'static,
+    {
+        let now = self.now();
+        let is_behind = self
+            .global_state_lock
+            .lock(|s| {
+                s.should_catch_up_with(announced.height, announced.cumulative_proof_of_work, now)
+            })
+            .await;
+        let version = self.peer_handshake_data.version;
+        if is_behind && version.serves_tip_with_parent_accumulator() {
+            peer.send(PeerMessage::TipWithParentAccumulatorRequest)
+                .await?;
+            peer_state_info.tip_requested = true;
+        }
+
+        Ok(())
+    }
+
+    /// Pass the peer's tip to the main loop if it is valid, and if this node
+    /// searches for a block to start from or must catch up with the peer. Punish
+    /// the peer if the tip was not requested, or is invalid.
+    async fn receive_tip(
+        &self,
+        response: BlockWithParentAccumulator,
+        peer_state_info: &mut MutablePeerState,
+    ) -> Result<()> {
+        if !std::mem::take(&mut peer_state_info.tip_requested) {
+            warn!("Got a tip with parent accumulator that was not requested");
+            self.punish(NegativePeerSanction::UnwantedMessage).await?;
+            return Ok(());
+        }
+
+        let header = response.block.header;
+        let now = self.now();
+        let is_needed = self
+            .global_state_lock
+            .lock(|s| {
+                s.net.tip_search.is_some()
+                    || s.should_catch_up_with(header.height, header.cumulative_proof_of_work, now)
+            })
+            .await;
+        if !is_needed {
+            debug!("Ignoring tip with parent accumulator; it is not needed");
+            return Ok(());
+        }
+
+        let BlockWithParentAccumulator {
+            block,
+            parent_accumulator,
+        } = response;
+        let block = match Block::try_from(block) {
+            Ok(block) => block,
+            Err(e) => {
+                warn!("Peer sent invalid block: {e:?}");
+                self.punish(NegativePeerSanction::InvalidTransferBlock)
+                    .await?;
+                return Ok(());
+            }
+        };
+
+        let network = self.global_state_lock.cli().network;
+        let validation = block
+            .validate_tip_with_chain_proof(&parent_accumulator, self.now(), network)
+            .await;
+        let work_since_activation = match validation {
+            Ok(work_since_activation) => work_since_activation,
+            Err(error) => {
+                warn!("Tip from {} is invalid: {error}", self.peer_id);
+                self.punish(NegativePeerSanction::InvalidBlock((
+                    block.header().height,
+                    block.hash(),
+                )))
+                .await?;
+                return Ok(());
+            }
+        };
+
+        let candidate = TipCandidate {
+            block,
+            parent_accumulator,
+            work_since_activation,
+        };
+        self.to_main_tx
+            .send(PeerTaskToMain::TipCandidate(
+                self.peer_id,
+                Box::new(candidate),
+            ))
+            .await?;
+
+        Ok(())
+    }
+
+    /// The block MMR that blocks from this peer must be authenticated against,
+    /// if this node is catching up with the peer.
+    async fn anchor_for_catching_up(&self) -> Option<MmrAccumulator> {
+        self.global_state_lock
+            .lock(|s| {
+                s.net
+                    .light_state_catch_up
+                    .as_ref()
+                    .filter(|catch_up| catch_up.peer == self.peer_id)
+                    .map(|catch_up| catch_up.anchor.clone())
+            })
+            .await
+    }
+
+    /// Pass blocks that were requested to catch up with the peer to the main
+    /// loop. Punish the peer if the blocks were not requested, do not form a
+    /// path from a recent tip, or do not lead to the peer's tip.
+    ///
+    /// The peer's tip is valid, and so are all its ancestors. The proofs of the
+    /// blocks are not verified.
+    ///
+    /// # Panics
+    ///
+    ///  - Panics if called with the empty list.
+    async fn receive_catch_up_blocks(
+        &mut self,
+        authenticated_blocks: Vec<(TransferBlock, MmrMembershipProof)>,
+    ) -> Result<()> {
+        let Some(anchor) = self.anchor_for_catching_up().await else {
+            warn!("Received a batch of blocks that was not requested");
+            return self
+                .punish(NegativePeerSanction::ReceivedBatchBlocksOutsideOfSync)
+                .await;
+        };
+
+        let mut parent = authenticated_blocks[0].0.header.prev_block_digest;
+        let is_connected = self
+            .global_state_lock
+            .lock(|s| s.chain.recent_mutator_sets().contains_block(parent))
+            .await;
+        if !is_connected {
+            warn!("Received a batch of blocks that does not start at a recent tip");
+            return self
+                .punish(NegativePeerSanction::BatchBlocksInvalidStartHeight)
+                .await;
+        }
+
+        let mut blocks = vec![];
+        for (transfer_block, membership_proof) in authenticated_blocks {
+            let Ok(block) = Block::try_from(transfer_block) else {
+                warn!("Received invalid transfer block from peer");
+                return self
+                    .punish(NegativePeerSanction::InvalidTransferBlock)
+                    .await;
+            };
+            let is_ancestor = membership_proof.verify(
+                block.header().height.into(),
+                block.hash(),
+                &anchor.peaks(),
+                anchor.num_leafs(),
+            );
+            if !is_ancestor || block.header().prev_block_digest != parent {
+                warn!("Received block does not lead to the peer's tip");
+                return self
+                    .punish(NegativePeerSanction::InvalidBlockMmrAuthentication)
+                    .await;
+            }
+
+            parent = block.hash();
+            blocks.push(block);
+        }
+
+        self.pass_valid_blocks_to_main_loop(blocks).await?;
 
         Ok(())
     }
@@ -3827,8 +3987,16 @@ impl PeerLoopHandler {
                         break;
                     };
 
-                    let (syncing, frozen) =
-                        self.global_state_lock.lock(|s| (s.net.sync_anchor.is_some(), s.net.freeze)).await;
+                    let (syncing, catching_up, frozen) = self
+                        .global_state_lock
+                        .lock(|s| {
+                            (
+                                s.net.sync_anchor.is_some(),
+                                s.net.light_state_catch_up.is_some(),
+                                s.net.freeze,
+                            )
+                        })
+                        .await;
                     let message_type = peer_message.get_type();
                     if syncing && peer_message.ignore_during_sync() {
                         debug!(
@@ -3836,7 +4004,12 @@ impl PeerLoopHandler {
                         );
                         continue;
                     }
-                    if peer_message.ignore_when_not_sync() && !syncing {
+                    let answers_batch_request = matches!(
+                        peer_message,
+                        PeerMessage::BlockResponseBatch(_) | PeerMessage::UnableToSatisfyBatchRequest
+                    );
+                    let is_expected = syncing || catching_up && answers_batch_request;
+                    if peer_message.ignore_when_not_sync() && !is_expected {
                         debug!(
                             "Ignoring {message_type} message when not syncing, from {peer_address}",
                         );
@@ -10478,6 +10651,7 @@ mod tests {
         use super::block_proposals::genesis_setup;
         use super::block_proposals::TestSetup;
         use super::*;
+        use crate::state::light_state_catch_up::LightStateCatchUp;
         use crate::tests::shared::blocks::fake_valid_sequence_of_blocks_for_tests_dyn;
 
         const NETWORK: Network = Network::Testnet(42);
@@ -10573,6 +10747,198 @@ mod tests {
             let notification = PeerMessage::BlockNotification((&far_ahead).into());
             let actions = vec![Action::Read(notification)];
             assert_eq!((None, None), run(&mut setup, actions).await);
+        }
+
+        /// A light node at the first block of a chain, and the chain, whose last
+        /// block is so far ahead that the node must catch up.
+        async fn light_node_far_behind() -> (TestSetup, Vec<Block>) {
+            const THRESHOLD: usize = 10;
+            let blocks = valid_blocks(&Block::genesis(NETWORK), THRESHOLD + 2, 5559001).await;
+            let cli = cli_args::Args {
+                node_type: NodeType::Light,
+                sync_mode_threshold: THRESHOLD,
+                ..cli_args::Args::default_with_network(NETWORK)
+            };
+            let mut setup = genesis_setup(cli).await;
+            let handler = &mut setup.peer_loop_handler;
+            let state_lock = &mut handler.global_state_lock;
+            state_lock.set_new_tip(blocks[0].clone()).await.unwrap();
+            let genesis_timestamp = setup.genesis_block.header().timestamp;
+            handler.mock_now = Some(genesis_timestamp + Timestamp::days(30));
+
+            (setup, blocks)
+        }
+
+        fn anchor_at(tip: &Block) -> MmrAccumulator {
+            let mut anchor = tip.body().block_mmr_accumulator.clone();
+            anchor.append(tip.hash());
+            anchor
+        }
+
+        /// Let the node catch up with the peer, whose tip is the given block.
+        async fn catch_up_with_peer(setup: &mut TestSetup, tip: &Block) {
+            let handler = &mut setup.peer_loop_handler;
+            handler
+                .global_state_lock
+                .lock_guard_mut()
+                .await
+                .net
+                .light_state_catch_up = Some(LightStateCatchUp {
+                peer: handler.peer_id,
+                anchor: anchor_at(tip),
+                requested_at: handler.now(),
+            });
+        }
+
+        /// The last blocks of the chain, starting with the one of given index,
+        /// as an archival node serves them.
+        async fn batch(chain: &[Block], start: usize) -> Vec<(TransferBlock, MmrMembershipProof)> {
+            let mut server = genesis_setup(cli_args::Args::default_with_network(NETWORK)).await;
+            let state_lock = &mut server.peer_loop_handler.global_state_lock;
+            for block in chain {
+                state_lock.set_new_tip(block.clone()).await.unwrap();
+            }
+            let state = state_lock.lock_guard().await;
+            let anchor = anchor_at(chain.last().unwrap());
+            let blocks = chain[start..].to_vec();
+            PeerLoopHandler::anchor_authenticated_block_response(&state, blocks, &anchor)
+                .await
+                .unwrap()
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn node_far_behind_requests_tip_and_passes_it_to_main_loop() {
+            let (mut setup, blocks) = light_node_far_behind().await;
+            let [.., parent, tip] = blocks.as_slice() else {
+                unreachable!()
+            };
+            let announcement = BlockHeaderWithBlockHashWitness::new(
+                *tip.header(),
+                HeaderToBlockHashWitness::from(tip),
+            );
+            let announcement = Action::Read(PeerMessage::BlockNotificationWithPowWitness(
+                Box::new(announcement),
+            ));
+            let actions = vec![
+                announcement.clone(),
+                Action::Write(PeerMessage::TipWithParentAccumulatorRequest),
+                Action::Read(PeerMessage::TipWithParentAccumulator(Box::new(
+                    BlockWithParentAccumulator {
+                        block: tip.clone().try_into().unwrap(),
+                        parent_accumulator: parent.mutator_set_accumulator_after().unwrap(),
+                    },
+                ))),
+            ];
+            let (sent, punishment) = run(&mut setup, actions).await;
+            let Some(PeerTaskToMain::TipCandidate(_, candidate)) = sent else {
+                panic!("Expected the peer's tip");
+            };
+            assert_eq!(tip, &candidate.block);
+            assert_eq!(None, punishment);
+
+            // Once the node is catching up, no more tips are requested.
+            catch_up_with_peer(&mut setup, tip).await;
+            assert_eq!((None, None), run(&mut setup, vec![announcement]).await);
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn blocks_to_catch_up_are_passed_to_main_loop() {
+            let (mut setup, blocks) = light_node_far_behind().await;
+            catch_up_with_peer(&mut setup, blocks.last().unwrap()).await;
+
+            let response = PeerMessage::BlockResponseBatch(batch(&blocks, 1).await);
+            let (sent, punishment) = run(&mut setup, vec![Action::Read(response)]).await;
+            assert_eq!(Some(PeerTaskToMain::NewBlocks(blocks[1..].to_vec())), sent);
+            assert_eq!(None, punishment);
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn bad_blocks_to_catch_up_are_sanctioned_and_not_passed_to_main_loop() {
+            let (_, blocks) = light_node_far_behind().await;
+            let good = batch(&blocks, 1).await;
+
+            let mut gap = good.clone();
+            gap.remove(3);
+            let mut wrong_path = good.clone();
+            wrong_path[3].1 = good[4].1.clone();
+            let mut tampered = good.clone();
+            tampered[3].0.header.timestamp += Timestamp::millis(1);
+            let last = good.last().unwrap().clone();
+
+            let not_authentic = NegativePeerSanction::InvalidBlockMmrAuthentication;
+            let not_connected = NegativePeerSanction::BatchBlocksInvalidStartHeight;
+            let not_requested = NegativePeerSanction::ReceivedBatchBlocksOutsideOfSync;
+            for (response, is_from_requested_peer, sanction) in [
+                (gap, true, not_authentic),
+                (wrong_path, true, not_authentic),
+                (tampered, true, not_authentic),
+                (vec![last], true, not_connected),
+                (good, false, not_requested),
+            ] {
+                let (mut setup, _) = light_node_far_behind().await;
+                catch_up_with_peer(&mut setup, blocks.last().unwrap()).await;
+                if !is_from_requested_peer {
+                    let state_lock = &mut setup.peer_loop_handler.global_state_lock;
+                    let mut state = state_lock.lock_guard_mut().await;
+                    state.net.light_state_catch_up.as_mut().unwrap().peer = PeerId::random();
+                }
+                let response = Action::Read(PeerMessage::BlockResponseBatch(response));
+                assert_eq!(
+                    (None, Some(sanction)),
+                    run(&mut setup, vec![response]).await
+                );
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn main_loop_is_told_when_peer_cannot_provide_blocks_to_catch_up() {
+            for is_catching_up in [true, false] {
+                let (mut setup, blocks) = light_node_far_behind().await;
+                if is_catching_up {
+                    catch_up_with_peer(&mut setup, blocks.last().unwrap()).await;
+                }
+                let refusal = Action::Read(PeerMessage::UnableToSatisfyBatchRequest);
+                let peer_id = setup.peer_loop_handler.peer_id;
+                let expected =
+                    is_catching_up.then_some(PeerTaskToMain::BlockBatchUnavailable(peer_id));
+                assert_eq!((expected, None), run(&mut setup, vec![refusal]).await);
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn only_the_target_peer_is_asked_for_blocks_and_not_too_often() {
+            let (mut setup, blocks) = light_node_far_behind().await;
+            let request = |max_response_len| BlockRequestBatch {
+                known_blocks: vec![blocks[0].hash()],
+                max_response_len,
+                anchor: anchor_at(&blocks[1]),
+            };
+            let target = setup.peer_loop_handler.peer_id;
+            let start = std::time::Instant::now();
+            for (target_peer, requested_len, expected_len) in [
+                (PeerId::random(), 1, None),
+                (target, 1, Some(1)),
+                (target, 1000, Some(STANDARD_BLOCK_BATCH_SIZE)),
+            ] {
+                let expected = expected_len
+                    .map(|len| Action::Write(PeerMessage::BlockRequestBatch(request(len))));
+                let mut mock = Mock::new(Vec::from_iter(expected));
+                setup
+                    .peer_loop_handler
+                    .handle_main_task_message(
+                        MainToPeerTask::RequestBlockBatch {
+                            target_peer,
+                            request: request(requested_len),
+                        },
+                        &mut mock,
+                        &mut setup.peer_state,
+                    )
+                    .await
+                    .unwrap();
+                let was_asked = setup.peer_state.block_batch_requested_at.is_some();
+                assert_eq!(expected_len.is_some(), was_asked);
+            }
+            assert!(start.elapsed() >= BLOCK_BATCH_REQUEST_INTERVAL);
         }
 
         #[apply(shared_tokio_runtime)]

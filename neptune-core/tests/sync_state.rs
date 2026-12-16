@@ -379,3 +379,41 @@ pub async fn fresh_light_node_adopts_tip_and_follows_chain() {
     let stored_tip = bob_state.chain.archival_state().get_tip().await;
     assert!(stored_tip.header().height.is_genesis());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+pub async fn light_node_catches_up_after_missing_many_blocks() {
+    logging::tracing_logger();
+    let timeout_secs = 60;
+
+    let mut alice_args = GenesisNode::default_args().await;
+    alice_args.tx_proving_capability = Some(TxProvingCapability::SingleProof);
+    alice_args.sync_mode_threshold = 40;
+    let mut bob_args = GenesisNode::default_args().await;
+    bob_args.sync_mode_threshold = 11;
+    bob_args.node_type = NodeType::Light;
+    bob_args.peers = vec![GenesisNode::quic_address(alice_args.quic_port)];
+    bob_args.restrict_peers_to_list = true;
+
+    let mut alice = GenesisNode::start_node(alice_args).await.unwrap();
+    let mut mine = async |num_blocks| {
+        let mut api = alice.gsl.api_mut();
+        api.regtest_mut()
+            .mine_blocks_to_wallet(num_blocks, false)
+            .await
+            .unwrap();
+    };
+    mine(2).await;
+    let mut bob = GenesisNode::start_node(bob_args).await.unwrap();
+    bob.wait_until_block_height(2, timeout_secs).await.unwrap();
+
+    // Bob misses more blocks than fit in one batch.
+    bob.gsl.api_mut().regtest_mut().freeze().await;
+    mine(50).await;
+    bob.gsl.api_mut().regtest_mut().unfreeze().await;
+    mine(1).await;
+    bob.wait_until_block_height(53, timeout_secs).await.unwrap();
+
+    let bob_state = bob.gsl.lock_guard().await;
+    let alice_tip = alice.gsl.lock_guard().await.chain.tip().hash();
+    assert_eq!(alice_tip, bob_state.chain.tip().hash());
+}
