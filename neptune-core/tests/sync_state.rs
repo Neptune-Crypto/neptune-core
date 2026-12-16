@@ -3,6 +3,7 @@ mod common;
 use common::genesis_node::GenesisNode;
 use common::logging;
 use neptune_cash::application::config::cli_args::Args;
+use neptune_cash::application::config::node_type::NodeType;
 use neptune_cash::application::loops::sync_loop::test_helpers::seed_sync_directory;
 use neptune_cash::state::sync_status::SyncStatus;
 use neptune_consensus::proof_abstractions::tx_proving_capability::TxProvingCapability;
@@ -328,4 +329,53 @@ pub async fn basic_sync() {
         .wait_until_block_height(21, timeout_secs)
         .await
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+pub async fn fresh_light_node_adopts_tip_and_follows_chain() {
+    logging::tracing_logger();
+    let timeout_secs = 60;
+
+    let mut alice_args = GenesisNode::default_args().await;
+    alice_args.tx_proving_capability = Some(TxProvingCapability::SingleProof);
+    alice_args.sync_mode_threshold = 11;
+    let mut bob_args = GenesisNode::default_args().await;
+    bob_args.sync_mode_threshold = 11;
+    bob_args.node_type = NodeType::Light;
+    bob_args.peers = vec![GenesisNode::quic_address(alice_args.quic_port)];
+    bob_args.restrict_peers_to_list = true;
+
+    let mut alice = GenesisNode::start_node(alice_args).await.unwrap();
+    alice
+        .gsl
+        .api_mut()
+        .regtest_mut()
+        .mine_blocks_to_wallet(15, false)
+        .await
+        .unwrap();
+    alice
+        .wait_until_block_height(15, timeout_secs)
+        .await
+        .unwrap();
+
+    // Bob starts far behind, and adopts Alice's tip.
+    let bob = GenesisNode::start_node(bob_args).await.unwrap();
+    bob.wait_until_block_height(15, timeout_secs).await.unwrap();
+
+    // Bob follows the chain from there.
+    alice
+        .gsl
+        .api_mut()
+        .regtest_mut()
+        .mine_blocks_to_wallet(2, false)
+        .await
+        .unwrap();
+    bob.wait_until_block_height(17, timeout_secs).await.unwrap();
+
+    // Alice's blocks are not stored, so Bob did not download the old ones.
+    let alice_tip = alice.gsl.lock_guard().await.chain.tip().clone();
+    let bob_state = bob.gsl.lock_guard().await;
+    assert_eq!(alice_tip.hash(), bob_state.chain.tip().hash());
+    let stored_tip = bob_state.chain.archival_state().get_tip().await;
+    assert!(stored_tip.header().height.is_genesis());
 }

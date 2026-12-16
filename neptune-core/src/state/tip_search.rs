@@ -35,6 +35,14 @@ pub(crate) struct TipSearch {
 }
 
 impl TipSearch {
+    pub(crate) fn new(num_peers_required: usize) -> Self {
+        Self {
+            num_peers_required,
+            peers: HashSet::new(),
+            best: None,
+        }
+    }
+
     /// Record a candidate from the given peer, unless a candidate was chosen
     /// already. Candidates are assumed to be valid blocks.
     ///
@@ -89,16 +97,6 @@ pub(crate) mod tests {
     use num_traits::Zero;
 
     use super::*;
-
-    impl TipSearch {
-        pub(crate) fn new(num_peers_required: usize) -> Self {
-            Self {
-                num_peers_required,
-                peers: HashSet::new(),
-                best: None,
-            }
-        }
-    }
 
     fn candidate(work: u32) -> TipCandidate {
         let block = Block::genesis(Network::Main);

@@ -734,7 +734,7 @@ pub struct Args {
     /// A light node that is restarted as archival continues from the last
     /// block that it stored, and downloads the blocks after that.
     #[clap(long, value_enum, default_value_t)]
-    pub(crate) node_type: NodeType,
+    pub node_type: NodeType,
 
     /// Construct and maintain a UTXO index
     ///

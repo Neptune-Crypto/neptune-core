@@ -1952,6 +1952,11 @@ impl PeerLoopHandler {
                         block_notification.cumulative_proof_of_work,
                         sync_mode_threshold,
                     );
+                let is_light_node = self.global_state_lock.cli().node_type == NodeType::Light;
+                if claimed_height_and_pow_exceed_sync_mode_threshold && is_light_node {
+                    info!("Announced block is too far ahead for a light node to connect to.");
+                    return Ok(KEEP_CONNECTION_ALIVE);
+                }
                 if cooldown_expired && claimed_height_and_pow_exceed_sync_mode_threshold {
                     debug!("sync mode criterion satisfied.");
 
@@ -10254,6 +10259,27 @@ mod tests {
                         .map(|(sanction, _)| sanction)
                 });
             (setup.to_main_rx.try_recv().ok(), punishment)
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn no_sync_challenge_is_issued_for_a_block_far_ahead() {
+            use neptune_consensus::block::test_helpers::invalid_empty_block;
+
+            let mut setup = light_node_at(NETWORK, &[]).await;
+            let threshold = setup
+                .peer_loop_handler
+                .global_state_lock
+                .cli()
+                .sync_mode_threshold;
+            let mut far_ahead = invalid_empty_block(&setup.genesis_block, NETWORK);
+            far_ahead.kernel_mut().header.height = BlockHeight::from(threshold as u64 + 1);
+
+            // A peer of this version announces blocks without proof of work.
+            setup.peer_loop_handler.peer_handshake_data.version =
+                VersionString::new_from_str("0.19.0");
+            let notification = PeerMessage::BlockNotification((&far_ahead).into());
+            let actions = vec![Action::Read(notification)];
+            assert_eq!((None, None), run(&mut setup, actions).await);
         }
 
         #[apply(shared_tokio_runtime)]

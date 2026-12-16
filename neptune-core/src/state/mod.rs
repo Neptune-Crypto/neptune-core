@@ -123,6 +123,7 @@ use crate::application::loops::main_loop::proof_upgrader::UpdateMutatorSetDataJo
 use crate::application::loops::main_loop::proof_upgrader::SEARCH_DEPTH_FOR_BLOCKS_FOR_MS_UPDATE;
 use crate::state::claim_error::ClaimError;
 use crate::state::mining::block_proposal::BlockProposalRejectError;
+use crate::state::tip_search::TipSearch;
 use crate::state::utxo_validitor::UtxoValidator;
 use crate::state::wallet::input_candidate::InputCandidate;
 use crate::state::wallet::monitored_utxo::MonitoredUtxo;
@@ -1002,7 +1003,14 @@ impl GlobalState {
             },
         };
 
-        let net = NetworkingState::new();
+        let mut net = NetworkingState::new();
+        if cli.node_type == NodeType::Light && latest_block.header().height.is_genesis() {
+            // Two peers must offer a tip, unless only one can be connected to.
+            let has_single_peer =
+                cli.restrict_peers_to_list && cli.peers.len() == 1 || cli.max_num_peers == 1;
+            let num_peers_required = if has_single_peer { 1 } else { 2 };
+            net.tip_search = Some(TipSearch::new(num_peers_required));
+        }
 
         let mut light_state: LightState = LightState::new(latest_block, cli.network);
         light_state
@@ -3153,6 +3161,9 @@ impl GlobalState {
     /// [`Self::adopt_tip`] does, if that block has the given hash and this is
     /// a light node. This ends the search.
     ///
+    /// If the node's own tip has at least as much work as the chosen block, the
+    /// search ends without changing the tip.
+    ///
     /// Returns whether the block was made the tip.
     pub(crate) async fn adopt_tip_chosen_by_search(&mut self, block_hash: Digest) -> Result<bool> {
         let chosen = self
@@ -3166,6 +3177,15 @@ impl GlobalState {
         let Some(chosen) = chosen else {
             return Ok(false);
         };
+
+        // It's safe to compare cumulative proof-of-work here since the chain
+        // proof has verified the hash of the block before chain proof
+        // activation, so we're guaranteed to be on the canonical chain.
+        let own_work = self.chain.tip().header().cumulative_proof_of_work;
+        if own_work >= chosen.block.header().cumulative_proof_of_work {
+            self.net.tip_search = None;
+            return Ok(false);
+        }
 
         self.adopt_tip(chosen.block, &chosen.parent_accumulator)
             .await?;
@@ -5085,15 +5105,34 @@ mod tests {
         }
 
         #[apply(shared_tokio_runtime)]
+        async fn only_a_light_node_at_genesis_searches_for_a_tip() {
+            let archival_dir = unit_test_data_directory(NETWORK).unwrap();
+            let archival = node_of_type_on(NodeType::Archival, &archival_dir).await;
+            assert!(archival.net.tip_search.is_none());
+
+            let data_dir = unit_test_data_directory(NETWORK).unwrap();
+            {
+                let mut light = node_on(&data_dir).await;
+                assert!(light.net.tip_search.is_some());
+                light.set_new_tip(chain(1)[1].clone()).await.unwrap();
+                light.flush_databases().await.unwrap();
+            }
+
+            let restarted = node_on(&data_dir).await;
+            assert!(!restarted.chain.tip().header().height.is_genesis());
+            assert!(restarted.net.tip_search.is_none());
+        }
+
+        #[apply(shared_tokio_runtime)]
         async fn only_the_block_chosen_by_the_search_is_adopted_and_ends_the_search() {
             use libp2p::PeerId;
             use neptune_primitives::difficulty_control::ProofOfWork;
 
             use crate::state::tip_search::TipCandidate;
-            use crate::state::tip_search::TipSearch;
 
             let chain = chain(3);
             let mut node = node_on(&unit_test_data_directory(NETWORK).unwrap()).await;
+            node.net.tip_search = None;
             receive_mutator_set(&node, &chain).await;
             let tip_hash = chain[3].hash();
             assert!(!node.adopt_tip_chosen_by_search(tip_hash).await.unwrap());
@@ -5120,6 +5159,37 @@ mod tests {
                 assert_eq!(is_chosen, node.net.tip_search.is_none());
             }
             assert_tip_without_block_history(&node, &chain[3]).await;
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn chosen_block_without_more_work_than_own_tip_is_not_adopted() {
+            use libp2p::PeerId;
+            use neptune_primitives::difficulty_control::ProofOfWork;
+
+            use crate::state::tip_search::TipCandidate;
+
+            // The node follows the chain to or beyond the block it searches for.
+            let chain = chain(3);
+            for own_height in [2, 3] {
+                let mut node = node_on(&unit_test_data_directory(NETWORK).unwrap()).await;
+                let mut tip_search = TipSearch::new(1);
+                let candidate = TipCandidate {
+                    block: chain[2].clone(),
+                    parent_accumulator: chain[1].mutator_set_accumulator_after().unwrap(),
+                    work_since_activation: ProofOfWork::zero(),
+                };
+                tip_search.offer(PeerId::random(), candidate).unwrap();
+                node.net.tip_search = Some(tip_search);
+                for block in &chain[1..=own_height] {
+                    node.set_new_tip(block.clone()).await.unwrap();
+                }
+                receive_mutator_set(&node, &chain[..=2]).await;
+
+                let is_adopted = node.adopt_tip_chosen_by_search(chain[2].hash()).await;
+                assert!(!is_adopted.unwrap());
+                assert_eq!(chain[own_height].hash(), node.chain.tip_hash());
+                assert!(node.net.tip_search.is_none());
+            }
         }
 
         #[apply(shared_tokio_runtime)]
@@ -5377,7 +5447,6 @@ mod tests {
             use neptune_primitives::difficulty_control::ProofOfWork;
 
             use crate::state::tip_search::TipCandidate;
-            use crate::state::tip_search::TipSearch;
 
             let chain = chain(2);
             let data_dir = unit_test_data_directory(NETWORK).unwrap();
