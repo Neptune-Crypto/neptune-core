@@ -116,6 +116,7 @@ use wallet::wallet_status::WalletStatus;
 
 use crate::api;
 use crate::application::config::cli_args;
+use crate::application::config::node_type::NodeType;
 use crate::application::loops::channel::ClaimUtxoData;
 use crate::application::loops::main_loop::proof_upgrader::ProofCollectionToSingleProof;
 use crate::application::loops::main_loop::proof_upgrader::UpdateMutatorSetDataJob;
@@ -980,12 +981,26 @@ impl GlobalState {
         cli: cli_args::Args,
         wallet_state: WalletState,
     ) -> Result<Self> {
-        let archival_state =
+        let mut archival_state =
             ArchivalState::new(data_directory.clone(), genesis, cli.utxo_index, cli.network).await;
         debug!("Got archival state");
 
-        // Get latest block. Use hardcoded genesis block if nothing is in database.
-        let latest_block: Block = archival_state.get_tip().await;
+        // Get latest block. Use hardcoded genesis block if nothing is in
+        // database.
+        let latest_block: Block = match cli.node_type {
+            NodeType::Archival => archival_state.get_tip().await,
+            NodeType::Light => match archival_state.recover_tip_from_file().await? {
+                Some(tip) => tip,
+                None => {
+                    // Continue from the block storage, which is not updated
+                    // from here on.
+                    archival_state.recover().await?;
+                    let tip = archival_state.get_tip().await;
+                    archival_state.write_tip_file(&tip).await?;
+                    tip
+                }
+            },
+        };
 
         let net = NetworkingState::new();
 
@@ -1048,8 +1063,10 @@ impl GlobalState {
     /// Return the logic used to check the wallet's UTXOs for spend status and
     /// more.
     pub(crate) fn utxo_validator(&'_ self) -> UtxoValidator<'_> {
-        if self.is_true_archival() {
-            UtxoValidator::Archival(self.chain.archival_state())
+        if self.chain.is_archival_node() && self.cli.node_type == NodeType::Light {
+            UtxoValidator::WithoutBlockHistory(self.chain.archival_state())
+        } else if self.is_true_archival() {
+            UtxoValidator::FullArchival(self.chain.archival_state())
         } else {
             let tip = self.chain.tip_hash();
             let tip_msa = self.chain.tip_mutator_set_after();
@@ -3065,6 +3082,105 @@ impl GlobalState {
         Ok(())
     }
 
+    /// Make the block the tip, and update the archival mutator set with it,
+    /// without writing to, or relying on, any historical blocks read from disk.
+    ///
+    /// Returns an error if the block's parent is not among the recent tips, or
+    /// if the block spends an input twice. The stored tip is then unchanged.
+    async fn set_new_tip_without_block_history(&mut self, new_tip: &Block) -> Result<()> {
+        let parent = new_tip.header().prev_block_digest;
+        let Some(abandoned) = self.chain.recent_mutator_sets().changes_after(parent) else {
+            bail!(
+                "Cannot set block {:x} as tip: its parent is not among the recent tips, and \
+                 blocks are not stored.",
+                new_tip.hash()
+            );
+        };
+
+        // Store the tip first. If the node stops before the mutator set is
+        // updated, the mutator set can be updated with the stored tip.
+        let archival_state = self.chain.archival_state_mut();
+        archival_state.write_tip_file(new_tip).await?;
+        let updated = archival_state
+            .update_mutator_set_without_stored_blocks(new_tip, &abandoned)
+            .await;
+        if updated.is_err() {
+            self.chain
+                .archival_state()
+                .write_tip_file(self.chain.tip())
+                .await?;
+        }
+
+        updated
+    }
+
+    /// Make the block that the search for a tip chose the tip, as
+    /// [`Self::adopt_tip`] does, if that block has the given hash and this is
+    /// a light node. This ends the search.
+    ///
+    /// Returns whether the block was made the tip.
+    pub(crate) async fn adopt_tip_chosen_by_search(&mut self, block_hash: Digest) -> Result<bool> {
+        let chosen = self
+            .net
+            .tip_search
+            .as_ref()
+            .and_then(|tip_search| tip_search.chosen())
+            .filter(|chosen| chosen.block.hash() == block_hash)
+            .filter(|_| self.cli.node_type == NodeType::Light)
+            .cloned();
+        let Some(chosen) = chosen else {
+            return Ok(false);
+        };
+
+        self.adopt_tip(chosen.block, &chosen.parent_accumulator)
+            .await?;
+        self.net.tip_search = None;
+
+        Ok(true)
+    }
+
+    /// Make the block the tip without any of its ancestors. The block storage
+    /// is left as it is.
+    ///
+    /// The archival mutator set is replaced with the one received from a peer.
+    /// Returns an error, and changes nothing, if none was received that is the
+    /// one after the block.
+    async fn adopt_tip(
+        &mut self,
+        new_tip: Block,
+        parent_mutator_set: &MutatorSetAccumulator,
+    ) -> Result<()> {
+        let archival_state = self.chain.archival_state_mut();
+        archival_state
+            .install_received_mutator_set(new_tip.hash())
+            .await?;
+        archival_state.write_tip_file(&new_tip).await?;
+        *self.chain.light_state_mut() = LightState::new(new_tip, self.cli.network);
+        let tip = self.chain.tip();
+
+        // No transaction is known to be valid at a tip that is unrelated to
+        // the previous one.
+        let mempool_events = self.mempool.clear();
+        self.mempool = Mempool::new(
+            self.cli.max_mempool_size,
+            self.cli.proving_capability(),
+            tip,
+        );
+
+        self.wallet_state
+            .update_wallet_state_with_new_block(parent_mutator_set, tip, false)
+            .await;
+        self.wallet_state
+            .handle_mempool_events(mempool_events)
+            .await;
+
+        self.mining_state.block_proposal = BlockProposal::none();
+        self.mining_state.exported_block_proposals.clear();
+        self.mining_state.composer_work = None;
+
+        Ok(())
+    }
+
     /// Update client's state with a new block. Block is assumed to be valid,
     /// also wrt. to PoW. The received block will be set as the new tip,
     /// regardless of its accumulated PoW. or its validity.
@@ -3090,27 +3206,34 @@ impl GlobalState {
         );
 
         debug!("Applying block to archival state.");
-        self.chain
-            .archival_state_mut()
-            .set_new_tip(&new_tip)
-            .await?;
+        if self.cli.node_type == NodeType::Archival {
+            self.chain
+                .archival_state_mut()
+                .set_new_tip(&new_tip)
+                .await?;
+        } else {
+            self.set_new_tip_without_block_history(&new_tip).await?;
+        }
 
+        // Avoid loading parent block from disk if we don't have to.
         debug!("Getting parent MSA.");
-        let parent_ms_accumulator =
-            if new_tip.header().prev_block_digest == self.chain.light_state().tip().hash() {
-                // Avoid loading parent block from disk if we don't have to.
-                Some(self.chain.light_state().tip_mutator_set_after())
-            } else {
-                self.chain
-                    .archival_state()
-                    .get_tip_parent()
-                    .await
-                    .map(|parent| {
-                        parent
-                            .mutator_set_accumulator_after()
-                            .expect("block from archival state must have mutator set after")
-                    })
-            };
+        let parent_ms_accumulator = match self
+            .chain
+            .recent_mutator_sets()
+            .mutator_set_by_block_digest(new_tip.header().prev_block_digest)
+        {
+            Some(parent_ms_accumulator) => Some(parent_ms_accumulator),
+            None => self
+                .chain
+                .archival_state()
+                .get_tip_parent()
+                .await
+                .map(|parent| {
+                    parent
+                        .mutator_set_accumulator_after()
+                        .expect("block from archival state must have mutator set after")
+                }),
+        };
 
         let previous_height = self.chain.light_state().tip().header().height;
 
@@ -4765,6 +4888,629 @@ mod tests {
             new_tx.kernel.inputs.len(),
             "tx must have exactly one input, a genesis UTXO"
         );
+    }
+
+    mod without_block_history {
+        use neptune_archive::archival_state::ArchivalState;
+        use neptune_primitives::data_directory::DataDirectory;
+        use neptune_wallet::mock_block::block_with_num_puts;
+
+        use super::*;
+        use crate::state::wallet::wallet_configuration::WalletConfiguration;
+        use crate::tests::shared::files::unit_test_data_directory;
+
+        const NETWORK: Network = Network::Main;
+
+        /// A light node with the premine wallet, on the given data directory.
+        async fn node_on(data_dir: &DataDirectory) -> GlobalState {
+            node_of_type_on(NodeType::Light, data_dir).await
+        }
+
+        async fn node_of_type_on(node_type: NodeType, data_dir: &DataDirectory) -> GlobalState {
+            let mut cli = cli_args::Args {
+                node_type,
+                ..cli_args::Args::default_with_network(NETWORK)
+            };
+            cli.second_parse().unwrap();
+            let genesis = Block::genesis(NETWORK);
+            let configuration = WalletConfiguration::new(data_dir).absorb_options(&cli);
+            let wallet_state =
+                WalletState::try_new(configuration, WalletEntropy::devnet_wallet(), &genesis)
+                    .await
+                    .unwrap();
+
+            GlobalState::try_new_with_wallet_state(data_dir.clone(), genesis, cli, wallet_state)
+                .await
+                .unwrap()
+        }
+
+        /// A chain of the given number of blocks on top of the genesis block,
+        /// which is the first element.
+        fn chain(num_blocks: usize) -> Vec<Block> {
+            let mut chain = vec![Block::genesis(NETWORK)];
+            for _ in 0..num_blocks {
+                chain.push(block_with_num_puts(NETWORK, chain.last().unwrap(), 2, 3));
+            }
+
+            chain
+        }
+
+        /// Let the node receive the archival mutator set after the last block
+        /// of the chain.
+        async fn receive_mutator_set(node: &GlobalState, chain: &[Block]) {
+            let mut server = node_on(&unit_test_data_directory(NETWORK).unwrap()).await;
+            for block in &chain[1..] {
+                server.set_new_tip(block.clone()).await.unwrap();
+            }
+
+            let tip = chain.last().unwrap();
+            let (path, len) = server
+                .chain
+                .archival_state()
+                .snapshot_mutator_set(tip.hash())
+                .await
+                .unwrap()
+                .unwrap();
+            let stream = ArchivalState::read_stream_frame(&path, 0, len as usize)
+                .await
+                .unwrap();
+            let archival_state = node.chain.archival_state();
+            archival_state
+                .receive_mutator_set_frame(tip.hash(), 0, &stream)
+                .await
+                .unwrap();
+            let is_valid = ArchivalState::validate_received_mutator_set(
+                archival_state.data_dir(),
+                tip.hash(),
+                tip.mutator_set_accumulator_after().unwrap(),
+            )
+            .await
+            .unwrap();
+            assert!(is_valid);
+        }
+
+        /// A node that adopted the last block of the chain as its tip, and
+        /// its data directory.
+        async fn adopter_of(chain: &[Block]) -> (GlobalState, DataDirectory) {
+            let data_dir = unit_test_data_directory(NETWORK).unwrap();
+            let mut node = node_on(&data_dir).await;
+            receive_mutator_set(&node, chain).await;
+            let [.., parent, tip] = chain else {
+                panic!("Chain must hold a block on top of genesis");
+            };
+            node.adopt_tip(
+                tip.clone(),
+                &parent.mutator_set_accumulator_after().unwrap(),
+            )
+            .await
+            .unwrap();
+
+            (node, data_dir)
+        }
+
+        /// Assert that the block is the node's tip in every part of the
+        /// state, and that the block is not in the block storage.
+        async fn assert_tip_without_block_history(node: &GlobalState, tip: &Block) {
+            assert_eq!(tip.hash(), node.chain.tip_hash());
+            assert_eq!(
+                tip.mutator_set_accumulator_after().unwrap().hash(),
+                node.chain.tip_mutator_set_after().hash()
+            );
+
+            let archival_state = node.chain.archival_state();
+            let archival_mutator_set = &archival_state.archival_mutator_set;
+            assert_eq!(tip.hash(), archival_mutator_set.get_sync_label());
+            assert_eq!(
+                tip.mutator_set_accumulator_after().unwrap().hash(),
+                archival_mutator_set.ams().hash().await
+            );
+            assert!(archival_state
+                .get_block(tip.hash())
+                .await
+                .unwrap()
+                .is_none());
+            assert!(archival_state.get_tip().await.header().height.is_genesis());
+
+            assert_eq!(tip.hash(), node.mempool.tip_digest());
+            assert_eq!(tip.hash(), node.wallet_state.wallet_db.get_sync_label());
+        }
+
+        async fn stored_tip(data_dir: &DataDirectory) -> Option<Digest> {
+            ArchivalState::read_tip_file(data_dir)
+                .await
+                .unwrap()
+                .map(|tip| tip.hash())
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn adopted_block_is_tip_without_being_in_block_storage() {
+            let chain = chain(3);
+            let (node, data_dir) = adopter_of(&chain).await;
+            assert_tip_without_block_history(&node, &chain[3]).await;
+            assert_eq!(Some(chain[3].hash()), stored_tip(&data_dir).await);
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn block_is_not_adopted_unless_mutator_set_is_the_one_after_it() {
+            let chain = chain(3);
+            let data_dir = unit_test_data_directory(NETWORK).unwrap();
+            let mut node = node_on(&data_dir).await;
+            receive_mutator_set(&node, &chain[..=2]).await;
+
+            let parent_mutator_set = chain[2].mutator_set_accumulator_after().unwrap();
+            assert!(node
+                .adopt_tip(chain[3].clone(), &parent_mutator_set)
+                .await
+                .is_err());
+            assert!(node.chain.tip().header().height.is_genesis());
+            assert_eq!(Some(chain[0].hash()), stored_tip(&data_dir).await);
+            let archival_mutator_set = &node.chain.archival_state().archival_mutator_set;
+            assert_eq!(chain[0].hash(), archival_mutator_set.get_sync_label());
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn only_the_block_chosen_by_the_search_is_adopted_and_ends_the_search() {
+            use libp2p::PeerId;
+            use neptune_primitives::difficulty_control::ProofOfWork;
+
+            use crate::state::tip_search::TipCandidate;
+            use crate::state::tip_search::TipSearch;
+
+            let chain = chain(3);
+            let mut node = node_on(&unit_test_data_directory(NETWORK).unwrap()).await;
+            receive_mutator_set(&node, &chain).await;
+            let tip_hash = chain[3].hash();
+            assert!(!node.adopt_tip_chosen_by_search(tip_hash).await.unwrap());
+
+            // Two peers are required, so the first offer chooses nothing.
+            let mut tip_search = TipSearch::new(2);
+            for is_chosen in [false, true] {
+                let candidate = TipCandidate {
+                    block: chain[3].clone(),
+                    parent_accumulator: chain[2].mutator_set_accumulator_after().unwrap(),
+                    work_since_activation: ProofOfWork::zero(),
+                };
+                let chosen = tip_search.offer(PeerId::random(), candidate);
+                assert_eq!(is_chosen, chosen.is_some());
+                node.net.tip_search = Some(tip_search.clone());
+
+                let other = chain[2].hash();
+                assert!(!node.adopt_tip_chosen_by_search(other).await.unwrap());
+                assert!(node.chain.tip_height().is_genesis());
+                assert!(node.net.tip_search.is_some());
+
+                let is_adopted = node.adopt_tip_chosen_by_search(tip_hash).await.unwrap();
+                assert_eq!(is_chosen, is_adopted);
+                assert_eq!(is_chosen, node.net.tip_search.is_none());
+            }
+            assert_tip_without_block_history(&node, &chain[3]).await;
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn adoption_empties_mempool_and_clears_block_proposal() {
+            let chain = chain(2);
+            let data_dir = unit_test_data_directory(NETWORK).unwrap();
+            let mut node = node_on(&data_dir).await;
+            node.mining_state.block_proposal =
+                BlockProposal::foreign_proposal(invalid_empty_block(&chain[0], NETWORK));
+            receive_mutator_set(&node, &chain).await;
+            node.adopt_tip(
+                chain[2].clone(),
+                &chain[1].mutator_set_accumulator_after().unwrap(),
+            )
+            .await
+            .unwrap();
+
+            assert!(node.mempool.is_empty());
+            assert!(node.mining_state.block_proposal.is_none());
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn new_tips_are_followed_without_being_stored() {
+            let chain = chain(5);
+            let (mut node, data_dir) = adopter_of(&chain[..=2]).await;
+            for block in &chain[3..] {
+                node.set_new_tip(block.clone()).await.unwrap();
+                assert_tip_without_block_history(&node, block).await;
+                assert_eq!(Some(block.hash()), stored_tip(&data_dir).await);
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn reorganizations_among_recent_tips_are_followed() {
+            // The node adopts block 1 and follows the chain to block 4. Then
+            // forks replace the last one, two and three blocks.
+            let chain = chain(4);
+            for fork_parent in 1..=3 {
+                let (mut node, data_dir) = adopter_of(&chain[..=1]).await;
+                for block in &chain[2..] {
+                    node.set_new_tip(block.clone()).await.unwrap();
+                }
+
+                let fork = block_with_num_puts(NETWORK, &chain[fork_parent], 2, 3);
+                node.set_new_tip(fork.clone()).await.unwrap();
+                assert_tip_without_block_history(&node, &fork).await;
+                assert_eq!(Some(fork.hash()), stored_tip(&data_dir).await);
+
+                // The fork can be built on.
+                let child = block_with_num_puts(NETWORK, &fork, 2, 3);
+                node.set_new_tip(child.clone()).await.unwrap();
+                assert_tip_without_block_history(&node, &child).await;
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn tip_whose_parent_is_not_a_recent_tip_is_refused_and_changes_nothing() {
+            let chain = chain(3);
+            let (mut node, data_dir) = adopter_of(&chain).await;
+
+            // The parent of the adopted block is not known to the node.
+            let sibling = block_with_num_puts(NETWORK, &chain[2], 2, 3);
+            let unrelated = block_with_num_puts(NETWORK, &sibling, 2, 3);
+            for refused in [sibling, unrelated, chain[0].clone()] {
+                assert!(node.set_new_tip(refused).await.is_err());
+                assert_tip_without_block_history(&node, &chain[3]).await;
+                assert_eq!(Some(chain[3].hash()), stored_tip(&data_dir).await);
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn node_restarts_from_the_tip_it_last_followed() {
+            let chain = chain(4);
+            let data_dir = {
+                let (mut node, data_dir) = adopter_of(&chain[..=2]).await;
+                node.set_new_tip(chain[3].clone()).await.unwrap();
+                node.flush_databases().await.unwrap();
+                data_dir
+            };
+
+            let mut restarted = node_on(&data_dir).await;
+            assert_tip_without_block_history(&restarted, &chain[3]).await;
+
+            // The restarted node follows the chain.
+            restarted.set_new_tip(chain[4].clone()).await.unwrap();
+            assert_tip_without_block_history(&restarted, &chain[4]).await;
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn light_node_starts_from_block_storage_if_stored_tip_cannot_be_recovered() {
+            let chain = chain(3);
+            let data_dir = {
+                let (mut node, data_dir) = adopter_of(&chain[..=1]).await;
+                node.flush_databases().await.unwrap();
+
+                // Store a tip that is not the child of the block that the
+                // mutator set is synced to.
+                node.chain
+                    .archival_state()
+                    .write_tip_file(&chain[3])
+                    .await
+                    .unwrap();
+                data_dir
+            };
+
+            let restarted = node_on(&data_dir).await;
+            assert!(restarted.chain.tip().header().height.is_genesis());
+            assert_eq!(Some(chain[0].hash()), stored_tip(&data_dir).await);
+            let archival_mutator_set = &restarted.chain.archival_state().archival_mutator_set;
+            assert_eq!(chain[0].hash(), archival_mutator_set.get_sync_label());
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn node_type_can_be_changed_at_every_restart() {
+            let chain = chain(4);
+            let data_dir = unit_test_data_directory(NETWORK).unwrap();
+
+            // An archival node stores block 1.
+            {
+                let mut node = node_of_type_on(NodeType::Archival, &data_dir).await;
+                node.set_new_tip(chain[1].clone()).await.unwrap();
+                assert_eq!(None, stored_tip(&data_dir).await);
+                node.flush_databases().await.unwrap();
+            }
+
+            // As a light node, it continues from block 1, follows block 2 and
+            // adopts block 4. It stores none of them.
+            {
+                let mut light = node_on(&data_dir).await;
+                assert_eq!(chain[1].hash(), light.chain.tip_hash());
+                assert_eq!(Some(chain[1].hash()), stored_tip(&data_dir).await);
+                assert_wallet_utxos(&light, 1, 0).await;
+                light.set_new_tip(chain[2].clone()).await.unwrap();
+                receive_mutator_set(&light, &chain).await;
+                light
+                    .adopt_tip(
+                        chain[4].clone(),
+                        &chain[3].mutator_set_accumulator_after().unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_wallet_utxos(&light, 1, 0).await;
+                let stored_block = light.chain.archival_state().get_tip().await;
+                assert_eq!(chain[1].hash(), stored_block.hash());
+                light.flush_databases().await.unwrap();
+            }
+
+            // As an archival node, it continues from block 1 and stores the
+            // blocks that it missed.
+            let mut archival = node_of_type_on(NodeType::Archival, &data_dir).await;
+            assert_eq!(chain[1].hash(), archival.chain.tip_hash());
+            let stored_blocks = archival.chain.archival_state_mut();
+            stored_blocks.recover().await.unwrap();
+            stored_blocks.assert_consistent(&chain[1]).await;
+            assert_wallet_utxos(&archival, 1, 0).await;
+            for block in &chain[2..] {
+                archival.set_new_tip(block.clone()).await.unwrap();
+                let archival_state = archival.chain.archival_state();
+                archival_state.assert_consistent(block).await;
+            }
+            assert_wallet_utxos(&archival, 1, 0).await;
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn light_node_continues_from_where_it_got_to_as_archival_node() {
+            // The node adopts block 4 as a light node. As an archival node, it
+            // then stores blocks up to any height before it is light again.
+            let chain = chain(6);
+            for num_stored in 0..=6 {
+                let data_dir = {
+                    let (mut light, data_dir) = adopter_of(&chain[..=4]).await;
+                    light.flush_databases().await.unwrap();
+                    data_dir
+                };
+
+                {
+                    let mut archival = node_of_type_on(NodeType::Archival, &data_dir).await;
+                    let stored_blocks = archival.chain.archival_state_mut();
+                    stored_blocks.recover().await.unwrap();
+                    for block in &chain[1..=num_stored] {
+                        archival.set_new_tip(block.clone()).await.unwrap();
+                    }
+                    archival.flush_databases().await.unwrap();
+                }
+
+                // The tip that the light node stored is the child of block 3.
+                let light_again = node_on(&data_dir).await;
+                let expected_tip = &chain[if num_stored == 3 { 4 } else { num_stored }];
+                assert_eq!(expected_tip.hash(), light_again.chain.tip_hash());
+                assert_eq!(Some(expected_tip.hash()), stored_tip(&data_dir).await);
+                let archival_state = light_again.chain.archival_state();
+                assert_eq!(
+                    expected_tip.mutator_set_accumulator_after().unwrap().hash(),
+                    archival_state.archival_mutator_set.ams().hash().await
+                );
+                assert_wallet_utxos(&light_again, 1, 0).await;
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn archival_node_does_not_adopt_a_tip() {
+            use libp2p::PeerId;
+            use neptune_primitives::difficulty_control::ProofOfWork;
+
+            use crate::state::tip_search::TipCandidate;
+            use crate::state::tip_search::TipSearch;
+
+            let chain = chain(2);
+            let data_dir = unit_test_data_directory(NETWORK).unwrap();
+            let mut node = node_of_type_on(NodeType::Archival, &data_dir).await;
+            receive_mutator_set(&node, &chain).await;
+            let candidate = TipCandidate {
+                block: chain[2].clone(),
+                parent_accumulator: chain[1].mutator_set_accumulator_after().unwrap(),
+                work_since_activation: ProofOfWork::zero(),
+            };
+            let mut tip_search = TipSearch::new(1);
+            assert!(tip_search.offer(PeerId::random(), candidate).is_some());
+            node.net.tip_search = Some(tip_search);
+
+            let tip_hash = chain[2].hash();
+            assert!(!node.adopt_tip_chosen_by_search(tip_hash).await.unwrap());
+            let archival_state = node.chain.archival_state();
+            assert_eq!(chain[0].hash(), node.chain.tip_hash());
+            assert_eq!(
+                chain[0].hash(),
+                archival_state.archival_mutator_set.get_sync_label()
+            );
+            assert_eq!(None, stored_tip(&data_dir).await);
+        }
+
+        /// Assert that the wallet has the given numbers of UTXOs that are
+        /// unspent on the chain of the tip, and UTXOs that are not on it, and
+        /// that the former have valid membership proofs.
+        async fn assert_wallet_utxos(node: &GlobalState, num_unspent: usize, num_unsynced: usize) {
+            let status = node.get_wallet_status_for_tip().await;
+            assert_eq!(num_unspent, status.synced_unspent(None).count());
+            assert_eq!(num_unsynced, status.num_unsynced());
+
+            let validator = node.utxo_validator();
+            let tip_mutator_set = node.chain.tip_mutator_set_after();
+            let monitored_utxos = node.wallet_state.wallet_db.monitored_utxos();
+            let mut num_valid_membership_proofs = 0;
+            for monitored_utxo in monitored_utxos.get_all().await {
+                let item = Tip5::hash(&monitored_utxo.utxo);
+                let is_valid = validator
+                    .fetch_ms_membership_proof(&monitored_utxo)
+                    .await
+                    .is_some_and(|proof| tip_mutator_set.verify(item, &proof));
+                num_valid_membership_proofs += usize::from(is_valid);
+            }
+            assert_eq!(num_unspent, num_valid_membership_proofs);
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn wallet_utxo_from_before_adopted_block_stays_spendable() {
+            let chain = chain(4);
+            let (mut node, _) = adopter_of(&chain[..=2]).await;
+            assert_wallet_utxos(&node, 1, 0).await;
+
+            for block in &chain[3..] {
+                node.set_new_tip(block.clone()).await.unwrap();
+                assert_wallet_utxos(&node, 1, 0).await;
+            }
+        }
+
+        async fn premine(node: &GlobalState) -> MonitoredUtxo {
+            node.wallet_state
+                .wallet_db
+                .monitored_utxo_by_list_index(0)
+                .await
+        }
+
+        /// A child of the node's tip that spends the wallet's premine UTXO.
+        async fn block_spending_premine(node: &GlobalState) -> Block {
+            let premine = premine(node).await;
+            let membership_proof = node
+                .utxo_validator()
+                .fetch_ms_membership_proof(&premine)
+                .await
+                .unwrap();
+            let removal_record = node
+                .chain
+                .tip_mutator_set_after()
+                .drop(Tip5::hash(&premine.utxo), &membership_proof);
+            let (block, _) = make_mock_block_with_inputs_and_outputs(
+                node.chain.tip(),
+                vec![removal_record],
+                vec![],
+                None,
+                GenerationSpendingKey::derive_from_seed(random()),
+                random(),
+                NETWORK,
+            );
+
+            block
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn wallet_utxo_spent_before_adopted_block_is_spent() {
+            let mut node = node_on(&unit_test_data_directory(NETWORK).unwrap()).await;
+            let spending_block = block_spending_premine(&node).await;
+            let tip = block_with_num_puts(NETWORK, &spending_block, 2, 3);
+            let chain = [Block::genesis(NETWORK), spending_block, tip];
+            receive_mutator_set(&node, &chain).await;
+            node.adopt_tip(
+                chain[2].clone(),
+                &chain[1].mutator_set_accumulator_after().unwrap(),
+            )
+            .await
+            .unwrap();
+
+            // The wallet has not seen the block that spent the UTXO.
+            assert_eq!(
+                MonitoredUtxoSpentStatus::Unspent,
+                premine(&node).await.spent
+            );
+            assert_wallet_utxos(&node, 0, 0).await;
+            let status = node.get_wallet_status_for_tip().await;
+            assert_eq!(1, status.synced_spent(None).count());
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn wallet_utxo_marked_as_spent_is_unspent_if_adopted_chain_does_not_spend_it() {
+            let chain = chain(2);
+            let mut node = node_on(&unit_test_data_directory(NETWORK).unwrap()).await;
+            let wallet_db = &mut node.wallet_state.wallet_db;
+            wallet_db
+                .mark_mutxo_as_spent_known_block(0, random(), Timestamp::now(), 1u64.into())
+                .await;
+            receive_mutator_set(&node, &chain).await;
+            node.adopt_tip(
+                chain[2].clone(),
+                &chain[1].mutator_set_accumulator_after().unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_wallet_utxos(&node, 1, 0).await;
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn wallet_utxo_is_unspent_once_its_spend_is_reorganized_away() {
+            // The spending block is the last, second last or third last block
+            // that the fork replaces.
+            let chain = chain(1);
+            for num_blocks_after_spend in 0..=2 {
+                let (mut node, _) = adopter_of(&chain).await;
+                let spending_block = block_spending_premine(&node).await;
+                let spending_height = spending_block.header().height;
+                node.set_new_tip(spending_block).await.unwrap();
+                for _ in 0..num_blocks_after_spend {
+                    let block = block_with_num_puts(NETWORK, node.chain.tip(), 2, 3);
+                    node.set_new_tip(block).await.unwrap();
+                }
+                assert_wallet_utxos(&node, 0, 0).await;
+                let spent = premine(&node).await.spent;
+                assert!(matches!(
+                    spent,
+                    MonitoredUtxoSpentStatus::SpentIn { block_height, .. }
+                        if block_height == spending_height
+                ));
+
+                // The UTXO stays unspent when the reorganized blocks are no
+                // longer among the recent ones.
+                let fork = block_with_num_puts(NETWORK, &chain[1], 2, 3);
+                node.set_new_tip(fork).await.unwrap();
+                assert_wallet_utxos(&node, 1, 0).await;
+                for _ in 0..5 {
+                    let block = block_with_num_puts(NETWORK, node.chain.tip(), 2, 3);
+                    node.set_new_tip(block).await.unwrap();
+                    assert_wallet_utxos(&node, 1, 0).await;
+                }
+
+                // The fork can spend it again.
+                let respending_block = block_spending_premine(&node).await;
+                node.set_new_tip(respending_block).await.unwrap();
+                assert_wallet_utxos(&node, 0, 0).await;
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn wallet_utxo_spent_in_block_that_wallet_missed_in_a_crash_is_spent() {
+            let (data_dir, spending_block) = {
+                let (mut node, data_dir) = adopter_of(&chain(1)).await;
+                node.flush_databases().await.unwrap();
+
+                // Stop the node before the wallet is updated.
+                let spending_block = block_spending_premine(&node).await;
+                node.set_new_tip_without_block_history(&spending_block)
+                    .await
+                    .unwrap();
+                (data_dir, spending_block)
+            };
+
+            let restarted = node_on(&data_dir).await;
+            assert_eq!(spending_block.hash(), restarted.chain.tip_hash());
+            assert_ne!(
+                spending_block.hash(),
+                restarted.wallet_state.wallet_db.get_sync_label()
+            );
+            assert_wallet_utxos(&restarted, 0, 0).await;
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn wallet_utxo_is_spendable_until_its_block_is_reorganized_away() {
+            let chain = chain(2);
+            let (mut node, _) = adopter_of(&chain).await;
+
+            let key = node
+                .wallet_state
+                .wallet_entropy
+                .nth_generation_spending_key_for_tests(0);
+            let (mined, composer_utxos) = make_mock_block(&chain[2], None, key, random(), NETWORK);
+            let num_mined_utxos = composer_utxos.len();
+            assert_ne!(0, num_mined_utxos);
+            node.wallet_state.add_expected_utxos(composer_utxos).await;
+            node.set_new_tip(mined.clone()).await.unwrap();
+            assert_wallet_utxos(&node, 1 + num_mined_utxos, 0).await;
+
+            let child = block_with_num_puts(NETWORK, &mined, 2, 3);
+            node.set_new_tip(child).await.unwrap();
+            assert_wallet_utxos(&node, 1 + num_mined_utxos, 0).await;
+
+            let fork = block_with_num_puts(NETWORK, &chain[2], 2, 3);
+            node.set_new_tip(fork).await.unwrap();
+            assert_wallet_utxos(&node, 1, num_mined_utxos).await;
+        }
     }
 
     mod claim_utxo {

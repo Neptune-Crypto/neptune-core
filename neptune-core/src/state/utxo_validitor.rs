@@ -19,8 +19,14 @@ pub(crate) enum UtxoValidator<'a> {
 
     /// The node maintains an archival state, so it can get all required
     /// membership proofs on-demand at the time when they are needed from the
-    /// archival mutator set.
-    Archival(&'a ArchivalState),
+    /// archival mutator set. Using the knowledge of all historical blocks,
+    /// most checks can be made even faster.
+    FullArchival(&'a ArchivalState),
+
+    /// The node maintains an archival mutator set, from which it can get all
+    /// required membership proofs on-demand, but the tip and its ancestors
+    /// are not in the block storage.
+    WithoutBlockHistory(&'a ArchivalState),
 }
 
 impl<'a> UtxoValidator<'a> {
@@ -51,7 +57,27 @@ impl<'a> UtxoValidator<'a> {
                     MonitoredUtxoState::Unsynced
                 }
             }
-            UtxoValidator::Archival(archival_state) => {
+            UtxoValidator::WithoutBlockHistory(archival_state) => {
+                let ams = archival_state.archival_mutator_set.ams();
+
+                let aocl_leaf = ams.aocl.try_get_leaf(monitored_utxo.aocl_leaf_index).await;
+                let addition_record = monitored_utxo.addition_record();
+                if aocl_leaf != Some(addition_record.canonical_commitment) {
+                    return MonitoredUtxoState::Unsynced;
+                }
+
+                // Don't trust that all blocks were scanned for spends. Just use
+                // the archival mutator set to check if the UTXO is spent.
+                let is_spent = ams
+                    .absolute_index_set_was_applied(monitored_utxo.absolute_indices())
+                    .await;
+                if is_spent {
+                    MonitoredUtxoState::Spent(spent_height)
+                } else {
+                    MonitoredUtxoState::SyncedAndUnspent
+                }
+            }
+            UtxoValidator::FullArchival(archival_state) => {
                 let synced = {
                     let (block_hash, _, block_height) = monitored_utxo.confirmed_in_block;
                     archival_state
@@ -129,7 +155,8 @@ mod tests {
                 UtxoValidator::Light {
                     tip: tip_digest, ..
                 } => monitored_utxo.get_membership_proof_for_block(*tip_digest),
-                UtxoValidator::Archival(archival_state) => {
+                UtxoValidator::FullArchival(archival_state)
+                | UtxoValidator::WithoutBlockHistory(archival_state) => {
                     let item = Tip5::hash(&monitored_utxo.utxo);
                     archival_state
                         .archival_mutator_set

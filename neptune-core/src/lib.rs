@@ -76,6 +76,7 @@ use tracing::info;
 use tracing::warn;
 
 use crate::application::config::identity::resolve_identity;
+use crate::application::config::node_type::NodeType;
 use crate::application::json_rpc::server::rpc::RpcServer;
 use crate::application::loops::channel::MainToMiner;
 use crate::application::loops::channel::MinerToMain;
@@ -137,6 +138,19 @@ pub async fn initialize(
     DataDirectory::create_dir_if_not_exists(&data_directory.root_dir_path()).await?;
     info!("Data directory is {}", data_directory);
 
+    // Discard a tip stored outside of the block storage if it is no longer
+    // valid. The node then starts without it.
+    let is_archival = cli_args.node_type == NodeType::Archival;
+    if !is_archival {
+        let tip = ArchivalState::read_tip_file(&data_directory).await?;
+        if let Some(tip) = tip.filter(|tip| !tip.header().height.is_genesis()) {
+            if tip.validate_block_proof(cli_args.network).await.is_err() {
+                warn!("Tip stored outside of the block storage is not valid. Discarding it.");
+                ArchivalState::remove_tip_file(&data_directory).await?;
+            }
+        }
+    }
+
     // Initialize global state
     let genesis = Block::genesis(cli_args.network);
     let global_state = GlobalState::try_new(
@@ -154,14 +168,16 @@ pub async fn initialize(
     let mut global_state_lock =
         GlobalStateLock::from_global_state(global_state, rpc_server_to_main_tx.clone(), peers);
 
-    // Ensure archival state is consistent.
-    global_state_lock
-        .lock_guard_mut()
-        .await
-        .chain
-        .archival_state_mut()
-        .recover()
-        .await?;
+    // Ensure archival state is consistent, if maintained.
+    if is_archival {
+        global_state_lock
+            .lock_guard_mut()
+            .await
+            .chain
+            .archival_state_mut()
+            .recover()
+            .await?;
+    }
 
     // Construct the broadcast channel to communicate from the main task to peer tasks
     let (main_to_peer_broadcast_tx, _main_to_peer_broadcast_rx) =
@@ -191,7 +207,8 @@ pub async fn initialize(
 
     // If current tip is invalid, roll back to most recent checkpoint.
     let tip = global_state_lock.lock_guard().await.chain.tip().to_owned();
-    if !tip.header().height.is_genesis()
+    if is_archival
+        && !tip.header().height.is_genesis()
         && tip.validate_block_proof(cli_args.network).await.is_err()
     {
         info!("tip height was {} prior to rollback", tip.header().height);

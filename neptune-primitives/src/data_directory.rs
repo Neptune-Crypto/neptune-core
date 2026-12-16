@@ -222,6 +222,12 @@ impl DataDirectory {
         self.database_dir_path().join("mutator_set_import")
     }
 
+    /// Where the tip is kept by a node that does not keep it in the block
+    /// storage.
+    pub fn tip_file_path(&self) -> PathBuf {
+        self.database_dir_path().join("tip.bin")
+    }
+
     ///////////////////////////////////////////////////////////////////////////
     ///
     /// The archival block MMR database directory path

@@ -37,6 +37,7 @@ use num_traits::Zero;
 use tracing::error;
 
 use crate::application::config::auto_consolidation::AutoConsolidationSettings;
+use crate::application::config::node_type::NodeType;
 use crate::application::config::parser::multiaddr::parse_to_multiaddr;
 use crate::application::config::parser::CliArgsParseError;
 use crate::state::mining::block_proposal::BlockProposalRejectError;
@@ -727,6 +728,13 @@ pub struct Args {
     /// Example: `neptune-core --scan-keys 42`
     #[clap(long)]
     pub(crate) scan_keys: Option<usize>,
+
+    /// What this node stores of the blockchain. Can be changed at every start.
+    ///
+    /// A light node that is restarted as archival continues from the last
+    /// block that it stored, and downloads the blocks after that.
+    #[clap(long, value_enum, default_value_t)]
+    pub(crate) node_type: NodeType,
 
     /// Construct and maintain a UTXO index
     ///

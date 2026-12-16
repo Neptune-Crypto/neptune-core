@@ -1600,14 +1600,16 @@ impl PeerLoopHandler {
 
                 info!("Received full archival mutator set. Now validating.");
                 peer_state_info.archival_mutator_set_download = None;
-                let valid = self
+                let data_dir = self
                     .global_state_lock
-                    .lock_guard_mut()
-                    .await
-                    .chain
-                    .archival_state_mut()
-                    .import_mutator_set(frame.block_hash, download.expected)
-                    .await?;
+                    .lock(|state| state.chain.archival_state().data_dir().clone())
+                    .await;
+                let valid = ArchivalState::validate_received_mutator_set(
+                    &data_dir,
+                    frame.block_hash,
+                    download.expected,
+                )
+                .await?;
                 if !valid {
                     warn!("Archival mutator set received from peer does not validate");
                     self.punish(NegativePeerSanction::InvalidArchivalMutatorSet)
@@ -1615,9 +1617,12 @@ impl PeerLoopHandler {
                     return Ok(KEEP_CONNECTION_ALIVE);
                 }
                 info!(
-                    "Adopted the archival mutator set as of block {} from peer",
+                    "Archival mutator set as of block {} is valid",
                     frame.block_hash
                 );
+                self.to_main_tx
+                    .send(PeerTaskToMain::ArchivalMutatorSet(frame.block_hash))
+                    .await?;
                 Ok(KEEP_CONNECTION_ALIVE)
             }
             PeerMessage::BlockNotificationRequest => {
@@ -7137,9 +7142,44 @@ mod tests {
             setup
         }
 
+        /// The messages sent to main loop, apart from those about the
+        /// connection itself.
+        fn messages_to_main(setup: &mut TestSetup) -> Vec<PeerTaskToMain> {
+            std::iter::from_fn(|| setup.to_main_rx.try_recv().ok())
+                .filter(|message| {
+                    !matches!(
+                        message,
+                        PeerTaskToMain::NewPeer(_) | PeerTaskToMain::DroppedPeer(_)
+                    )
+                })
+                .collect()
+        }
+
+        /// Assert that main loop was told, once, that the set as of the block
+        /// can be installed, and that the peer loop installed nothing.
+        async fn assert_passed_to_main_loop_without_state_change(
+            receiver: &mut TestSetup,
+            block_hash: Digest,
+        ) {
+            let messages = messages_to_main(receiver);
+            assert!(
+                matches!(messages[..], [PeerTaskToMain::ArchivalMutatorSet(hash)] if hash == block_hash)
+            );
+
+            let state = receiver
+                .peer_loop_handler
+                .global_state_lock
+                .lock_guard()
+                .await;
+            let genesis_hash = Block::genesis(NETWORK).hash();
+            let set = &state.chain.archival_state().archival_mutator_set;
+            assert_eq!(genesis_hash, set.get_sync_label());
+            assert_eq!(genesis_hash, state.chain.tip_hash());
+        }
+
         #[traced_test]
         #[apply(shared_tokio_runtime)]
-        async fn the_set_is_served_once_and_adopted_after_validation() {
+        async fn the_set_is_served_once_and_passed_to_main_loop_after_validation() {
             let (mut sender, frame) =
                 serving_node(cli_args::Args::default_with_network(NETWORK)).await;
             let tip_hash = frame.block_hash;
@@ -7164,10 +7204,9 @@ mod tests {
             assert!(banned.is_err(), "the second download must ban");
             assert!(standing(&sender) <= sender_standing_before - 1000);
 
-            // The receiver asks, gets the frame, validates and adopts.
+            // The receiver asks, gets the frame, validates and tells main loop.
             let mut receiver = receiving_node().await;
             let receiver_standing_before = standing(&receiver);
-            let expected = blocks().await[3].mutator_set_accumulator_after().unwrap();
             let own_request = ArchivalMutatorSetRequest::solve(
                 tip_hash,
                 0,
@@ -7205,19 +7244,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let state = receiver
-                .peer_loop_handler
-                .global_state_lock
-                .lock_guard()
-                .await;
-            let set = &state.chain.archival_state().archival_mutator_set;
-            assert_eq!(tip_hash, set.get_sync_label());
-            assert_eq!(expected.hash(), set.ams().accumulator().await.hash());
-            let stored_block = state.chain.archival_state().get_block(tip_hash).await;
-            assert!(
-                stored_block.unwrap().is_none(),
-                "the set is adopted for a block that the receiver does not have"
-            );
+            assert_passed_to_main_loop_without_state_change(&mut receiver, tip_hash).await;
             assert_eq!(
                 receiver_standing_before,
                 standing(&receiver),
@@ -7227,7 +7254,7 @@ mod tests {
 
         #[traced_test]
         #[apply(shared_tokio_runtime)]
-        async fn a_set_in_several_frames_is_asked_for_frame_by_frame_and_adopted() {
+        async fn a_set_in_several_frames_is_asked_for_frame_by_frame_and_passed_to_main_loop() {
             let (sender, _frame) =
                 serving_node(cli_args::Args::default_with_network(NETWORK)).await;
             let tip_hash = blocks().await[3].hash();
@@ -7294,15 +7321,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let expected = blocks().await[3].mutator_set_accumulator_after().unwrap();
-            let state = receiver
-                .peer_loop_handler
-                .global_state_lock
-                .lock_guard()
-                .await;
-            let set = &state.chain.archival_state().archival_mutator_set;
-            assert_eq!(tip_hash, set.get_sync_label());
-            assert_eq!(expected.hash(), set.ams().accumulator().await.hash());
+            assert_passed_to_main_loop_without_state_change(&mut receiver, tip_hash).await;
         }
 
         #[traced_test]

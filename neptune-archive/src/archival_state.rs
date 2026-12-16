@@ -291,22 +291,35 @@ impl ArchivalState {
         Ok(current_len + bytes.len() as u64)
     }
 
-    /// Adopt the mutator set received for `block_hash` if it validates
-    /// against `expected`, the accumulator after that block. The set is
-    /// rebuilt in a database of its own first and only then copied over
-    /// the live set. The import directory is removed either way.
-    pub async fn import_mutator_set(
-        &mut self,
+    /// Where the archival mutator set received from a peer is rebuilt.
+    fn received_archival_ms_path(data_dir: &DataDirectory) -> PathBuf {
+        data_dir.mutator_set_import_dir_path().join("candidate")
+    }
+
+    /// Rebuild the mutator set received for `block_hash` in a database of its
+    /// own, and return whether it validates against `expected`, the
+    /// accumulator after that block.
+    ///
+    /// The node's own mutator set is neither read nor changed. A valid set is
+    /// kept for [`Self::install_received_mutator_set`]. An invalid one is
+    /// deleted.
+    pub async fn validate_received_mutator_set(
+        data_dir: &DataDirectory,
         block_hash: Digest,
         expected: MutatorSetAccumulator,
     ) -> Result<bool> {
-        let dir = self.data_dir.mutator_set_import_dir_path();
+        let dir = data_dir.mutator_set_import_dir_path();
         let stream_path = dir.join(format!("{}.bin", block_hash.to_hex()));
-        let candidate_db_path = dir.join("candidate");
+        let candidate_db_path = Self::received_archival_ms_path(data_dir);
 
-        // The candidate is rebuilt from the stream in a database of its
-        // own, in a task of its own so that malformed data panics nothing
-        // else. The file is local, so reading it blocks only briefly.
+        // Start over if an earlier set was rebuilt but not installed.
+        if tokio::fs::try_exists(&candidate_db_path).await? {
+            tokio::fs::remove_dir_all(&candidate_db_path).await?;
+        }
+
+        // The candidate is rebuilt from the stream in a task of its own so
+        // that malformed data panics nothing else. The file is local, so
+        // reading it blocks only briefly.
         let open = {
             let options = create_db_if_missing();
             NeptuneLevelDb::new(&candidate_db_path, &options)
@@ -324,31 +337,137 @@ impl ArchivalState {
                 .await?;
             let valid = candidate.get_sync_label() == block_hash
                 && candidate.ams().accumulator().await.hash() == expected.hash();
-            Ok::<_, std::io::Error>(valid.then(|| candidate.db()))
+            Ok::<_, std::io::Error>(valid)
         })
         .await;
-        let valid_db = match rebuilt {
-            Ok(Ok(valid_db)) => valid_db,
+        let valid = match rebuilt {
+            Ok(Ok(valid)) => valid,
             Ok(Err(error)) => {
                 warn!("Received archival mutator set does not decode: {error}");
-                None
+                false
             }
             Err(_) => {
                 warn!("Rebuilding the received archival mutator set panicked");
-                None
+                false
             }
         };
-        let valid = valid_db.is_some();
-        if let Some(candidate_db) = valid_db {
+        if !valid {
+            tokio::fs::remove_dir_all(&dir).await?;
+        }
+
+        Ok(valid)
+    }
+
+    /// Replace the mutator set with the one received for `block_hash`, which
+    /// [`Self::validate_received_mutator_set`] must have found valid.
+    ///
+    /// Returns an error, and changes nothing, if there is no such set.
+    pub async fn install_received_mutator_set(&mut self, block_hash: Digest) -> Result<()> {
+        let candidate_db_path = Self::received_archival_ms_path(&self.data_dir);
+        ensure!(
+            tokio::fs::try_exists(&candidate_db_path).await?,
+            "No archival mutator set was received"
+        );
+
+        // Close the received database before its directory is removed.
+        {
+            let open = {
+                let options = create_db_if_missing();
+                NeptuneLevelDb::new(&candidate_db_path, &options)
+            };
+            let candidate = RustyArchivalMutatorSet::connect(open.await?).await;
+            let sync_label = candidate.get_sync_label();
+            ensure!(
+                sync_label == block_hash,
+                "Received archival mutator set is synced to {sync_label:x}, not to {block_hash:x}"
+            );
+
             let mut live = self.archival_mutator_set.db();
             let reconnect = live.clone();
+            let candidate_db = candidate.db();
             tokio::task::spawn_blocking(move || live.replace_contents_blocking(&candidate_db))
                 .await?;
             self.archival_mutator_set = RustyArchivalMutatorSet::connect(reconnect).await;
             self.archival_mutator_set.restore_or_new().await;
         }
-        tokio::fs::remove_dir_all(&dir).await?;
-        Ok(valid)
+
+        tokio::fs::remove_dir_all(self.data_dir.mutator_set_import_dir_path()).await?;
+
+        Ok(())
+    }
+
+    /// The directory that the node's data is stored in.
+    pub fn data_dir(&self) -> &DataDirectory {
+        &self.data_dir
+    }
+
+    /// The tip that was last stored outside of the block storage. `None` if
+    /// there is no such tip, or if it does not decode.
+    pub async fn read_tip_file(data_dir: &DataDirectory) -> Result<Option<Block>> {
+        let bytes = match tokio::fs::read(data_dir.tip_file_path()).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let tip = bincode::deserialize(&bytes);
+        if let Err(error) = &tip {
+            warn!("Tip stored outside of the block storage does not decode: {error}");
+        }
+
+        Ok(tip.ok())
+    }
+
+    /// Store the block as the tip outside of the block storage, in place of
+    /// any tip stored there before.
+    pub async fn write_tip_file(&self, tip: &Block) -> Result<()> {
+        // Make the new tip visible only when it is completely written.
+        let path = self.data_dir.tip_file_path();
+        let partial = path.with_extension("partial");
+        let mut file = tokio::fs::File::create(&partial).await?;
+        file.write_all(&bincode::serialize(tip)?).await?;
+        file.sync_all().await?;
+        tokio::fs::rename(&partial, &path).await?;
+
+        Ok(())
+    }
+
+    /// Delete the tip stored outside of the block storage, if any.
+    pub async fn remove_tip_file(data_dir: &DataDirectory) -> Result<()> {
+        match tokio::fs::remove_file(data_dir.tip_file_path()).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// The tip stored outside of the block storage, with the archival mutator
+    /// set being the one after it.
+    ///
+    /// The mutator set is updated with the tip if it is the one after the
+    /// tip's parent. If the mutator set can not be made to match the tip, the
+    /// stored tip is deleted and `None` is returned.
+    pub async fn recover_tip_from_file(&mut self) -> Result<Option<Block>> {
+        let tip = Self::read_tip_file(&self.data_dir).await?;
+        let sync_label = self.archival_mutator_set.get_sync_label();
+        let tip = match tip {
+            Some(tip) if sync_label == tip.hash() => Some(tip),
+            Some(tip) if sync_label == tip.header().prev_block_digest => self
+                .update_mutator_set_without_stored_blocks(&tip, &[])
+                .await
+                .is_ok()
+                .then_some(tip),
+            Some(_) => {
+                warn!(
+                    "Archival mutator set does not match tip stored outside of the block storage."
+                );
+                None
+            }
+            None => None,
+        };
+        if tip.is_none() {
+            Self::remove_tip_file(&self.data_dir).await?;
+        }
+
+        Ok(tip)
     }
 
     /// Whether the archival mutator set and the archival block MMR can resolve
@@ -842,6 +961,18 @@ impl ArchivalState {
     /// archival state update is finished.
     pub async fn recover(&mut self) -> Result<()> {
         let tip = self.get_tip().await;
+
+        // Start over from the genesis block if MSA is synced to an unknown
+        // block.
+        let sync_label = self.archival_mutator_set.get_sync_label();
+        if !self.block_is_stored(sync_label).await {
+            warn!(
+                "Archival mutator set is the one after a block that is not stored. Rebuilding it \
+                 from the stored blocks. This may take a while."
+            );
+            let genesis = self.genesis_block().to_owned();
+            self.update_mutator_set(&genesis).await?;
+        }
 
         // Since the sub-parts of the archival state handle reorganizations,
         // all we have to do is to call the tip updater again. Then all parts
@@ -3080,13 +3211,26 @@ mod tests {
         }
         assert_eq!(total_len, received);
 
-        // What was served is adopted.
+        // What was served is valid and can be installed, once.
         let expected = genesis.mutator_set_accumulator_after().unwrap();
         assert!(
+            ArchivalState::validate_received_mutator_set(
+                &archival_state.data_dir,
+                genesis.hash(),
+                expected.clone()
+            )
+            .await
+            .unwrap()
+        );
+        archival_state
+            .install_received_mutator_set(genesis.hash())
+            .await
+            .unwrap();
+        assert!(
             archival_state
-                .import_mutator_set(genesis.hash(), expected.clone())
+                .install_received_mutator_set(genesis.hash())
                 .await
-                .unwrap()
+                .is_err()
         );
         assert_eq!(
             expected.hash(),
@@ -3102,6 +3246,65 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn received_mutator_set_replaces_own_only_when_installed() {
+        let network = Network::Main;
+        let genesis = Block::genesis(network);
+        let block = block_with_num_puts(network, &genesis, 2, 3);
+        let expected = block.mutator_set_accumulator_after().unwrap();
+        let mut server = make_test_archival_state(network, false).await;
+        server
+            .update_mutator_set_without_stored_blocks(&block, &[])
+            .await
+            .unwrap();
+        let (path, _) = server
+            .snapshot_mutator_set(block.hash())
+            .await
+            .unwrap()
+            .unwrap();
+        let stream = std::fs::read(path).unwrap();
+
+        // Validate twice, as happens if the first set is never installed.
+        let mut archive = make_test_archival_state(network, false).await;
+        for _ in 0..2 {
+            archive
+                .receive_mutator_set_frame(block.hash(), 0, &stream)
+                .await
+                .unwrap();
+            assert!(
+                ArchivalState::validate_received_mutator_set(
+                    &archive.data_dir,
+                    block.hash(),
+                    expected.clone()
+                )
+                .await
+                .unwrap()
+            );
+        }
+
+        // A set for another block is refused.
+        assert!(
+            archive
+                .install_received_mutator_set(genesis.hash())
+                .await
+                .is_err()
+        );
+        let own = &archive.archival_mutator_set;
+        assert_eq!(genesis.hash(), own.get_sync_label());
+        assert_eq!(
+            genesis.mutator_set_accumulator_after().unwrap().hash(),
+            own.ams().hash().await
+        );
+
+        archive
+            .install_received_mutator_set(block.hash())
+            .await
+            .unwrap();
+        let installed = &archive.archival_mutator_set;
+        assert_eq!(block.hash(), installed.get_sync_label());
+        assert_eq!(expected.hash(), installed.ams().hash().await);
     }
 
     #[traced_test]
@@ -3601,6 +3804,42 @@ mod tests {
     }
 
     #[apply(shared_tokio_runtime)]
+    async fn recover_rebuilds_mutator_set_that_is_synced_to_unknown_block() {
+        let network = Network::Main;
+        for num_stored in 0..=3 {
+            let mut archive = make_test_archival_state(network, true).await;
+            let mut tip = Block::genesis(network);
+            for _ in 0..num_stored {
+                tip = block_with_num_puts(network, &tip, 2, 3);
+                archive.set_new_tip(&tip).await.unwrap();
+            }
+
+            // Two blocks are applied to the mutator set without being stored.
+            let mut unknown = tip.clone();
+            for _ in 0..2 {
+                unknown = block_with_num_puts(network, &unknown, 2, 3);
+                archive
+                    .update_mutator_set_without_stored_blocks(&unknown, &[])
+                    .await
+                    .unwrap();
+            }
+            assert!(!archive.is_consistent(&tip).await);
+
+            archive.recover().await.unwrap();
+            archive.assert_consistent(&tip).await;
+            assert_eq!(
+                tip.mutator_set_accumulator_after().unwrap().hash(),
+                archive.archival_mutator_set.ams().hash().await
+            );
+
+            // The archive can be extended from there.
+            let next = block_with_num_puts(network, &tip, 2, 3);
+            archive.set_new_tip(&next).await.unwrap();
+            archive.assert_consistent(&next).await;
+        }
+    }
+
+    #[apply(shared_tokio_runtime)]
     async fn roll_back_one() {
         let (mut archive, genesis, network) = genesis_setup().await;
 
@@ -3694,6 +3933,94 @@ mod tests {
                 "fork depth {depth}"
             );
         }
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn stored_tip_is_replaced_and_removed() {
+        let network = Network::Main;
+        let genesis = Block::genesis(network);
+        let archive = make_test_archival_state(network, false).await;
+        let block1 = block_with_num_puts(network, &genesis, 2, 3);
+        let block2 = block_with_num_puts(network, &block1, 2, 3);
+        let stored_tip = async || {
+            ArchivalState::read_tip_file(&archive.data_dir)
+                .await
+                .unwrap()
+                .map(|tip| tip.hash())
+        };
+        assert_eq!(None, stored_tip().await);
+
+        archive.write_tip_file(&block1).await.unwrap();
+        assert_eq!(Some(block1.hash()), stored_tip().await);
+        archive.write_tip_file(&block2).await.unwrap();
+        assert_eq!(Some(block2.hash()), stored_tip().await);
+
+        for _ in 0..2 {
+            ArchivalState::remove_tip_file(&archive.data_dir)
+                .await
+                .unwrap();
+            assert_eq!(None, stored_tip().await);
+        }
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn stored_tip_is_recovered_if_mutator_set_is_the_one_after_it_or_after_its_parent() {
+        let network = Network::Main;
+        let genesis = Block::genesis(network);
+        let block1 = block_with_num_puts(network, &genesis, 2, 3);
+        let block2 = block_with_num_puts(network, &block1, 2, 3);
+        let blocks = [block1, block2.clone()];
+
+        for num_applied in [1, 2] {
+            let mut archive = make_test_archival_state(network, false).await;
+            for block in &blocks[..num_applied] {
+                archive
+                    .update_mutator_set_without_stored_blocks(block, &[])
+                    .await
+                    .unwrap();
+            }
+            archive.write_tip_file(&block2).await.unwrap();
+
+            let recovered = archive.recover_tip_from_file().await.unwrap().unwrap();
+            assert_eq!(block2.hash(), recovered.hash());
+            assert_eq!(block2.hash(), archive.archival_mutator_set.get_sync_label());
+            assert_eq!(
+                block2.mutator_set_accumulator_after().unwrap().hash(),
+                archive.archival_mutator_set.ams().hash().await
+            );
+            let stored = ArchivalState::read_tip_file(&archive.data_dir)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(block2.hash(), stored.hash());
+        }
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn stored_tip_is_deleted_if_it_cannot_be_recovered() {
+        let network = Network::Main;
+        let genesis = Block::genesis(network);
+        let block1 = block_with_num_puts(network, &genesis, 2, 3);
+        let block2 = block_with_num_puts(network, &block1, 2, 3);
+
+        // The mutator set is the one after genesis, the grandparent of the
+        // stored tip.
+        let mut archive = make_test_archival_state(network, false).await;
+        archive.write_tip_file(&block2).await.unwrap();
+        assert!(archive.recover_tip_from_file().await.unwrap().is_none());
+        assert!(!archive.data_dir.tip_file_path().exists());
+        assert_eq!(
+            genesis.mutator_set_accumulator_after().unwrap().hash(),
+            archive.archival_mutator_set.ams().hash().await
+        );
+
+        // The stored tip does not decode.
+        std::fs::write(archive.data_dir.tip_file_path(), [1, 2, 3]).unwrap();
+        assert!(archive.recover_tip_from_file().await.unwrap().is_none());
+        assert!(!archive.data_dir.tip_file_path().exists());
+
+        // No tip is stored.
+        assert!(archive.recover_tip_from_file().await.unwrap().is_none());
     }
 
     #[apply(shared_tokio_runtime)]

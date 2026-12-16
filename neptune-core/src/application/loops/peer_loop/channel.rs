@@ -158,6 +158,10 @@ pub(crate) enum PeerTaskToMain {
     /// A peer offers a block to start from. The peer task *must* have
     /// validated the block.
     TipCandidate(PeerId, Box<TipCandidate>),
+
+    /// The archival mutator set as of a block was downloaded and can be
+    /// installed. The peer task *must* have validated the mutator set.
+    ArchivalMutatorSet(Digest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,6 +192,7 @@ impl PeerTaskToMain {
             PeerTaskToMain::PeerWantsSyncBlock(..) => "peer wants sync block",
             PeerTaskToMain::Ban(_) => "node wants to ban a malicious peer",
             PeerTaskToMain::TipCandidate(..) => "tip candidate",
+            PeerTaskToMain::ArchivalMutatorSet(_) => "archival mutator set",
         }
         .to_string()
     }

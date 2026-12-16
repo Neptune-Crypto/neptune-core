@@ -1124,6 +1124,24 @@ impl MainLoopHandler {
                     msa_after,
                 });
             }
+            PeerTaskToMain::ArchivalMutatorSet(block_hash) => {
+                {
+                    let mut state = self.global_state_lock.lock_guard_mut().await;
+                    if !state.adopt_tip_chosen_by_search(block_hash).await? {
+                        debug!("No search for a tip chose block {block_hash:x}. Not adopting it.");
+                        return Ok(());
+                    }
+
+                    info!(
+                        "Adopted block {block_hash:x} of height {} as tip",
+                        state.chain.tip_height()
+                    );
+                    state.net.sync_status = SyncStatus::Synced;
+                    state.flush_databases().await?;
+                }
+
+                self.main_to_miner_tx.send(MainToMiner::NewBlock);
+            }
         }
 
         Ok(())
@@ -3310,5 +3328,120 @@ mod tests {
             Err(TryRecvError::Empty),
             main_to_peer_rx.try_recv().map(drop)
         );
+    }
+
+    #[traced_test]
+    #[apply(shared_tokio_runtime)]
+    async fn downloaded_mutator_set_makes_chosen_block_the_tip_and_restarts_miner() {
+        use libp2p::PeerId;
+        use neptune_archive::archival_state::ArchivalState;
+        use neptune_primitives::difficulty_control::ProofOfWork;
+        use neptune_wallet::mock_block::block_with_num_puts;
+        use num_traits::Zero;
+
+        use crate::application::config::node_type::NodeType;
+        use crate::state::tip_search::TipCandidate;
+        use crate::state::tip_search::TipSearch;
+
+        let network = Network::Main;
+        let cli = cli_args::Args {
+            guess: true,
+            node_type: NodeType::Light,
+            ..cli_args::Args::default_with_network(network)
+        };
+        let genesis = Block::genesis(network);
+        let block1 = block_with_num_puts(network, &genesis, 2, 3);
+        let block2 = block_with_num_puts(network, &block1, 2, 3);
+
+        // Take the mutator set after block 2 from a node that applied it.
+        let mut server = setup(0, 0, cli.clone()).await.main_loop_handler;
+        for block in [&block1, &block2] {
+            server
+                .global_state_lock
+                .set_new_tip(block.clone())
+                .await
+                .unwrap();
+        }
+        let (stream_path, _) = server
+            .global_state_lock
+            .lock_guard()
+            .await
+            .chain
+            .archival_state()
+            .snapshot_mutator_set(block2.hash())
+            .await
+            .unwrap()
+            .unwrap();
+        let stream = std::fs::read(stream_path).unwrap();
+
+        let TestSetup {
+            mut main_loop_handler,
+            mut main_to_miner_rx,
+            ..
+        } = setup(0, 0, cli).await;
+        let mut main_loop_state = main_loop_handler.mutable();
+        {
+            let state = main_loop_handler.global_state_lock.lock_guard().await;
+            let archival_state = state.chain.archival_state();
+            archival_state
+                .receive_mutator_set_frame(block2.hash(), 0, &stream)
+                .await
+                .unwrap();
+            let is_valid = ArchivalState::validate_received_mutator_set(
+                archival_state.data_dir(),
+                block2.hash(),
+                block2.mutator_set_accumulator_after().unwrap(),
+            )
+            .await
+            .unwrap();
+            assert!(is_valid);
+        }
+
+        // Without a search, the mutator set is not installed.
+        main_loop_handler
+            .handle_peer_task_message(
+                PeerTaskToMain::ArchivalMutatorSet(block2.hash()),
+                &mut main_loop_state,
+            )
+            .await
+            .unwrap();
+        {
+            let state = main_loop_handler.global_state_lock.lock_guard().await;
+            let archival_mutator_set = &state.chain.archival_state().archival_mutator_set;
+            assert_eq!(genesis.hash(), state.chain.tip_hash());
+            assert_eq!(genesis.hash(), archival_mutator_set.get_sync_label());
+        }
+        assert!(main_to_miner_rx.try_recv().is_err());
+
+        let candidate = TipCandidate {
+            block: block2.clone(),
+            parent_accumulator: block1.mutator_set_accumulator_after().unwrap(),
+            work_since_activation: ProofOfWork::zero(),
+        };
+        let mut tip_search = TipSearch::new(1);
+        assert!(tip_search.offer(PeerId::random(), candidate).is_some());
+        main_loop_handler
+            .global_state_lock
+            .lock_guard_mut()
+            .await
+            .net
+            .tip_search = Some(tip_search);
+        main_loop_handler
+            .handle_peer_task_message(
+                PeerTaskToMain::ArchivalMutatorSet(block2.hash()),
+                &mut main_loop_state,
+            )
+            .await
+            .unwrap();
+
+        let state = main_loop_handler.global_state_lock.lock_guard().await;
+        let archival_mutator_set = &state.chain.archival_state().archival_mutator_set;
+        assert_eq!(block2.hash(), state.chain.tip_hash());
+        assert_eq!(block2.hash(), archival_mutator_set.get_sync_label());
+        assert!(state.net.tip_search.is_none());
+        assert!(matches!(
+            main_to_miner_rx.try_recv(),
+            Ok(MainToMiner::NewBlock)
+        ));
     }
 }

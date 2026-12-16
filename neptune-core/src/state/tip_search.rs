@@ -36,7 +36,7 @@ pub(crate) struct TipSearch {
 
 impl TipSearch {
     /// Record a candidate from the given peer, unless a candidate was chosen
-    /// already.
+    /// already. Candidates are assumed to be valid blocks.
     ///
     /// Returns the chosen candidate and the peer that offered it, if this
     /// offer is the one that makes enough peers have offered. The chosen
@@ -64,6 +64,14 @@ impl TipSearch {
             .as_ref()
             .filter(|_| is_settled)
             .map(|(best_peer, best)| (*best_peer, best))
+    }
+
+    /// The chosen candidate. `None` until enough peers have shared.
+    pub(crate) fn chosen(&self) -> Option<&TipCandidate> {
+        self.best
+            .as_ref()
+            .filter(|_| self.is_settled())
+            .map(|(_, best)| best)
     }
 
     /// Whether enough peers have offered a candidate.
