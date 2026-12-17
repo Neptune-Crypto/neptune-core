@@ -394,11 +394,14 @@ impl PeerLoopHandler {
     ///
     /// Returns `None` if any block cannot be authenticated relative to the
     /// anchor, or a block height of the response exceeds own tip height.
-    async fn anchor_authenticated_block_response(
+    async fn anchor_authenticated_block_response<T>(
         state: &GlobalState,
         blocks: Vec<Block>,
         anchor: &MmrAccumulator,
-    ) -> Option<Vec<(TransferBlock, MmrMembershipProof)>> {
+    ) -> Option<Vec<(T, MmrMembershipProof)>>
+    where
+        T: TryFrom<Block, Error = anyhow::Error>,
+    {
         let own_tip_height = state.chain.tip().header().height;
         let block_heights_match_anchor = blocks
             .iter()
@@ -458,8 +461,7 @@ impl PeerLoopHandler {
             let mmr_mp = mmr_mp.filter(|auth_path| {
                 auth_path.verify(height, block.hash(), &anchor.peaks(), anchor.num_leafs())
             })?;
-            let block: TransferBlock = block.try_into().unwrap();
-            ret.push((block, mmr_mp));
+            ret.push((block.try_into().unwrap(), mmr_mp));
         }
 
         Some(ret)
@@ -1216,15 +1218,225 @@ impl PeerLoopHandler {
             .await
     }
 
-    /// Return the blocks with their proofs. None if any of these is not stored.
-    async fn blocks_with_proofs(
+    /// Answer a request for a batch of blocks, with or without their proofs.
+    async fn answer_batch_request<S>(
+        &mut self,
+        request: BlockRequestBatch,
+        with_proofs: bool,
+        peer: &mut S,
+    ) -> Result<()>
+    where
+        S: Sink<PeerMessage> + Unpin,
+        <S as Sink<PeerMessage>>::Error: std::error::Error + Sync + Send + 'static,
+    {
+        let BlockRequestBatch {
+            known_blocks,
+            max_response_len,
+            anchor,
+        } = request;
+
+        // Charged as a full batch; the count is fixed before the lock
+        // is taken.
+        if !self
+            .may_serve_blocks(STANDARD_BLOCK_BATCH_SIZE as u32)
+            .await?
+        {
+            return Ok(());
+        }
+
+        debug!(
+            "Received batch request from peer {}, max_response_len: {max_response_len}, with proofs: {with_proofs}",
+            self.peer_id
+        );
+
+        if known_blocks.len() > MAX_NUM_DIGESTS_IN_BATCH_REQUEST {
+            self.punish(NegativePeerSanction::BatchBlocksRequestTooManyDigests)
+                .await?;
+
+            return Ok(());
+        }
+
+        // The last block in the list of the peer's known block is the
+        // earliest block, block with lowest height, the peer has
+        // requested. If it does not belong to canonical chain, none of
+        // the later will. So we can do an early abort in that case.
+        let least_preferred = match known_blocks.last() {
+            Some(least_preferred) => *least_preferred,
+            None => {
+                self.punish(NegativePeerSanction::BatchBlocksRequestEmpty)
+                    .await?;
+
+                return Ok(());
+            }
+        };
+
+        let state = self.global_state_lock.lock_guard().await;
+        let block_mmr_num_leafs = state.chain.tip().header().height.next().into();
+        let luca_is_known = state
+            .chain
+            .archival_state()
+            .block_belongs_to_canonical_chain(least_preferred)
+            .await;
+        if !luca_is_known || anchor.num_leafs() > block_mmr_num_leafs {
+            drop(state);
+            self.punish(NegativePeerSanction::BatchBlocksUnknownRequest)
+                .await?;
+            peer.send(PeerMessage::UnableToSatisfyBatchRequest).await?;
+
+            return Ok(());
+        }
+
+        // Happy case: At least *one* of the blocks referenced by peer
+        // is known to us.
+        let first_block_in_response = {
+            let mut first_block_in_response: Option<BlockHeight> = None;
+            for block_digest in known_blocks {
+                if state
+                    .chain
+                    .archival_state()
+                    .block_belongs_to_canonical_chain(block_digest)
+                    .await
+                {
+                    let height = state
+                        .chain
+                        .archival_state()
+                        .get_block_header(block_digest)
+                        .await
+                        .unwrap()
+                        .height;
+                    first_block_in_response = Some(height);
+                    debug!(
+                        "Found block in canonical chain for batch response: {}",
+                        block_digest
+                    );
+                    break;
+                }
+            }
+
+            first_block_in_response
+                .expect("existence of LUCA should have been established already.")
+        };
+
+        debug!(
+            "Peer's most preferred block has height {first_block_in_response}.\
+         Now building response from that height."
+        );
+
+        // Get the relevant blocks, at most batch-size many, descending from the
+        // peer's (alleged) most canonical block. Don't exceed `max_response_len`
+        // or `STANDARD_BLOCK_BATCH_SIZE` number of blocks in response.
+        let max_response_len = cmp::min(
+            max_response_len,
+            self.global_state_lock.cli().sync_mode_threshold,
+        );
+        let max_response_len = cmp::max(max_response_len, MINIMUM_BLOCK_BATCH_SIZE);
+        let max_response_len = cmp::min(max_response_len, STANDARD_BLOCK_BATCH_SIZE);
+
+        let mut digests_of_returned_blocks = Vec::with_capacity(max_response_len);
+        let response_start_height: u64 = first_block_in_response.into();
+        let mut i: u64 = 1;
+        while digests_of_returned_blocks.len() < max_response_len {
+            let block_height = response_start_height + i;
+            match state
+                .chain
+                .archival_state()
+                .archival_block_mmr
+                .ammr()
+                .try_get_leaf(block_height)
+                .await
+            {
+                Some(digest) => {
+                    digests_of_returned_blocks.push(digest);
+                }
+                None => break,
+            }
+            i += 1;
+        }
+
+        let returned_blocks = Self::blocks(&state, digests_of_returned_blocks, with_proofs).await?;
+        let Some(returned_blocks) = returned_blocks else {
+            drop(state);
+            debug!("Declined batch request; proof of a block is not stored");
+            peer.send(PeerMessage::UnableToSatisfyBatchRequest).await?;
+            return Ok(());
+        };
+
+        debug!(
+            "Returning {} blocks in batch response",
+            returned_blocks.len()
+        );
+        let response = if with_proofs {
+            Self::anchor_authenticated_block_response(&state, returned_blocks, &anchor)
+                .await
+                .map(PeerMessage::BlockResponseBatch)
+        } else {
+            Self::anchor_authenticated_block_response(&state, returned_blocks, &anchor)
+                .await
+                .map(PeerMessage::BlockKernelResponseBatch)
+        };
+
+        // issue 457. do not hold lock across a peer.send(), nor self.punish()
+        drop(state);
+
+        let Some(response) = response else {
+            warn!("Unable to satisfy batch-block request");
+            self.punish(NegativePeerSanction::BatchBlocksUnknownRequest)
+                .await?;
+            return Ok(());
+        };
+
+        peer.send(response).await?;
+
+        Ok(())
+    }
+
+    /// Answer a request for a block without its proof. Not answered if the
+    /// block is not known.
+    async fn answer_block_kernel_request<S>(
+        &mut self,
+        block_digest: Digest,
+        peer: &mut S,
+    ) -> Result<()>
+    where
+        S: Sink<PeerMessage> + Unpin,
+        <S as Sink<PeerMessage>>::Error: std::error::Error + Sync + Send + 'static,
+    {
+        if !self.may_serve_blocks(1).await? {
+            return Ok(());
+        }
+
+        let block = {
+            let state = self.global_state_lock.lock_guard().await;
+            let archival_state = state.chain.archival_state();
+            archival_state.get_block_without_proof(block_digest).await?
+        };
+        let Some(block) = block.filter(|block| !block.header().height.is_genesis()) else {
+            debug!("Declined block kernel request; {block_digest:x} is unknown or genesis");
+            return Ok(());
+        };
+
+        peer.send(PeerMessage::BlockKernel(Box::new(block.try_into()?)))
+            .await?;
+
+        Ok(())
+    }
+
+    /// Return the blocks, with or without their proofs. None if any block or
+    /// any requested proof is not stored.
+    async fn blocks(
         state: &GlobalState,
         block_digests: Vec<Digest>,
+        with_proofs: bool,
     ) -> Result<Option<Vec<Block>>> {
         let mut blocks = Vec::with_capacity(block_digests.len());
         for block_digest in block_digests {
             let archival_state = state.chain.archival_state();
-            let Some(block) = archival_state.get_block_with_proof(block_digest).await? else {
+            let block = if with_proofs {
+                archival_state.get_block_with_proof(block_digest).await?
+            } else {
+                archival_state.get_block_without_proof(block_digest).await?
+            };
+            let Some(block) = block else {
                 return Ok(None);
             };
             blocks.push(block);
@@ -1989,157 +2201,21 @@ impl PeerLoopHandler {
 
                 Ok(KEEP_CONNECTION_ALIVE)
             }
-            PeerMessage::BlockRequestBatch(BlockRequestBatch {
-                known_blocks,
-                max_response_len,
-                anchor,
-            }) => {
-                // Charged as a full batch; the count is fixed before the lock
-                // is taken.
-                if !self
-                    .may_serve_blocks(STANDARD_BLOCK_BATCH_SIZE as u32)
-                    .await?
-                {
-                    return Ok(KEEP_CONNECTION_ALIVE);
-                }
-
-                debug!(
-                    "Received BlockRequestBatch from peer {}, max_response_len: {max_response_len}",
-                    self.peer_id
-                );
-
-                if known_blocks.len() > MAX_NUM_DIGESTS_IN_BATCH_REQUEST {
-                    self.punish(NegativePeerSanction::BatchBlocksRequestTooManyDigests)
-                        .await?;
-
-                    return Ok(KEEP_CONNECTION_ALIVE);
-                }
-
-                // The last block in the list of the peer's known block is the
-                // earliest block, block with lowest height, the peer has
-                // requested. If it does not belong to canonical chain, none of
-                // the later will. So we can do an early abort in that case.
-                let least_preferred = match known_blocks.last() {
-                    Some(least_preferred) => *least_preferred,
-                    None => {
-                        self.punish(NegativePeerSanction::BatchBlocksRequestEmpty)
-                            .await?;
-
-                        return Ok(KEEP_CONNECTION_ALIVE);
-                    }
-                };
-
-                let state = self.global_state_lock.lock_guard().await;
-                let block_mmr_num_leafs = state.chain.tip().header().height.next().into();
-                let luca_is_known = state
-                    .chain
-                    .archival_state()
-                    .block_belongs_to_canonical_chain(least_preferred)
-                    .await;
-                if !luca_is_known || anchor.num_leafs() > block_mmr_num_leafs {
-                    drop(state);
-                    self.punish(NegativePeerSanction::BatchBlocksUnknownRequest)
-                        .await?;
-                    peer.send(PeerMessage::UnableToSatisfyBatchRequest).await?;
-
-                    return Ok(KEEP_CONNECTION_ALIVE);
-                }
-
-                // Happy case: At least *one* of the blocks referenced by peer
-                // is known to us.
-                let first_block_in_response = {
-                    let mut first_block_in_response: Option<BlockHeight> = None;
-                    for block_digest in known_blocks {
-                        if state
-                            .chain
-                            .archival_state()
-                            .block_belongs_to_canonical_chain(block_digest)
-                            .await
-                        {
-                            let height = state
-                                .chain
-                                .archival_state()
-                                .get_block_header(block_digest)
-                                .await
-                                .unwrap()
-                                .height;
-                            first_block_in_response = Some(height);
-                            debug!(
-                                "Found block in canonical chain for batch response: {}",
-                                block_digest
-                            );
-                            break;
-                        }
-                    }
-
-                    first_block_in_response
-                        .expect("existence of LUCA should have been established already.")
-                };
-
-                debug!(
-                    "Peer's most preferred block has height {first_block_in_response}.\
-                 Now building response from that height."
-                );
-
-                // Get the relevant blocks, at most batch-size many, descending from the
-                // peer's (alleged) most canonical block. Don't exceed `max_response_len`
-                // or `STANDARD_BLOCK_BATCH_SIZE` number of blocks in response.
-                let max_response_len = cmp::min(
-                    max_response_len,
-                    self.global_state_lock.cli().sync_mode_threshold,
-                );
-                let max_response_len = cmp::max(max_response_len, MINIMUM_BLOCK_BATCH_SIZE);
-                let max_response_len = cmp::min(max_response_len, STANDARD_BLOCK_BATCH_SIZE);
-
-                let mut digests_of_returned_blocks = Vec::with_capacity(max_response_len);
-                let response_start_height: u64 = first_block_in_response.into();
-                let mut i: u64 = 1;
-                while digests_of_returned_blocks.len() < max_response_len {
-                    let block_height = response_start_height + i;
-                    match state
-                        .chain
-                        .archival_state()
-                        .archival_block_mmr
-                        .ammr()
-                        .try_get_leaf(block_height)
-                        .await
-                    {
-                        Some(digest) => {
-                            digests_of_returned_blocks.push(digest);
-                        }
-                        None => break,
-                    }
-                    i += 1;
-                }
-
-                let returned_blocks =
-                    Self::blocks_with_proofs(&state, digests_of_returned_blocks).await?;
-                let Some(returned_blocks) = returned_blocks else {
-                    drop(state);
-                    debug!("Declined batch request; proof of a block is not stored");
-                    peer.send(PeerMessage::UnableToSatisfyBatchRequest).await?;
-                    return Ok(KEEP_CONNECTION_ALIVE);
-                };
-
-                let authenticated_response =
-                    Self::anchor_authenticated_block_response(&state, returned_blocks, &anchor)
-                        .await;
-
-                // issue 457. do not hold lock across a peer.send(), nor self.punish()
-                drop(state);
-
-                let Some(response) = authenticated_response else {
-                    warn!("Unable to satisfy batch-block request");
-                    self.punish(NegativePeerSanction::BatchBlocksUnknownRequest)
-                        .await?;
-                    return Ok(KEEP_CONNECTION_ALIVE);
-                };
-
-                debug!("Returning {} blocks in batch response", response.len());
-
-                let response = PeerMessage::BlockResponseBatch(response);
-                peer.send(response).await?;
-
+            PeerMessage::BlockRequestBatch(request) => {
+                self.answer_batch_request(request, true, peer).await?;
+                Ok(KEEP_CONNECTION_ALIVE)
+            }
+            PeerMessage::BlockKernelRequestBatch(request) => {
+                self.answer_batch_request(request, false, peer).await?;
+                Ok(KEEP_CONNECTION_ALIVE)
+            }
+            PeerMessage::BlockKernelRequestByHash(block_digest) => {
+                self.answer_block_kernel_request(block_digest, peer).await?;
+                Ok(KEEP_CONNECTION_ALIVE)
+            }
+            PeerMessage::BlockKernel(_) | PeerMessage::BlockKernelResponseBatch(_) => {
+                warn!("Got blocks without proofs that were not requested");
+                self.punish(NegativePeerSanction::UnwantedMessage).await?;
                 Ok(KEEP_CONNECTION_ALIVE)
             }
             PeerMessage::BlockResponseBatch(authenticated_blocks) => {
@@ -4760,7 +4836,7 @@ mod tests {
             for block in blocks.iter().skip(1) {
                 let expected_response = {
                     let state = state_lock.lock_guard().await;
-                    PeerLoopHandler::anchor_authenticated_block_response(
+                    PeerLoopHandler::anchor_authenticated_block_response::<TransferBlock>(
                         &state,
                         vec![block.clone()],
                         &mmra,
@@ -10424,6 +10500,131 @@ mod tests {
                     .unwrap();
                 assert_eq!(None, latest_punishment(&setup.peer_loop_handler));
             }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn any_node_serves_block_kernels() {
+            let network = Network::Testnet(42);
+            let genesis = Block::genesis(network);
+            let blocks = valid_blocks(&genesis, 12).await;
+            let tip = blocks.last().unwrap();
+            let mut anchor = tip.body().block_mmr_accumulator.clone();
+            anchor.append(tip.hash());
+
+            for store_block_proofs in [false, true] {
+                let cli = cli_args::Args {
+                    store_block_proofs,
+                    max_blocks_served_per_minute: 1000,
+                    ..cli_args::Args::default_with_network(network)
+                };
+                let mut setup = genesis_setup(cli).await;
+                for block in &blocks {
+                    let state = &mut setup.peer_loop_handler.global_state_lock;
+                    state.set_new_tip(block.clone()).await.unwrap();
+                }
+
+                let mut actions = vec![];
+                for block in &blocks {
+                    let kernel = Box::new(block.clone().try_into().unwrap());
+                    actions.extend([
+                        Action::Read(PeerMessage::BlockKernelRequestByHash(block.hash())),
+                        Action::Write(PeerMessage::BlockKernel(kernel)),
+                    ]);
+                }
+
+                // Neither is answered.
+                for hash in [genesis.hash(), Digest::default()] {
+                    actions.push(Action::Read(PeerMessage::BlockKernelRequestByHash(hash)));
+                }
+
+                let response = {
+                    let state = setup.peer_loop_handler.global_state_lock.lock_guard().await;
+                    let requested = blocks[1..11].to_vec();
+                    PeerLoopHandler::anchor_authenticated_block_response(&state, requested, &anchor)
+                        .await
+                        .unwrap()
+                };
+                actions.extend([
+                    Action::Read(PeerMessage::BlockKernelRequestBatch(BlockRequestBatch {
+                        known_blocks: vec![blocks[0].hash()],
+                        max_response_len: 10,
+                        anchor: anchor.clone(),
+                    })),
+                    Action::Write(PeerMessage::BlockKernelResponseBatch(response)),
+                    Action::Read(PeerMessage::Bye),
+                ]);
+                setup
+                    .peer_loop_handler
+                    .run(
+                        Mock::new(actions),
+                        setup.peer_broadcast_tx.subscribe(),
+                        &mut setup.peer_state,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(None, latest_punishment(&setup.peer_loop_handler));
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn block_kernel_requests_count_against_the_budget() {
+            let network = Network::Testnet(42);
+            let blocks = valid_blocks(&Block::genesis(network), 1).await;
+            let block = &blocks[0];
+            let batch_request = PeerMessage::BlockKernelRequestBatch(BlockRequestBatch {
+                known_blocks: vec![Block::genesis(network).hash()],
+                max_response_len: 10,
+                anchor: block.body().block_mmr_accumulator.clone(),
+            });
+            let single_request = PeerMessage::BlockKernelRequestByHash(block.hash());
+            for refused in [single_request.clone(), batch_request] {
+                let cli = cli_args::Args {
+                    max_blocks_served_per_minute: 1,
+                    ..cli_args::Args::default_with_network(network)
+                };
+                let mut setup = genesis_setup(cli).await;
+                let state = &mut setup.peer_loop_handler.global_state_lock;
+                state.set_new_tip(block.clone()).await.unwrap();
+                setup.peer_loop_handler.mock_now = Some(setup.peer_loop_handler.now());
+
+                let kernel = Box::new(block.clone().try_into().unwrap());
+                let mock = Mock::new(vec![
+                    Action::Read(single_request.clone()),
+                    Action::Write(PeerMessage::BlockKernel(kernel)),
+                    Action::Read(refused),
+                    Action::Read(PeerMessage::Bye),
+                ]);
+                setup
+                    .peer_loop_handler
+                    .run(mock, setup.from_main_rx, &mut setup.peer_state)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    Some(NegativePeerSanction::ExcessiveBlockRequests),
+                    latest_punishment(&setup.peer_loop_handler)
+                );
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn block_kernel_that_was_not_requested_is_punished() {
+            let network = Network::Testnet(42);
+            let blocks = valid_blocks(&Block::genesis(network), 1).await;
+            let kernel = Box::new(blocks[0].clone().try_into().unwrap());
+            let mut setup = genesis_setup(cli_args::Args::default_with_network(network)).await;
+            let mock = Mock::new(vec![
+                Action::Read(PeerMessage::BlockKernel(kernel)),
+                Action::Read(PeerMessage::Bye),
+            ]);
+            setup
+                .peer_loop_handler
+                .run(mock, setup.from_main_rx, &mut setup.peer_state)
+                .await
+                .unwrap();
+            assert_eq!(
+                Some(NegativePeerSanction::UnwantedMessage),
+                latest_punishment(&setup.peer_loop_handler)
+            );
         }
 
         /// Every sync challenge is sanctioned, but this one is not invalid.

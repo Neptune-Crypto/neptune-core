@@ -1789,6 +1789,24 @@ impl ArchivalState {
         Ok(Some((kernel, Some(record.block_hash_witness.proof_leaf()))))
     }
 
+    /// Return the block as identified by its digest, without its proof. The
+    /// genesis block is returned as it is.
+    ///
+    /// Return:
+    ///  - `Ok(Some(block))` in case of success.
+    ///  - `Ok(None)` if the block does not live in archival state.
+    ///  - `Err(_)` if there was a problem reading from archival state.
+    pub async fn get_block_without_proof(&self, block_digest: Digest) -> Result<Option<Block>> {
+        let block = self
+            .get_block_kernel_with_proof_digest(block_digest)
+            .await?;
+        Ok(block.map(|(kernel, proof_hash)| {
+            let proof = proof_hash.map_or(BlockProof::Genesis, BlockProof::OnlyHash);
+            let appendix = kernel.appendix().clone();
+            Block::new(kernel.header, kernel.body, appendix, proof)
+        }))
+    }
+
     /// Return the canonical block with the given height, without its proof if
     /// that is not stored in the block files. None if no height of this block is
     /// known yet.
@@ -3284,6 +3302,31 @@ mod tests {
                 assert_eq!(BlockProof::OnlyHash(Tip5::hash(&block.proof)), read.proof);
             }
         }
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn any_block_can_be_read_without_its_proof() {
+        let network = Network::Main;
+        let mut archive = make_test_archival_state(network, false).await;
+        let genesis = Block::genesis(network);
+        let blocks = invalid_empty_blocks_with_proof_size(&genesis, 2, network, 1000);
+        for (block, store_block_proofs) in blocks.iter().zip([true, false]) {
+            archive.store_block_proofs = store_block_proofs;
+            archive.set_new_tip(block).await.unwrap();
+        }
+
+        for block in &blocks {
+            let read = archive.get_block_without_proof(block.hash()).await;
+            let read = read.unwrap().unwrap();
+            assert_eq!(block.hash(), read.hash());
+            assert_eq!(block.kernel, read.kernel);
+            assert_eq!(BlockProof::OnlyHash(block.proof.hash()), read.proof);
+        }
+
+        let read = archive.get_block_without_proof(genesis.hash()).await;
+        assert_eq!(genesis.hash(), read.unwrap().unwrap().hash());
+        let read = archive.get_block_without_proof(Digest::default()).await;
+        assert_eq!(None, read.unwrap());
     }
 
     #[apply(shared_tokio_runtime)]

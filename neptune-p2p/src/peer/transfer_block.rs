@@ -26,31 +26,41 @@ impl TryFrom<TransferBlock> for Block {
     type Error = anyhow::Error;
 
     fn try_from(t_block: TransferBlock) -> std::result::Result<Self, Self::Error> {
-        ensure!(
-            t_block.header.height != BlockHeight::genesis(),
-            "The genesis block cannot be transferred or decoded from transfer",
-        );
-
-        let mutator_set = t_block.body.mutator_set_accumulator();
-        for mmr in [
-            &t_block.body.block_mmr_accumulator,
-            &mutator_set.aocl,
-            &mutator_set.swbf_inactive,
-        ] {
-            ensure!(
-                mmr.peaks().len() == mmr.num_leafs().count_ones() as usize,
-                "The number of peaks of an MMR accumulator must match its leaf count",
-            );
-        }
-
-        let block = Block::new(
+        block_from_transfer(
             t_block.header,
             t_block.body,
             t_block.appendix,
             BlockProof::SingleProof(t_block.proof),
-        );
-        Ok(block)
+        )
     }
+}
+
+/// Assemble a block received from a peer. An error if it is the genesis block
+/// or if any of its MMR accumulators is malformed.
+pub(super) fn block_from_transfer(
+    header: BlockHeader,
+    body: BlockBody,
+    appendix: BlockAppendix,
+    proof: BlockProof,
+) -> Result<Block> {
+    ensure!(
+        header.height != BlockHeight::genesis(),
+        "The genesis block cannot be transferred or decoded from transfer",
+    );
+
+    let mutator_set = body.mutator_set_accumulator();
+    for mmr in [
+        &body.block_mmr_accumulator,
+        &mutator_set.aocl,
+        &mutator_set.swbf_inactive,
+    ] {
+        ensure!(
+            mmr.peaks().len() == mmr.num_leafs().count_ones() as usize,
+            "The number of peaks of an MMR accumulator must match its leaf count",
+        );
+    }
+
+    Ok(Block::new(header, body, appendix, proof))
 }
 
 impl TryFrom<Block> for TransferBlock {
