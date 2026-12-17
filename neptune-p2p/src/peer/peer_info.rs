@@ -89,6 +89,7 @@ pub struct PeerInfo {
     pub standing: PeerStanding,
     version: String,
     is_archival_node: bool,
+    stores_block_proofs: bool,
 }
 
 impl PeerInfo {
@@ -108,6 +109,7 @@ impl PeerInfo {
             standing,
             version: peer_handshake.version.to_string(),
             is_archival_node: peer_handshake.is_archival_node,
+            stores_block_proofs: peer_handshake.stores_block_proofs(),
         }
     }
 
@@ -130,6 +132,11 @@ impl PeerInfo {
 
     pub fn is_archival_node(&self) -> bool {
         self.is_archival_node
+    }
+
+    /// Whether the peer stores new blocks with their proofs.
+    pub fn stores_block_proofs(&self) -> bool {
+        self.stores_block_proofs
     }
 
     pub fn address(&self) -> Multiaddr {
@@ -279,6 +286,7 @@ impl rand::distr::Distribution<PeerInfo> for rand::distr::StandardUniform {
             .map(char::from)
             .collect(),
             is_archival_node: rng.random(),
+            stores_block_proofs: rng.random(),
         }
     }
 }

@@ -75,6 +75,12 @@ type PeerHandle = libp2p::PeerId;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PeerSyncState {
+    /// Whether to request blocks from this peer only if no other peer responds.
+    is_fallback: bool,
+
+    /// When the peer was added.
+    added: Option<SystemTime>,
+
     num_blocks_contributed: usize,
 
     /// None if peer is synced. Some(bitmask) if peer is syncing.
@@ -168,6 +174,9 @@ impl SyncLoop {
         // means we are getting nowhere and should give up.
         let mut rejected_blocks = 0_usize;
 
+        // Whether blocks were last requested from fallback peers.
+        let mut has_used_fallback = false;
+
         // Process events as they come in.
         loop {
             tokio::select! {
@@ -260,10 +269,14 @@ impl SyncLoop {
                             }
                             return;
                         }
-                        MainToSync::AddPeer(peer_handle) => {
+                        MainToSync::AddPeer{ peer_handle, is_fallback } => {
                             tracing::debug!("Sync loop got message from main: add peer");
 
-                            self.peers.lock().await.insert(peer_handle, PeerSyncState::default());
+                            self.peers.lock().await.insert(peer_handle, PeerSyncState {
+                                is_fallback,
+                                added: Some(SystemTime::now()),
+                                ..Default::default()
+                            });
 
                             // Add new block request to queue, if we are still
                             // downloading.
@@ -493,8 +506,15 @@ impl SyncLoop {
                         }));
                     }
 
-                    let peers_clone = self.peers.lock().await.clone();
+                    let peers_clone = Self::peers_to_ask(self.peers.lock().await.clone(), now);
                     if !finished_downloading {
+                        pending_block_requests.retain(|peer| peers_clone.contains_key(peer));
+                        let uses_fallback = peers_clone.values().any(|peer| peer.is_fallback);
+                        if uses_fallback && !has_used_fallback {
+                            tracing::warn!("No peer serves the missing blocks with their proofs. Downloading blocks without proofs.");
+                        }
+                        has_used_fallback = uses_fallback;
+
                         // Check all peers for timeouts.
                         let mut reminders = vec![];
                         let mut punishments = vec![];
@@ -690,6 +710,27 @@ impl SyncLoop {
         if let Err(e) = main_channel_sender.send(response).await {
             tracing::error!("Could not send sync block to main loop: {e}.");
         }
+    }
+
+    /// The peers to request blocks from: all of them, but fallback peers only
+    /// if no other peer was added or has responded recently.
+    fn peers_to_ask(
+        mut peers: HashMap<PeerHandle, PeerSyncState>,
+        now: SystemTime,
+    ) -> HashMap<PeerHandle, PeerSyncState> {
+        let is_responsive = |peer: &PeerSyncState| {
+            std::cmp::max(peer.added, peer.last_response)
+                .and_then(|timestamp| now.duration_since(timestamp).ok())
+                .is_none_or(|silence| silence <= PEER_RESPONSE_PUNISHMENT_TIMEOUT)
+        };
+        if peers
+            .values()
+            .any(|peer| !peer.is_fallback && is_responsive(peer))
+        {
+            peers.retain(|_, peer| !peer.is_fallback);
+        }
+
+        peers
     }
 
     /// Sample one appropriate missing block height for each peer.
@@ -1074,7 +1115,9 @@ mod tests {
         }
 
         async fn connect(&mut self, peer: MockPeer) {
-            self.sync_loop_handle.send_add_peer(peer.handle()).await;
+            self.sync_loop_handle
+                .send_add_peer(peer.handle(), false)
+                .await;
             self.peers.insert(peer.handle(), peer);
         }
 
@@ -1390,6 +1433,40 @@ mod tests {
 
     fn random_peer_handle() -> PeerHandle {
         libp2p::PeerId::random()
+    }
+
+    #[test]
+    fn fallback_peers_are_only_asked_if_no_other_peer_responds() {
+        let now = SystemTime::now();
+        let long_ago = now - PEER_RESPONSE_PUNISHMENT_TIMEOUT - Duration::from_secs(1);
+        let peer = |is_fallback, added, last_response| PeerSyncState {
+            is_fallback,
+            added: Some(added),
+            last_response,
+            ..Default::default()
+        };
+        let responsive = [(now, None), (long_ago, Some(now))];
+        let silent = [(long_ago, None), (long_ago, Some(long_ago))];
+        let fallback = PeerHandle::random();
+        let other = PeerHandle::random();
+        for (added, last_response) in responsive.into_iter().chain(silent) {
+            let fallback_peer = (fallback, peer(true, now, Some(now)));
+            let other_peer = (other, peer(false, added, last_response));
+            let asked = SyncLoop::peers_to_ask(
+                HashMap::from([fallback_peer.clone(), other_peer.clone()]),
+                now,
+            );
+            assert!(asked.contains_key(&other));
+            assert_eq!(
+                silent.contains(&(added, last_response)),
+                asked.contains_key(&fallback)
+            );
+
+            for lone_peer in [fallback_peer, other_peer] {
+                let peers = HashMap::from([lone_peer]);
+                assert_eq!(1, SyncLoop::peers_to_ask(peers, now).len());
+            }
+        }
     }
 
     #[tracing_test::traced_test]

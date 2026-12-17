@@ -332,3 +332,62 @@ pub async fn basic_sync() {
         .await
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+pub async fn sync_from_peer_that_does_not_store_proofs() {
+    logging::tracing_logger();
+    let network = Network::RegTest;
+    let timeout_secs = 20;
+
+    let mut args = GenesisNode::default_args().await;
+    args.tx_proving_capability = Some(TxProvingCapability::SingleProof);
+    args.sync_mode_threshold = 11;
+    args.sync_dir = Some(
+        GenesisNode::integration_test_data_directory(network)
+            .unwrap()
+            .root_dir_path()
+            .join("rapid-block-download"),
+    );
+    args.advertised_version = Some("0.99.0".to_string());
+    assert!(!args.store_block_proofs);
+    let [mut alice, bob] = GenesisNode::start_connected_cluster(
+        &GenesisNode::cluster_id(None),
+        2,
+        Some(args),
+        timeout_secs,
+    )
+    .await
+    .unwrap();
+
+    // Let Bob see all blocks at once, so that he enters sync mode.
+    alice.gsl.api_mut().regtest_mut().freeze().await;
+    alice
+        .gsl
+        .api_mut()
+        .regtest_mut()
+        .mine_blocks_to_wallet(15, false)
+        .await
+        .unwrap();
+    alice.gsl.api_mut().regtest_mut().unfreeze().await;
+    alice
+        .gsl
+        .api_mut()
+        .regtest_mut()
+        .mine_blocks_to_wallet(1, false)
+        .await
+        .unwrap();
+
+    bob.wait_until_synced(timeout_secs).await.unwrap();
+    bob.wait_until_block_height(15, timeout_secs).await.unwrap();
+
+    let bob = bob.gsl.lock_guard().await;
+    assert!(bob.chain.tip().has_proof());
+    let archival_state = bob.chain.archival_state();
+    for height in 1u64..15 {
+        let block = archival_state
+            .canonical_block_by_height(height.into())
+            .await
+            .unwrap();
+        assert!(!block.has_proof());
+    }
+}

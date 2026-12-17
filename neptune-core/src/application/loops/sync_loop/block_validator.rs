@@ -1,3 +1,4 @@
+use neptune_consensus::block::block_validation_error::BlockValidationError;
 use neptune_consensus::block::Block;
 use neptune_primitives::network::Network;
 use neptune_primitives::timestamp::Timestamp;
@@ -53,13 +54,20 @@ impl BlockValidator {
         Self::Production { network }
     }
 
-    /// Use the abstract block validator to check block validity.
+    /// Use the abstract block validator to check block validity. A block whose
+    /// proof is missing is valid if it is valid in all other respects. The
+    /// caller must ensure that such a block is an ancestor of a valid block.
     pub(crate) async fn verify(&self, successor: &Block, predecessor: &Block) -> bool {
         match self {
             BlockValidator::Production { network } => {
                 let timestamp = Timestamp::now();
+                let validity = successor.validate(predecessor, timestamp, *network).await;
 
-                successor.is_valid(predecessor, timestamp, *network).await
+                // The proof is checked last, so nothing else is wrong.
+                let only_lacks_proof =
+                    !successor.has_proof() && validity == Err(BlockValidationError::ProofQuality);
+
+                only_lacks_proof || validity.is_ok()
             }
 
             #[cfg(test)]
@@ -95,6 +103,51 @@ impl BlockValidator {
             | BlockValidator::TestReject
             | BlockValidator::TestRejectDigest(_)
             | BlockValidator::TestPanicOnce(_) => true,
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use macro_rules_attr::apply;
+    use neptune_consensus::block::block_appendix::BlockAppendix;
+    use neptune_consensus::block::BlockProof;
+    use rand::rngs::StdRng;
+    use rand::RngExt;
+    use rand::SeedableRng;
+
+    use super::*;
+    use crate::tests::shared::blocks::fake_valid_block_proposal_successor_for_test;
+    use crate::tests::shared_tokio_runtime;
+
+    #[apply(shared_tokio_runtime)]
+    async fn block_may_lack_its_proof_but_nothing_else() {
+        let network = Network::Testnet(42);
+        let genesis = Block::genesis(network);
+        let timestamp = genesis.header().timestamp + Timestamp::hours(1);
+        let seed = StdRng::seed_from_u64(5559201).random();
+        let block =
+            fake_valid_block_proposal_successor_for_test(&genesis, timestamp, seed, network).await;
+        let proof_hash = BlockProof::OnlyHash(block.proof.hash());
+        let with = |appendix: &BlockAppendix, proof: &BlockProof| {
+            Block::new(
+                *block.header(),
+                block.body().clone(),
+                appendix.clone(),
+                proof.clone(),
+            )
+        };
+
+        let validator = BlockValidator::Production { network };
+        let no_claims = BlockAppendix::default();
+        for (candidate, is_valid) in [
+            (with(block.appendix(), &block.proof), true),
+            (with(block.appendix(), &proof_hash), true),
+            (with(block.appendix(), &BlockProof::Invalid), false),
+            (with(&no_claims, &proof_hash), false),
+        ] {
+            assert_eq!(is_valid, validator.verify(&candidate, &genesis).await);
         }
     }
 }

@@ -54,7 +54,12 @@ pub(crate) enum SyncToMain {
 #[derive(Debug, Clone)]
 pub(crate) enum MainToSync {
     Abort,
-    AddPeer(PeerHandle),
+    AddPeer {
+        peer_handle: PeerHandle,
+        /// Whether to request blocks from this peer only if no other peer
+        /// responds.
+        is_fallback: bool,
+    },
     RemovePeer(PeerHandle),
     ReceiveBlock {
         peer_handle: PeerHandle,

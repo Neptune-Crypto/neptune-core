@@ -475,7 +475,8 @@ impl PeerLoopHandler {
     /// hand it to the sync loop through the main loop.
     ///
     /// If the authentication path is set, the caller *must* have ensured that
-    /// it is valid against the node's syncing anchor.
+    /// it is valid against the node's syncing anchor. The block's proof may then
+    /// be missing, as the proof of the anchor's tip covers it.
     ///
     /// The caller must have established that sync mode is active; `champion`
     /// is the sync anchor's champion as read by the caller.
@@ -519,20 +520,18 @@ impl PeerLoopHandler {
 
         // Establish everything about the block that can be
         // established without its predecessor, before storing it.
-        // Otherwise this path is open to a DOS attack. Validation
-        // relative to the predecessor happens in the sync loop,
-        // which is where the predecessor becomes known.
-        //
-        // Note that this leaves the block's place in the chain
-        // unchecked: its `prev_block_digest` names a block we may
-        // not have, and nothing here ties the block to the fork
-        // being synced.
         //
         // No locks may be held here, since proof validation takes
         // milliseconds. If this block extends champion, the pow is checked
         // twice. And that is fine.
+        let may_lack_proof = auth_path.is_some() && !block.has_proof();
         let is_valid = block.has_own_proof_of_work(network)
-            && block.solo_validate(self.now(), network).await.is_ok();
+            && match block.solo_validate(self.now(), network).await {
+                Ok(()) => true,
+                // The proof is checked last, so nothing else is wrong.
+                Err(BlockValidationError::ProofQuality) => may_lack_proof,
+                Err(_) => false,
+            };
         if !is_valid {
             self.punish(NegativePeerSanction::InvalidBlock((height, digest)))
                 .await?;
@@ -591,6 +590,62 @@ impl PeerLoopHandler {
         if let Some(message) = message {
             self.to_main_tx.send(message).await?;
         }
+
+        Ok(())
+    }
+
+    /// Handle a block sent by this peer along with an authentication path
+    /// relative to the sync anchor.
+    async fn receive_validated_block(
+        &mut self,
+        block: Result<Block>,
+        membership_proof: MmrMembershipProof,
+    ) -> Result<()> {
+        // Verify that we are in fact in syncing mode. The
+        // authentication path is relative to the sync anchor, so the
+        // message is meaningless outside of sync mode.
+        let Some(sync_anchor) = self
+            .global_state_lock
+            .lock_guard()
+            .await
+            .net
+            .sync_anchor
+            .clone()
+        else {
+            warn!("Received a validated block without being in syncing mode");
+            self.punish(NegativePeerSanction::ReceivedBatchBlocksOutsideOfSync)
+                .await?;
+            return Ok(());
+        };
+
+        let Ok(block) = block else {
+            warn!("Received invalid transfer block from peer");
+            self.punish(NegativePeerSanction::InvalidTransferBlock)
+                .await?;
+            return Ok(());
+        };
+
+        // The authentication path establishes, without access to the
+        // block's parent, that the block is an ancestor of the tip
+        // that is being synced towards.
+        if !membership_proof.verify(
+            block.header().height.into(),
+            block.hash(),
+            &sync_anchor.block_mmr.peaks(),
+            sync_anchor.block_mmr.num_leafs(),
+        ) {
+            warn!("Authentication of received block fails relative to anchor");
+            self.punish(NegativePeerSanction::InvalidBlockMmrAuthentication)
+                .await?;
+            return Ok(());
+        }
+
+        self.receive_sync_block(
+            Box::new(block),
+            sync_anchor.champion,
+            Some(membership_proof),
+        )
+        .await?;
 
         Ok(())
     }
@@ -1171,16 +1226,23 @@ impl PeerLoopHandler {
         Ok(Some(new_block_height))
     }
 
+    /// Whether this node and this peer request blocks from each other without
+    /// their proofs. That is the case unless both store block proofs, or if the
+    /// peer is too old.
+    fn exchanges_block_kernels(&self) -> bool {
+        let peer = &self.peer_handshake_data;
+        let both_store_proofs =
+            self.global_state_lock.cli().store_block_proofs && peer.stores_block_proofs();
+        !both_store_proofs && peer.version.answers_block_kernel_requests()
+    }
+
     /// The request for the parent of a block received from this peer. Asks for
     /// the parent's proof only if it is needed or to be stored.
     fn parent_request(&self, parent_hash: Digest, parent_height: BlockHeight) -> PeerMessage {
-        let cli = self.global_state_lock.cli();
-        let peer = &self.peer_handshake_data;
+        let network = self.global_state_lock.cli().network;
         let is_covered_by_chain_proof =
-            parent_height >= ConsensusRuleSet::epsilon_activation_block_height(cli.network);
-        let store_proof = cli.store_block_proofs && peer.stores_block_proofs();
-        if is_covered_by_chain_proof && !store_proof && peer.version.answers_block_kernel_requests()
-        {
+            parent_height >= ConsensusRuleSet::epsilon_activation_block_height(network);
+        if is_covered_by_chain_proof && self.exchanges_block_kernels() {
             PeerMessage::BlockKernelRequestByHash(parent_hash)
         } else {
             PeerMessage::BlockRequestByHash(parent_hash)
@@ -1680,7 +1742,7 @@ impl PeerLoopHandler {
                             claimed_height: header.height,
                             claimed_cumulative_pow: header.cumulative_proof_of_work,
                             claimed_block_mmra: block_mmra,
-                            claimed_tip_header: Box::new(header),
+                            claimed_tip: Box::new(block),
                             claimed_block_digest: block_hash,
                         })
                         .await?;
@@ -2402,9 +2464,17 @@ impl PeerLoopHandler {
                     .await?;
                 Ok(KEEP_CONNECTION_ALIVE)
             }
-            PeerMessage::ValidatedBlockKernel(_) => {
-                warn!("Got blocks without proofs that were not requested");
-                self.punish(NegativePeerSanction::UnwantedMessage).await?;
+            PeerMessage::ValidatedBlockKernel(authenticated_block) => {
+                log_slow_scope!(fn_name!() + "::PeerMessage::ValidatedBlockKernel");
+                if !self.exchanges_block_kernels() {
+                    warn!("Got a block without proof that was not requested");
+                    self.punish(NegativePeerSanction::UnwantedMessage).await?;
+                    return Ok(KEEP_CONNECTION_ALIVE);
+                }
+
+                let (block, membership_proof) = *authenticated_block;
+                self.receive_validated_block(block.try_into(), membership_proof)
+                    .await?;
                 Ok(KEEP_CONNECTION_ALIVE)
             }
             PeerMessage::BlockResponseBatch(authenticated_blocks) => {
@@ -2517,62 +2587,9 @@ impl PeerLoopHandler {
             PeerMessage::ValidatedBlock(authenticated_block) => {
                 log_slow_scope!(fn_name!() + "::PeerMessage::ValidatedBlock");
 
-                let (t_block, membership_proof) = *authenticated_block;
-
-                debug!(
-                    "Got validated block from peer {}, height {}",
-                    self.peer_id, t_block.header.height,
-                );
-
-                // Verify that we are in fact in syncing mode. The
-                // authentication path is relative to the sync anchor, so the
-                // message is meaningless outside of sync mode.
-                let Some(sync_anchor) = self
-                    .global_state_lock
-                    .lock_guard()
-                    .await
-                    .net
-                    .sync_anchor
-                    .clone()
-                else {
-                    warn!("Received a validated block without being in syncing mode");
-                    self.punish(NegativePeerSanction::ReceivedBatchBlocksOutsideOfSync)
-                        .await?;
-                    return Ok(KEEP_CONNECTION_ALIVE);
-                };
-
-                let Ok(block) = Block::try_from(t_block) else {
-                    warn!("Received invalid transfer block from peer");
-                    self.punish(NegativePeerSanction::InvalidTransferBlock)
-                        .await?;
-                    return Ok(KEEP_CONNECTION_ALIVE);
-                };
-
-                // The authentication path establishes, without access to the
-                // block's parent, that the block is an ancestor of the tip
-                // that is being synced towards.
-                if !membership_proof.verify(
-                    block.header().height.into(),
-                    block.hash(),
-                    &sync_anchor.block_mmr.peaks(),
-                    sync_anchor.block_mmr.num_leafs(),
-                ) {
-                    warn!("Authentication of received block fails relative to anchor");
-                    self.punish(NegativePeerSanction::InvalidBlockMmrAuthentication)
-                        .await?;
-                    return Ok(KEEP_CONNECTION_ALIVE);
-                }
-
-                // The authentication path ties the block to the chain being
-                // synced, but says nothing about the block's intrinsic
-                // validity; `receive_sync_block` solo-validates.
-                self.receive_sync_block(
-                    Box::new(block),
-                    sync_anchor.champion,
-                    Some(membership_proof),
-                )
-                .await?;
-
+                let (block, membership_proof) = *authenticated_block;
+                self.receive_validated_block(block.try_into(), membership_proof)
+                    .await?;
                 Ok(KEEP_CONNECTION_ALIVE)
             }
             PeerMessage::UnableToSatisfyBatchRequest => {
@@ -3402,10 +3419,13 @@ impl PeerLoopHandler {
                     .as_ref()
                     .map(|sync_anchor| sync_anchor.block_mmr.clone());
                 if let Some(anchor) = anchor {
-                    peer.send(PeerMessage::ValidatedBlockRequestByHeight(
-                        ValidatedBlockRequestByHeight { height, anchor },
-                    ))
-                    .await?;
+                    let request = ValidatedBlockRequestByHeight { height, anchor };
+                    let request = if self.exchanges_block_kernels() {
+                        PeerMessage::ValidatedBlockKernelRequestByHeight(request)
+                    } else {
+                        PeerMessage::ValidatedBlockRequestByHeight(request)
+                    };
+                    peer.send(request).await?;
 
                     debug!(
                         "sent validated-block-request-by-height ({height}) to peer {target_peer}"
@@ -3511,6 +3531,18 @@ impl PeerLoopHandler {
                 auth_path,
             } => {
                 if self.peer_id == peer_handle {
+                    if !block.has_proof() {
+                        let response = match auth_path {
+                            Some(auth_path) if self.exchanges_block_kernels() => {
+                                let block = (*block).try_into()?;
+                                PeerMessage::ValidatedBlockKernel(Box::new((block, auth_path)))
+                            }
+                            _ => PeerMessage::UnableToSatisfyBatchRequest,
+                        };
+                        peer.send(response).await?;
+                        return Ok(KEEP_CONNECTION_ALIVE);
+                    }
+
                     let transfer_block = TransferBlock::try_from(*block)
                         .expect("block fetched from sync loop should be castable into transfer block because that's where it came from");
 
@@ -10551,14 +10583,14 @@ mod tests {
         const NETWORK: Network = Network::Testnet(42);
 
         /// A node whose peer answers requests for blocks without proofs.
-        async fn setup_with_newer_peer(cli: cli_args::Args) -> TestSetup {
+        pub(super) async fn setup_with_newer_peer(cli: cli_args::Args) -> TestSetup {
             let mut setup = genesis_setup(cli).await;
             setup.peer_loop_handler.peer_handshake_data.version =
                 VersionString::new_from_str("0.21.1");
             setup
         }
 
-        fn without_proof(block: &Block) -> Block {
+        pub(super) fn without_proof(block: &Block) -> Block {
             let transfer: TransferBlockKernel = block.clone().try_into().unwrap();
             transfer.try_into().unwrap()
         }
@@ -10778,6 +10810,239 @@ mod tests {
                     };
                     assert_eq!(expected, validity, "{network} {is_ancestor}");
                 }
+            }
+        }
+    }
+
+    /// Tests of how blocks are requested and received while syncing.
+    mod syncing_without_proofs {
+        use itertools::Itertools;
+        use neptune_consensus::block::block_appendix::BlockAppendix;
+        use neptune_p2p::peer::handshake_data::VersionString;
+
+        use super::block_proposals::genesis_setup;
+        use super::block_proposals::TestSetup;
+        use super::parents_without_proofs::setup_with_newer_peer;
+        use super::parents_without_proofs::without_proof;
+        use super::sync_challenges::valid_blocks;
+        use super::tip_search::latest_punishment;
+        use super::*;
+        use crate::state::networking_state::SyncAnchor;
+
+        const NETWORK: Network = Network::Testnet(42);
+
+        /// Make the node sync to the last of these blocks, which follow the
+        /// genesis block. Returns the authentication paths of the blocks.
+        async fn start_syncing(
+            setup: &mut TestSetup,
+            blocks: &[Block],
+        ) -> (MmrAccumulator, Vec<MmrMembershipProof>) {
+            let mut leafs = vec![setup.genesis_block.hash()];
+            leafs.extend(blocks.iter().map(|block| block.hash()));
+            let mut mmra = MmrAccumulator::init(vec![], 0);
+            let mut paths: Vec<MmrMembershipProof> = vec![];
+            for (i, leaf) in leafs.iter().enumerate() {
+                let indices = (0..i as u64).collect_vec();
+                MmrMembershipProof::batch_update_from_append(
+                    &mut paths.iter_mut().collect_vec(),
+                    &indices,
+                    mmra.num_leafs(),
+                    *leaf,
+                    &mmra.peaks(),
+                );
+                paths.push(mmra.append(*leaf));
+            }
+
+            let tip = blocks.last().unwrap();
+            let anchor = SyncAnchor::new(
+                tip.header().cumulative_proof_of_work,
+                mmra.clone(),
+                *tip.header(),
+                tip.hash(),
+            );
+            let handler = &mut setup.peer_loop_handler;
+            handler.mock_now = Some(tip.header().timestamp);
+            let mut state = handler.global_state_lock.lock_guard_mut().await;
+            state.net.sync_anchor = Some(anchor);
+
+            (mmra, paths.split_off(1))
+        }
+
+        fn kernel_with_path(block: &Block, path: &MmrMembershipProof) -> PeerMessage {
+            let kernel = block.clone().try_into().unwrap();
+            PeerMessage::ValidatedBlockKernel(Box::new((kernel, path.clone())))
+        }
+
+        /// Let the peer send the message. Return the message to the main loop
+        /// and the sanction the peer got, if any.
+        async fn receive(
+            setup: &mut TestSetup,
+            message: PeerMessage,
+        ) -> (Option<PeerTaskToMain>, Option<NegativePeerSanction>) {
+            let mock = Mock::new(vec![Action::Read(message), Action::Read(PeerMessage::Bye)]);
+            setup
+                .peer_loop_handler
+                .run(
+                    mock,
+                    setup.peer_broadcast_tx.subscribe(),
+                    &mut setup.peer_state,
+                )
+                .await
+                .unwrap();
+            let mut to_main = None;
+            while let Ok(passed_on) = setup.to_main_rx.try_recv() {
+                if !matches!(passed_on, PeerTaskToMain::NewPeer(_)) {
+                    to_main = Some(passed_on);
+                }
+            }
+
+            (to_main, latest_punishment(&setup.peer_loop_handler))
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn blocks_are_requested_with_proofs_only_if_needed_or_stored() {
+            let blocks = valid_blocks(&Block::genesis(NETWORK), 2).await;
+            let height = blocks[0].header().height;
+            for (store, version, peer_stores) in
+                itertools::iproduct!([false, true], ["0.21.0", "0.21.1"], [false, true])
+            {
+                let cli = cli_args::Args {
+                    store_block_proofs: store,
+                    ..cli_args::Args::default_with_network(NETWORK)
+                };
+                let mut setup = genesis_setup(cli).await;
+                let (anchor, _) = start_syncing(&mut setup, &blocks).await;
+                let handler = &mut setup.peer_loop_handler;
+                handler.peer_handshake_data.version = VersionString::new_from_str(version);
+                handler.peer_handshake_data.extra_data =
+                    HandshakeData::extra_data(true, None, peer_stores);
+
+                let request = ValidatedBlockRequestByHeight { height, anchor };
+                let request = if version == "0.21.0" || (store && peer_stores) {
+                    PeerMessage::ValidatedBlockRequestByHeight(request)
+                } else {
+                    PeerMessage::ValidatedBlockKernelRequestByHeight(request)
+                };
+                let mut mock = Mock::new(vec![Action::Write(request)]);
+                let target_peer = handler.peer_id;
+                handler
+                    .handle_main_task_message(
+                        MainToPeerTask::RequestBlockByHeight {
+                            target_peer,
+                            height,
+                        },
+                        &mut mock,
+                        &mut setup.peer_state,
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn authenticated_block_without_proof_is_passed_to_the_sync_loop() {
+            let cli = cli_args::Args::default_with_network(NETWORK);
+            let mut setup = setup_with_newer_peer(cli).await;
+            let blocks = valid_blocks(&setup.genesis_block, 3).await;
+            let (_, paths) = start_syncing(&mut setup, &blocks).await;
+            for (block, path) in blocks.iter().zip(&paths) {
+                let (to_main, sanction) = receive(&mut setup, kernel_with_path(block, path)).await;
+                let Some(PeerTaskToMain::NewSyncBlock(received, _, received_path)) = to_main else {
+                    panic!("block must be passed on");
+                };
+                assert_eq!(block.hash(), received.hash());
+                assert!(!received.has_proof());
+                assert_eq!(Some(path), received_path.as_ref());
+                assert_eq!(None, sanction);
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn block_without_proof_that_fails_authentication_is_rejected() {
+            let cli = cli_args::Args::default_with_network(NETWORK);
+            let mut setup = setup_with_newer_peer(cli).await;
+            let blocks = valid_blocks(&setup.genesis_block, 3).await;
+            let (_, paths) = start_syncing(&mut setup, &blocks).await;
+            assert_eq!(
+                (
+                    None,
+                    Some(NegativePeerSanction::InvalidBlockMmrAuthentication)
+                ),
+                receive(&mut setup, kernel_with_path(&blocks[0], &paths[1])).await
+            );
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn block_without_proof_must_be_valid_in_all_other_respects() {
+            let cli = cli_args::Args::default_with_network(NETWORK);
+            let mut setup = setup_with_newer_peer(cli).await;
+            let blocks = valid_blocks(&setup.genesis_block, 2).await;
+
+            // Authenticated, but its appendix lacks the required claims.
+            let invalid = Block::new(
+                *blocks[0].header(),
+                blocks[0].body().clone(),
+                BlockAppendix::default(),
+                blocks[0].proof.clone(),
+            );
+            let chain = [invalid.clone(), blocks[1].clone()];
+            let (_, paths) = start_syncing(&mut setup, &chain).await;
+            let (to_main, sanction) =
+                receive(&mut setup, kernel_with_path(&invalid, &paths[0])).await;
+            assert_eq!(None, to_main);
+            assert!(matches!(
+                sanction,
+                Some(NegativePeerSanction::InvalidBlock(_))
+            ));
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn block_without_proof_is_unwanted_if_both_store_proofs() {
+            let cli = cli_args::Args {
+                store_block_proofs: true,
+                ..cli_args::Args::default_with_network(NETWORK)
+            };
+            let mut setup = setup_with_newer_peer(cli).await;
+            setup.peer_loop_handler.peer_handshake_data.extra_data =
+                HandshakeData::extra_data(true, None, true);
+            let blocks = valid_blocks(&setup.genesis_block, 2).await;
+            let (_, paths) = start_syncing(&mut setup, &blocks).await;
+            assert_eq!(
+                (None, Some(NegativePeerSanction::UnwantedMessage)),
+                receive(&mut setup, kernel_with_path(&blocks[0], &paths[0])).await
+            );
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn syncing_node_serves_blocks_without_proofs_to_newer_peers_only() {
+            let cli = cli_args::Args::default_with_network(NETWORK);
+            let mut setup = genesis_setup(cli).await;
+            let blocks = valid_blocks(&setup.genesis_block, 2).await;
+            let (_, paths) = start_syncing(&mut setup, &blocks).await;
+            let block = without_proof(&blocks[0]);
+            let served = kernel_with_path(&block, &paths[0]);
+            let declined = PeerMessage::UnableToSatisfyBatchRequest;
+            for (version, auth_path, expected) in [
+                ("0.21.1", Some(paths[0].clone()), served),
+                ("0.21.1", None, declined.clone()),
+                ("0.21.0", Some(paths[0].clone()), declined),
+            ] {
+                let handler = &mut setup.peer_loop_handler;
+                handler.peer_handshake_data.version = VersionString::new_from_str(version);
+                let peer_handle = handler.peer_id;
+                let mut mock = Mock::new(vec![Action::Write(expected)]);
+                handler
+                    .handle_main_task_message(
+                        MainToPeerTask::SyncBlock {
+                            block: Box::new(block.clone()),
+                            peer_handle,
+                            auth_path,
+                        },
+                        &mut mock,
+                        &mut setup.peer_state,
+                    )
+                    .await
+                    .unwrap();
             }
         }
     }
@@ -11133,7 +11398,7 @@ mod tests {
                 claimed_height: tip.header().height,
                 claimed_cumulative_pow: tip.header().cumulative_proof_of_work,
                 claimed_block_mmra: block_mmra,
-                claimed_tip_header: Box::new(*tip.header()),
+                claimed_tip: Box::new(tip.clone()),
                 claimed_block_digest: tip.hash(),
             };
             assert_eq!((Some(sync_target), None), run(&mut setup, actions).await);

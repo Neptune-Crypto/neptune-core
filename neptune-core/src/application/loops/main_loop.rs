@@ -28,11 +28,13 @@ use neptune_mempool::upgrade_incentive::UpgradeIncentive;
 use neptune_mempool::upgrade_priority::UpgradePriority;
 use neptune_p2p::peer::handshake_data::HandshakeData;
 use neptune_p2p::peer::link_tx_notification::LinkTxNotification;
+use neptune_p2p::peer::peer_info::PeerInfo;
 use neptune_p2p::peer::transaction_notification::TransactionNotification;
 use neptune_primitives::timestamp::Timestamp;
 use proof_upgrader::get_upgrade_task_from_mempool;
 use proof_upgrader::UpgradeJob;
 use tasm_lib::prelude::Digest;
+use tasm_lib::twenty_first::prelude::Mmr;
 use tokio::net::TcpListener;
 use tokio::select;
 use tokio::signal;
@@ -786,7 +788,7 @@ impl MainLoopHandler {
                 claimed_height,
                 claimed_cumulative_pow,
                 claimed_block_mmra,
-                claimed_tip_header,
+                claimed_tip,
                 claimed_block_digest,
             } => {
                 log_slow_scope!(fn_name!() + "::PeerTaskToMain::AddPeerMaxBlockHeight");
@@ -813,7 +815,7 @@ impl MainLoopHandler {
                     global_state_mut.net.sync_anchor = Some(SyncAnchor::new(
                         claimed_cumulative_pow,
                         claimed_block_mmra,
-                        *claimed_tip_header,
+                        *claimed_tip.header(),
                         claimed_block_digest,
                     ));
 
@@ -822,6 +824,7 @@ impl MainLoopHandler {
                     let current_height = global_state_mut.chain.tip_height();
                     let resume_please = !global_state_mut.cli().no_resume_sync;
                     let sync_dir = global_state_mut.cli().sync_dir.clone();
+                    let store_block_proofs = global_state_mut.cli().store_block_proofs;
                     drop(global_state_mut);
                     let peer_map = self.global_state_lock.peers().snapshot();
 
@@ -837,13 +840,27 @@ impl MainLoopHandler {
                     .await;
                     sync_loop.start();
 
-                    // Tell sync loop about all known peers.
-                    sync_loop.send_add_peer(peer_id).await;
-                    for (peer, _) in peer_map.iter().take(SYNC_LOOP_CHANNEL_CAPACITY) {
+                    // Tell sync loop about all known peers. If block proofs are
+                    // to be stored, prefer the peers that store them.
+                    let is_fallback =
+                        |peer: &PeerInfo| store_block_proofs && !peer.stores_block_proofs();
+                    sync_loop
+                        .send_add_peer(peer_id, peer_map.get(&peer_id).is_some_and(is_fallback))
+                        .await;
+                    for (peer, info) in peer_map.iter().take(SYNC_LOOP_CHANNEL_CAPACITY) {
                         if *peer != peer_id {
-                            sync_loop.send_add_peer(*peer).await;
+                            sync_loop.send_add_peer(*peer, is_fallback(info)).await;
                         }
                     }
+
+                    // The tip was received with its proof. Don't download it
+                    // again, as peers may no longer have that proof.
+                    let auth_path = claimed_tip
+                        .body()
+                        .block_mmr_accumulator
+                        .clone()
+                        .append(claimed_block_digest);
+                    sync_loop.send_block(claimed_tip, peer_id, Some(auth_path));
 
                     // Store sync loop handle
                     main_loop_state.maybe_sync_loop = Some(sync_loop);
@@ -871,7 +888,14 @@ impl MainLoopHandler {
             }
             PeerTaskToMain::NewPeer(peer_id) => {
                 if let Some(sync_loop) = &main_loop_state.maybe_sync_loop {
-                    sync_loop.send_add_peer(peer_id).await;
+                    let is_fallback = self.global_state_lock.cli().store_block_proofs
+                        && self
+                            .global_state_lock
+                            .peers()
+                            .snapshot()
+                            .get(&peer_id)
+                            .is_some_and(|peer| !peer.stores_block_proofs());
+                    sync_loop.send_add_peer(peer_id, is_fallback).await;
                 }
             }
             PeerTaskToMain::DroppedPeer(peer_id) => {

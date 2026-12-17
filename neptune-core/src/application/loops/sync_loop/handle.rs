@@ -127,8 +127,14 @@ impl SyncLoopHandle {
         self.target_height = new_target_height;
     }
 
-    pub(crate) async fn send_add_peer(&self, peer: PeerHandle) {
-        if let Err(e) = self.sender.send(MainToSync::AddPeer(peer)).await {
+    /// Request blocks from this peer. If `is_fallback`, only do so if no other
+    /// peer responds.
+    pub(crate) async fn send_add_peer(&self, peer: PeerHandle, is_fallback: bool) {
+        let message = MainToSync::AddPeer {
+            peer_handle: peer,
+            is_fallback,
+        };
+        if let Err(e) = self.sender.send(message).await {
             tracing::error!(
                 "Error sending AddPeer message to sync loop: {e} -- did the sync loop terminate?"
             );
