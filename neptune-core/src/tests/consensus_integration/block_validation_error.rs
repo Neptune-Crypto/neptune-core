@@ -295,6 +295,7 @@ async fn block_with_proof_quality_error_fails_1c(
     let mut b_new = fake_valid_successor_for_tests(&b_prev, ts, rness, network).await;
     b_new.set_proof(BlockProof::Invalid);
 
+    ConsensusRuleSet::override_epsilon_activation_parent_hash(b_prev.hash());
     prop_assert_eq!(
         BlockValidationError::ProofQuality,
         b_new.validate(&b_prev, ts, network).await.err().unwrap()
@@ -355,6 +356,7 @@ async fn block_with_mutator_set_update_integrity_error_fails_2e(
     )])
     .await;
 
+    ConsensusRuleSet::override_epsilon_activation_parent_hash(b_prev.hash());
     prop_assert_eq!(
         BlockValidationError::MutatorSetUpdateIntegrity,
         b_new.validate(&b_prev, ts, network).await.err().unwrap()
@@ -389,6 +391,7 @@ async fn block_whose_transaction_names_another_mutator_set_fails_2t(
     )])
     .await;
 
+    ConsensusRuleSet::override_epsilon_activation_parent_hash(b_prev.hash());
     prop_assert_eq!(
         BlockValidationError::TransactionMutatorSetMismatch,
         b_new.validate(&b_prev, ts, network).await.err().unwrap()
@@ -622,6 +625,7 @@ async fn bad_lustration_status_encoding_fails_parent_2n(
     )])
     .await;
 
+    ConsensusRuleSet::override_epsilon_activation_parent_hash(b_prev.hash());
     prop_assert_eq!(
         BlockValidationError::BadLustrationCounterEncodingOfParent,
         b_new.validate(&b_prev, ts, network).await.err().unwrap()
@@ -653,6 +657,7 @@ async fn bad_lustration_status_aocl_threshold_2q(
     )])
     .await;
 
+    ConsensusRuleSet::override_epsilon_activation_parent_hash(b_prev.hash());
     assert!(matches!(
         b_new.validate(&b_prev, ts, network).await.err().unwrap(),
         BlockValidationError::BadLustrationAoclThreshold { .. }
@@ -687,6 +692,7 @@ async fn bad_lustration_status_counter_2p(
     )])
     .await;
 
+    ConsensusRuleSet::override_epsilon_activation_parent_hash(b_prev.hash());
     assert!(matches!(
         b_new.validate(&b_prev, ts, network).await.err().unwrap(),
         BlockValidationError::BadLustrationCounter { .. }
@@ -782,6 +788,7 @@ async fn version_mismatch(
         consensus_rule_set,
     )])
     .await;
+    ConsensusRuleSet::override_epsilon_activation_parent_hash(b_prev.hash());
     assert!(b_new.validate(&b_prev, ts, network).await.is_ok());
 
     b_new.set_header_version_in_pow_only(version);
@@ -827,6 +834,7 @@ async fn lustration_counter_exceeds_initial_value_2s(
     )])
     .await;
 
+    ConsensusRuleSet::override_epsilon_activation_parent_hash(b_prev.hash());
     let err = b_new.validate(&b_prev, ts, network).await.err().unwrap();
     assert!(
         matches!(
