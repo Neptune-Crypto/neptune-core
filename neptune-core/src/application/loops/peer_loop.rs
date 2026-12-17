@@ -1319,6 +1319,43 @@ impl PeerLoopHandler {
         Ok(KEEP_CONNECTION_ALIVE)
     }
 
+    /// Return the tip along with the mutator set accumulator after its parent.
+    ///
+    /// None if the parent is not known.
+    ///
+    /// Locking:
+    ///   * Acquires `global_state_lock` for read.
+    async fn tip_with_parent_accumulator(&self) -> Result<Option<BlockWithParentAccumulator>> {
+        let state = self.global_state_lock.lock_guard().await;
+        let tip = state.chain.tip();
+        let parent_accumulator = state
+            .chain
+            .recent_mutator_sets()
+            .mutator_set(tip.body().transaction_kernel().mutator_set_hash);
+        let parent_accumulator = match parent_accumulator {
+            Some(msa) => Some(msa.clone()),
+            None => {
+                // Parent MSA not in memory? Read from disk.
+                let parent_hash = tip.header().prev_block_digest;
+                state
+                    .chain
+                    .archival_state()
+                    .get_block_kernel(parent_hash)
+                    .await?
+                    .map(|parent| parent.mutator_set_accumulator_after(parent_hash))
+                    .transpose()?
+            }
+        };
+
+        match parent_accumulator {
+            Some(msa) => Ok(Some(BlockWithParentAccumulator {
+                block: tip.try_into()?,
+                parent_accumulator: msa,
+            })),
+            None => Ok(None),
+        }
+    }
+
     /// Handle peer messages and returns Ok(true) if connection should be closed.
     /// Connection should also be closed if an error is returned.
     /// Otherwise, returns OK(false).
@@ -1391,25 +1428,7 @@ impl PeerLoopHandler {
                     return Ok(KEEP_CONNECTION_ALIVE);
                 }
 
-                // Serving this response is intended to be very low cost. So
-                // avoid reading from disk/archival state to fetch earlier
-                // mutator set accumulators.
-                let response = {
-                    let state = self.global_state_lock.lock_guard().await;
-                    let tip = state.chain.tip();
-                    let parent_accumulator = state
-                        .chain
-                        .recent_mutator_sets()
-                        .mutator_set(tip.body().transaction_kernel().mutator_set_hash);
-                    match parent_accumulator {
-                        Some(parent_accumulator) => Some(BlockWithParentAccumulator {
-                            block: tip.try_into()?,
-                            parent_accumulator: parent_accumulator.clone(),
-                        }),
-                        None => None,
-                    }
-                };
-                match response {
+                match self.tip_with_parent_accumulator().await? {
                     Some(response) => {
                         peer.send(PeerMessage::TipWithParentAccumulator(Box::new(response)))
                             .await?;
@@ -9590,6 +9609,69 @@ mod tests {
         use neptune_p2p::peer::peer_info::pseudorandom_peer_id;
 
         use super::*;
+
+        #[apply(shared_tokio_runtime)]
+        async fn serves_the_tip_with_its_parents_accumulator_after_a_restart() {
+            let network = Network::Testnet(42);
+            let mut rng = StdRng::seed_from_u64(5553003);
+            let (
+                peer_broadcast_tx,
+                _from_main_rx,
+                to_main_tx,
+                _to_main_rx,
+                _,
+                _,
+                mut state_lock,
+                hsd,
+            ) = get_test_genesis_setup(0, cli_args::Args::default_with_network(network))
+                .await
+                .unwrap();
+            let genesis = Block::genesis(network);
+            let blocks: [Block; 2] = fake_valid_sequence_of_blocks_for_tests(
+                &genesis,
+                Timestamp::hours(1),
+                rng.random(),
+                network,
+            )
+            .await;
+
+            let mut parent = genesis;
+            for block in blocks {
+                state_lock.set_new_tip(block.clone()).await.unwrap();
+
+                // A restarted node only knows the mutator set after its tip.
+                *state_lock.lock_guard_mut().await.chain.light_state_mut() =
+                    crate::state::light_state::LightState::new(block.clone(), network);
+
+                let response =
+                    PeerMessage::TipWithParentAccumulator(Box::new(BlockWithParentAccumulator {
+                        block: block.clone().try_into().unwrap(),
+                        parent_accumulator: parent.mutator_set_accumulator_after().unwrap(),
+                    }));
+                let peer_address = get_dummy_socket_address(0);
+                PeerLoopHandler::new(
+                    to_main_tx.clone(),
+                    state_lock.clone(),
+                    pseudorandom_peer_id(&peer_address),
+                    socketaddr_to_multiaddr(peer_address),
+                    hsd,
+                    true,
+                )
+                .run(
+                    Mock::new(vec![
+                        Action::Read(PeerMessage::TipWithParentAccumulatorRequest),
+                        Action::Write(response),
+                        Action::Read(PeerMessage::Bye),
+                    ]),
+                    peer_broadcast_tx.subscribe(),
+                    &mut MutablePeerState::new(parent.header().height),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("height {}: {e}", block.header().height));
+
+                parent = block;
+            }
+        }
 
         #[apply(shared_tokio_runtime)]
         async fn serves_the_tip_with_its_parents_accumulator() {
