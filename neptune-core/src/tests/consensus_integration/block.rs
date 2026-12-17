@@ -718,7 +718,7 @@ mod validate_tip_with_chain_proof {
     }
 
     #[apply(shared_tokio_runtime)]
-    async fn tip_anchored_on_another_activation_parent_is_rejected() {
+    async fn block_anchored_on_another_activation_parent_is_rejected() {
         let network = Network::Testnet(42);
         let mut rng = StdRng::seed_from_u64(5553005);
         let mut other_genesis = Block::genesis(network);
@@ -734,8 +734,13 @@ mod validate_tip_with_chain_proof {
 
         let parent_mutator_set = block1.mutator_set_accumulator_after().unwrap();
         let now = block2.header().timestamp;
-        assert!(block2.is_valid(&block1, now, network).await);
-        assert!(block2.has_proof_of_work(network, block1.header()));
+        for (block, parent) in [(&block1, &other_genesis), (&block2, &block1)] {
+            assert!(block.has_proof_of_work(network, parent.header()));
+            assert_eq!(
+                Err(BlockValidationError::ActivationParent),
+                block.validate(parent, now, network).await
+            );
+        }
         assert_eq!(
             Err(BlockValidationError::ActivationParent.into()),
             block2

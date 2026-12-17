@@ -847,10 +847,7 @@ impl Block {
     ///
     /// The mutator set after the parent must be provided. Everything else
     /// relating to the parent is read from the block's claim about its
-    /// predecessor. The claim's rules do not reach below the activation
-    /// height, so the caller must compare the returned info's
-    /// `activation_parent_hash` against a hardcoded hash, to ensure validity
-    /// reaches all the way back to genesis.
+    /// predecessor.
     pub async fn validate_tip(
         &self,
         parent_mutator_set: &MutatorSetAccumulator,
@@ -879,9 +876,7 @@ impl Block {
     /// Verify a block without knowledge of its parent, for block's whose block
     /// proofs are simultaneously chain proofs.
     ///
-    /// Validate it as [`Self::validate_tip`] does, and require that its chain
-    /// of predecessor claims starts from the hardcoded block below the
-    /// activation height, and require proof of work.
+    /// Validate it as [`Self::validate_tip`] does, and require proof of work.
     ///
     /// Returns the block's work since activation, by which such blocks are
     /// compared.
@@ -904,12 +899,6 @@ impl Block {
 
         if !self.has_proof_of_work_against(network, parent.timestamp, parent.difficulty) {
             return Err(TipValidationError::ProofOfWork);
-        }
-
-        // 1.i)
-        let activation_parent_hash = ConsensusRuleSet::epsilon_activation_parent_hash(network);
-        if parent.activation_parent_hash != activation_parent_hash {
-            return Err(BlockValidationError::ActivationParent.into());
         }
 
         self.validate_except_proof(&parent, parent_mutator_set, None, now, network)?;
@@ -1057,6 +1046,14 @@ impl Block {
             network,
         );
         self.validate_appendix(&required_claims)?;
+
+        // 1.i)
+        if consensus_rule_set.requires_predecessor_claim()
+            && parent.activation_parent_hash
+                != ConsensusRuleSet::epsilon_activation_parent_hash(network)
+        {
+            return Err(BlockValidationError::ActivationParent);
+        }
 
         // 2.a)
         let inputs = RemovalRecordList::try_unpack(
@@ -2334,6 +2331,7 @@ pub(crate) mod tests {
                 counter,
                 max_lustrating_aocl_leaf_index: u64::from(BATCH_SIZE) - 1,
             });
+        ConsensusRuleSet::override_epsilon_activation_parent_hash(parent.hash());
 
         // The parent's guesser fee outputs follow the items; their
         // membership proofs must know.
@@ -2446,6 +2444,7 @@ pub(crate) mod tests {
             ),
         ] {
             let parent = Block::fake_genesis_at_height(network, parent_height);
+            ConsensusRuleSet::override_epsilon_activation_parent_hash(parent.hash());
             let block = invalid_empty_block(&parent, network);
             let now = block.header().timestamp;
             let height = block.header().height;

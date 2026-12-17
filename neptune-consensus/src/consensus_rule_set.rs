@@ -178,6 +178,12 @@ tokio::task_local! {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
+std::thread_local! {
+    static ACTIVATION_PARENT_OVERRIDE: std::cell::Cell<Option<Digest>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
 impl ConsensusRuleSet {
     /// Run the future with this rule set in place of every inferred one. Can
     /// be used to test block validity under alternative rule sets.
@@ -186,6 +192,13 @@ impl ConsensusRuleSet {
         future: F,
     ) -> impl std::future::Future<Output = F::Output> {
         OVERRIDE.scope(self, future)
+    }
+
+    /// Replace the hardcoded hash of the block below the epsilon activation
+    /// height, on all networks, for the rest of the current thread. Can be used
+    /// to test made-up chains that cross the activation.
+    pub fn override_epsilon_activation_parent_hash(block_hash: Digest) {
+        ACTIVATION_PARENT_OVERRIDE.set(Some(block_hash));
     }
 }
 
@@ -260,7 +273,15 @@ impl ConsensusRuleSet {
     /// height. A block's `PredecessorIsValid` claim names the block that its
     /// chain of such claims starts from, and on the canonical chain it is
     /// this one.
+    ///
+    /// This value prevents attackers from creating fake starting points for
+    /// epsilon (and later rule sets) blocks with inflated proof-of-work values.
     pub fn epsilon_activation_parent_hash(network: Network) -> Digest {
+        #[cfg(any(test, feature = "test-helpers"))]
+        if let Some(overriding) = ACTIVATION_PARENT_OVERRIDE.get() {
+            return overriding;
+        }
+
         let hardcoded = match network {
             Network::Main => SOFTFORK_EPSILON_PARENT_HASH_MAIN_NET,
             Network::Testnet(0) => SOFTFORK_EPSILON_PARENT_HASH_TESTNET,

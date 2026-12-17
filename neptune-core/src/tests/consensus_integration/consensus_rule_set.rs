@@ -194,6 +194,7 @@ async fn mine_to_own_wallet(
 async fn new_blocks_at_block_height_100_000_on(network: Network) {
     let fake_genesis = Block::fake_genesis_at_height(network, BlockHeight::from(99_999u64));
     fake_genesis.name_as_genesis(network);
+    ConsensusRuleSet::override_epsilon_activation_parent_hash(fake_genesis.hash());
     let mut rng = StdRng::seed_from_u64(55512345);
     let bob_wallet = WalletEntropy::new_pseudorandom(rng.random());
     let cli = cli_args::Args {
@@ -346,6 +347,7 @@ async fn blocks_across_epsilon_activation_on_main_net() {
     // Mine the last block of delta.
     let mut now = fake_genesis.header().timestamp + Timestamp::hours(1);
     let (last_delta_block, delta_composer_utxos) = mine_to_own_wallet(bob.clone(), now).await;
+    ConsensusRuleSet::override_epsilon_activation_parent_hash(last_delta_block.hash());
     assert!(last_delta_block.is_valid(&fake_genesis, now, network).await);
     assert_eq!(
         activation.previous().unwrap(),
@@ -492,6 +494,7 @@ async fn reorganisation_across_epsilon_activation_on_main_net() {
     // branch.
     let mut now = fake_genesis.header().timestamp + Timestamp::hours(1);
     let (last_delta_block, _) = mine_to_own_wallet(bob.clone(), now).await;
+    ConsensusRuleSet::override_epsilon_activation_parent_hash(last_delta_block.hash());
     assert_eq!(
         activation.previous().unwrap(),
         last_delta_block.header().height
