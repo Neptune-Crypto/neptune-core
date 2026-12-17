@@ -797,9 +797,9 @@ impl MainLoopHandler {
                 }
 
                 // Check if synchronization mode should be activated. Sync mode
-                // is entered into if claimed accumulated proof-of-work number
-                // exceeds that of our own tip and if the height difference is
-                // positive and beyond a threshold value.
+                // is entered into if accumulated proof-of-work number exceeds
+                // that of our own tip and if the height difference is positive
+                // and beyond a threshold value.
                 let mut global_state_mut = self.global_state_lock.lock_guard_mut().await;
                 if global_state_mut.sync_mode_criterion(claimed_height, claimed_cumulative_pow)
                     && global_state_mut.net.sync_anchor.as_ref().is_none()

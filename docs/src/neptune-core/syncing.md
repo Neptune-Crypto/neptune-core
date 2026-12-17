@@ -28,24 +28,17 @@ blocks (*i.e.*, those connecting LUCA to the peer's tip) are stored in RAM. It i
 To guard against this denial of service vector, the number of blocks stored in RAM is limited to `sync-mode-threshold`
 and if the block height difference exceeds this number, the node goes into *sync mode* instead.
 
-### Sync Challenge and Response
+### Choosing the Sync Target
 
-When it is determined that the backlog of blocks is too large for the shallow sync procedure, the node sends the peer
-a `SyncChallenge`. This struct is a list of 10 block heights and the digest of the peer's
-claimed tip. The peer must respond with a valid `SyncChallengeResponse`, consisting of all the indicated blocks along
-with their predecessors (so that they can be determined to be valid) and membership proofs into the block MMR (so that
-they can be determined to all be on the same chain). The node enters into sync mode if this response is valid (and on
-time).
+When the backlog of blocks is too large for the shallow sync procedure, the node asks the peer for its tip, along with
+the mutator set accumulator after the tip's parent (`TipWithParentAccumulatorRequest`). The node validates the tip
+without knowing any of its ancestors: the block proof of a block after the activation of softfork epsilon certifies the
+whole chain of predecessors and their proof-of-work, see [Succinctness](../consensus/succinctness.md). The node enters
+sync mode, with this tip as its target, if the tip is valid, has more cumulative proof-of-work than its own, and is
+ahead by more than the threshold.
 
-This architecture achieves a kind of succinctness at the expense of admitting false positive and false negative rates.
-The number of blocks to be transmitted in the course of one challenge-and-response subprotocol will never exceed 22,
-regardless of the number of historical blocks or the size of the backlog. However, it is possible for the proof-of-work
-numbers in the response to appear fishy to the validating receiver, in which case the response will be rejected even if
-it was authentic. Likewise, it is technically possible to produce series of unlinked chain segments covering all block
-heights. As long as the queried block heights do not coincide with a dangling link and as long as the evolution of the
-proof-of-work number is credible, the malicious sync challenge response will be accepted.
-
-The sync challenge and response mechanism will be made obsolete by succinctness.
+Versions up to 0.21.0 issue a `SyncChallenge` instead, a request for 10 randomly chosen blocks and their predecessors.
+It is still answered, so that these versions can sync, but never issued.
 
 ### The Sync Loop
 

@@ -18,37 +18,24 @@ use archival_mutator_set_request::ArchivalMutatorSetDownload;
 use archival_mutator_set_request::ArchivalMutatorSetFrame;
 use archival_mutator_set_request::ArchivalMutatorSetRequest;
 use handshake_data::HandshakeData;
-use itertools::Itertools;
 use link_tx_notification::LinkTxNotification;
 use neptune_consensus::block::Block;
-use neptune_consensus::block::block_header::BlockHeader;
 use neptune_consensus::block::block_header::BlockHeaderWithBlockHashWitness;
 use neptune_mempool::transaction_kernel_id::TransactionKernelId;
 use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
 use neptune_primitives::block_height::BlockHeight;
-use neptune_primitives::difficulty_control::Difficulty;
-use neptune_primitives::difficulty_control::ProofOfWork;
-use neptune_primitives::difficulty_control::max_cumulative_pow_after;
-use neptune_primitives::network::Network;
 use neptune_primitives::timestamp::Timestamp;
-use num_bigint::BigUint;
-use num_traits::CheckedSub;
-use num_traits::ToPrimitive;
-use num_traits::Zero;
 use peer_block_notifications::PeerBlockNotification;
+#[cfg(any(feature = "mock-rpc", test))]
 use rand::Rng;
+#[cfg(any(feature = "mock-rpc", test))]
 use rand::RngExt;
-use rand::SeedableRng;
-use rand::rngs::StdRng;
 use serde::Deserialize;
 use serde::Serialize;
-use tasm_lib::twenty_first::prelude::Mmr;
 use tasm_lib::twenty_first::prelude::MmrMembershipProof;
 use tasm_lib::twenty_first::tip5::digest::Digest;
 use tasm_lib::twenty_first::util_types::mmr::mmr_accumulator::MmrAccumulator;
-use tracing::debug;
 use tracing::trace;
-use tracing::warn;
 use transaction_notification::TransactionNotification;
 use transfer_link_tx::TransferLinkTx;
 use transfer_transaction::TransferTransaction;
@@ -840,19 +827,13 @@ impl PeerMessage {
 pub struct MutablePeerState {
     pub highest_shared_block_height: BlockHeight,
     pub fork_reconciliation_blocks: Vec<Block>,
-    pub sync_challenge: Option<IssuedSyncChallenge>,
 
     /// Set when an archival mutator set is being downloaded from this peer.
     pub archival_mutator_set_download: Option<ArchivalMutatorSetDownload>,
 
-    /// Timestamp for the last successful sync challenge response.
-    ///
-    /// Used to prevent issuing multiple sync challenges in short succession.
-    pub successful_sync_challenge_response_time: Option<Timestamp>,
-
-    /// Whether this peer was asked for its tip with the parent's mutator set
-    /// accumulator, and has not answered.
-    pub tip_requested: bool,
+    /// When this peer was asked for its tip with the parent's mutator set
+    /// accumulator, if it has not answered.
+    pub tip_requested: Option<Timestamp>,
 }
 
 impl MutablePeerState {
@@ -860,30 +841,14 @@ impl MutablePeerState {
         Self {
             highest_shared_block_height: block_height,
             fork_reconciliation_blocks: vec![],
-            sync_challenge: None,
             archival_mutator_set_download: None,
-            successful_sync_challenge_response_time: None,
-            tip_requested: false,
+            tip_requested: None,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct IssuedSyncChallenge {
-    pub challenge: SyncChallenge,
-    pub issued_at: Timestamp,
-    pub accumulated_pow: ProofOfWork,
-}
-impl IssuedSyncChallenge {
-    pub fn new(challenge: SyncChallenge, claimed_pow: ProofOfWork, timestamp: Timestamp) -> Self {
-        Self {
-            challenge,
-            issued_at: timestamp,
-            accumulated_pow: claimed_pow,
-        }
-    }
-}
-
+/// Request for blocks that make it plausible that a peer's claimed tip has the
+/// work it claims. Only peers up to version 0.21.0 send it.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SyncChallenge {
     pub tip_digest: Digest,
@@ -891,76 +856,6 @@ pub struct SyncChallenge {
     /// Block heights of the child blocks, for which the peer must respond with
     /// (parent, child) blocks. Assumed to be ordered from small to big.
     pub challenges: [BlockHeight; SYNC_CHALLENGE_NUM_BLOCK_PAIRS],
-}
-
-impl SyncChallenge {
-    /// Generate a `SyncChallenge`.
-    ///
-    /// Sample 10 block heights, 5 each from two distributions:
-    ///  1. An exponential distribution smaller than the peer's claimed height
-    ///     but skewed towards this number.
-    ///  2. A uniform distribution between own tip height and the peer's claimed
-    ///     height.
-    ///
-    /// # Panics
-    ///
-    ///  - Panics if the difference in height between own tip and peer's tip is
-    ///    less than 10.
-    pub fn generate(
-        block_notification: &PeerBlockNotification,
-        own_tip_height: BlockHeight,
-        randomness: [u8; 32],
-    ) -> Self {
-        let mut rng = StdRng::from_seed(randomness);
-        let mut heights = vec![];
-
-        assert!(
-            block_notification.height - own_tip_height >= 10,
-            "Cannot issue sync challenge when height difference ({} - {} = {}) is less than 10.",
-            block_notification.height,
-            own_tip_height,
-            block_notification.height - own_tip_height
-        );
-
-        // sample 5 block heights skewed towards peer's claimed tip height
-        while heights.len() < 5 {
-            let distance = rng.next_u64().leading_zeros() * 31
-                + rng.next_u64().leading_zeros() * 7
-                + rng.next_u64().leading_zeros() * 3
-                + rng.next_u64().leading_zeros()
-                + 1;
-            let Some(height) = block_notification.height.checked_sub(distance.into()) else {
-                continue;
-            };
-
-            // Don't require peer to send genesis block, as that's impossible.
-            if height <= 1.into() {
-                continue;
-            }
-            heights.push(height);
-        }
-
-        // sample 5 block heights uniformly from the interval between own tip
-        // height and peer's claimed tip height
-        let interval = u64::from(own_tip_height)..u64::from(block_notification.height);
-        while heights.len() < 10 {
-            let height = rng.random_range(interval.clone()).into();
-
-            // Don't require peer to send genesis block, as that's impossible.
-            if height <= 1.into() {
-                continue;
-            }
-            heights.push(height);
-        }
-
-        // sort from small to big as that makes some validation checks easier.
-        heights.sort();
-
-        Self {
-            tip_digest: block_notification.hash,
-            challenges: heights.try_into().unwrap(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -980,225 +875,6 @@ pub struct SyncChallengeResponse {
     /// order. So a witness to the `tip` hash should be the 1st element in this
     /// array.
     pub pow_witnesses: Box<[BlockHeaderWithBlockHashWitness; SYNC_CHALLENGE_POW_WITNESS_LENGTH]>,
-}
-
-impl SyncChallengeResponse {
-    pub fn pow_witnesses_form_chain_from_tip(
-        tip_digest: Digest,
-        pow_witnesses: &[BlockHeaderWithBlockHashWitness; SYNC_CHALLENGE_POW_WITNESS_LENGTH],
-    ) -> bool {
-        let tip_header_with_witness = &pow_witnesses[0];
-        let mut is_chain_from_tip = tip_header_with_witness.hash() == tip_digest;
-        for (child, parent) in pow_witnesses.iter().tuple_windows() {
-            is_chain_from_tip &= child.is_successor_of(parent);
-        }
-
-        is_chain_from_tip
-    }
-
-    /// Determine whether the `SyncChallengeResponse` answers the given
-    /// `IssuedSyncChallenge`, and not some other one.
-    pub fn matches(&self, network: Network, issued_challenge: IssuedSyncChallenge) -> bool {
-        let Ok(tip_parent) = Block::try_from(self.tip_parent.clone()) else {
-            return false;
-        };
-        let Ok(tip) = Block::try_from(self.tip.clone()) else {
-            return false;
-        };
-
-        let pow_witnesses_form_chain_from_tip =
-            Self::pow_witnesses_form_chain_from_tip(tip.hash(), &self.pow_witnesses);
-
-        self.blocks
-            .iter()
-            .zip(issued_challenge.challenge.challenges.iter())
-            .all(|((_, child), challenge_height)| child.header.height == *challenge_height)
-            && issued_challenge.challenge.tip_digest == tip.hash()
-            && issued_challenge.accumulated_pow == tip.header().cumulative_proof_of_work
-            && tip.has_proof_of_work(network, tip_parent.header())
-            && pow_witnesses_form_chain_from_tip
-    }
-
-    /// Determine whether the proofs in `SyncChallengeResponse` are valid. Also
-    /// checks proof-of-work.
-    pub async fn is_valid(&self, now: Timestamp, network: Network) -> bool {
-        let Ok(tip_predecessor) = Block::try_from(self.tip_parent.clone()) else {
-            return false;
-        };
-        let Ok(tip) = Block::try_from(self.tip.clone()) else {
-            return false;
-        };
-        if !tip.is_valid(&tip_predecessor, now, network).await
-            || !tip.has_proof_of_work(network, tip_predecessor.header())
-        {
-            return false;
-        }
-
-        let mut mmra_anchor = tip.body().block_mmr_accumulator.to_owned();
-        mmra_anchor.append(tip.hash());
-        for ((parent, child), membership_proof) in
-            self.blocks.iter().zip(self.membership_proofs.iter())
-        {
-            let Ok(child) = Block::try_from(child.clone()) else {
-                return false;
-            };
-            if !membership_proof.verify(
-                child.header().height.into(),
-                child.hash(),
-                &mmra_anchor.peaks(),
-                mmra_anchor.num_leafs(),
-            ) {
-                return false;
-            }
-
-            let Ok(parent) = Block::try_from(parent.clone()) else {
-                return false;
-            };
-
-            if !child.is_valid(&parent, now, network).await
-                || !child.has_proof_of_work(network, parent.header())
-            {
-                return false;
-            }
-        }
-
-        true
-    }
-
-    /// Determine whether the claimed evolution of the cumulative proof-of-work
-    /// is a) possible, and b) likely, given the difficulties.
-    pub fn check_pow(&self, network: Network, own_tip_height: BlockHeight) -> bool {
-        let genesis_header = BlockHeader::genesis(network);
-        let parent_triples = [(
-            genesis_header.height,
-            genesis_header.cumulative_proof_of_work,
-            genesis_header.difficulty,
-        )]
-        .into_iter()
-        .chain(self.blocks.iter().map(|(child, _parent)| {
-            (
-                child.header.height,
-                child.header.cumulative_proof_of_work,
-                child.header.difficulty,
-            )
-        }))
-        .chain([(
-            self.tip_parent.header.height,
-            self.tip_parent.header.cumulative_proof_of_work,
-            self.tip_parent.header.difficulty,
-        )])
-        .collect_vec();
-        let cumulative_pow_evolution_okay = parent_triples.iter().copied().tuple_windows().all(
-            |((start_height, start_cpow, start_difficulty), (stop_height, stop_cpow, _))| {
-                let max_pow = max_cumulative_pow_after(
-                    start_cpow,
-                    start_difficulty,
-                    (stop_height - start_height)
-                        .try_into()
-                        .expect("difference of block heights guaranteed to be non-negative"),
-                    network.target_block_interval(),
-                    network.minimum_block_time(),
-                );
-                // cpow must increase for each block, and is upward-bounded. But
-                // since response may contain duplicates, allow equality.
-                max_pow >= stop_cpow && start_cpow <= stop_cpow
-            },
-        );
-
-        let first = self.blocks[0].0.header;
-        let last = self.tip.header;
-
-        // Cum-pow values are the responder's to choose, so the difference is
-        // not known to be positive.
-        let Some(total_pow_increase) = BigUint::from(last.cumulative_proof_of_work)
-            .checked_sub(&BigUint::from(first.cumulative_proof_of_work))
-        else {
-            return false;
-        };
-        let span = last.height - first.height;
-        let average_difficulty = total_pow_increase.to_f64().unwrap() / (span as f64);
-        debug_assert!(
-            average_difficulty > 0.0,
-            "Average difficulty must be positive. Got: {average_difficulty}"
-        );
-
-        // In principle, the cumulative proof-of-work could have been boosted by
-        // a small number of outlying large difficulties. We require here that
-        // "enough" observed difficulties are above this average. This strategy
-        // is a heuristic and its use implies false positives: some evolutions
-        // will be flagged as fishy, even though they came about legally.
-        //
-        // To quantify the heuristic somewhat: Suppose we are okay with assuming
-        // that for all honest responders 10% of the difficulties must be larger
-        // than the mean; and otherwise the node should flag the sync challenge
-        // response as fishy. Then the probability of observing k above-mean
-        // difficulties out of a random selection of 22, is
-        //   {22 choose k} * (0.1)^k * (0.9)^(22-k) .
-        // And in particular:
-        //   k: probability
-        //   ----------------------
-        //   0: 0.09847709021836118
-        //   1: 0.24072177608932735
-        //   2: 0.28084207210421525
-        //   3: 0.20803116452164094
-        //   4: 0.10979422571975492
-        //   5: 0.043917690287901975 .
-        //
-        // The tip is included in the below check, so if *it* doesn't have an
-        // above average difficulty, something is almost certainly off.
-
-        let too_few_above_mean_difficulties = network.is_main()
-            && !own_tip_height.is_genesis()
-            && self
-                .blocks
-                .iter()
-                .flat_map(|(l, r)| [l, r])
-                .chain([&self.tip_parent, &self.tip])
-                .map(|b| b.header.difficulty)
-                .filter(|d| BigUint::from(*d).to_f64().unwrap() >= average_difficulty)
-                .count()
-                == 0;
-
-        if too_few_above_mean_difficulties {
-            warn!("Too few above mean difficulties.");
-        }
-
-        if !cumulative_pow_evolution_okay {
-            warn!("Impossible evolution of cumulative pow.");
-            for (start, stop) in parent_triples.into_iter().tuple_windows() {
-                let upper_bound = max_cumulative_pow_after(
-                    start.1,
-                    start.2,
-                    (stop.0 - start.0).try_into().unwrap(),
-                    network.target_block_interval(),
-                    network.minimum_block_time(),
-                );
-                debug!(
-                    "start ({} / {} / {}) -> stop ({} / {} / {}) with max {}",
-                    start.0, start.1, start.2, stop.0, stop.1, stop.2, upper_bound
-                );
-            }
-        }
-
-        cumulative_pow_evolution_okay && !too_few_above_mean_difficulties
-    }
-
-    /// Check whether the claimed difficulties are large enough relative to that
-    /// of our own tip.
-    ///
-    /// Sum all verified difficulties and verify that this number is larger than
-    /// our own tip difficulty. This inequality guarantees that the successful
-    /// attacker must have spent at least one block's worth of guessing power to
-    /// produce the malicious chain, and probably much more.
-    pub fn check_difficulty(&self, own_tip_difficulty: Difficulty) -> bool {
-        let own_tip_difficulty = ProofOfWork::zero() + own_tip_difficulty;
-        let mut fork_relative_cumpow = ProofOfWork::zero();
-        for (_parent, child) in &*self.blocks {
-            fork_relative_cumpow = fork_relative_cumpow + child.header.difficulty;
-        }
-
-        fork_relative_cumpow > own_tip_difficulty
-    }
 }
 
 #[cfg(any(feature = "mock-rpc", test))]
@@ -1572,36 +1248,6 @@ mod tests {
     fn many_half_lives_decay_negative_standing_towards_zero() {
         let standing = punished(-1000, 1000, Duration::from_secs(10_000 * 24 * 24 * 60));
         assert_eq!(0, standing.standing_now());
-    }
-
-    #[test]
-    fn check_pow_rejects_first_block_with_more_work_than_last() {
-        use neptune_consensus::block::block_header::HeaderToBlockHashWitness;
-        use neptune_consensus::transaction::validity::neptune_proof::Proof;
-
-        let network = Network::Testnet(42);
-        let genesis = Block::genesis(network);
-        let block = TransferBlock {
-            header: *genesis.header(),
-            body: genesis.body().clone(),
-            appendix: genesis.appendix().clone(),
-            proof: Proof::invalid(),
-        };
-        let witness = BlockHeaderWithBlockHashWitness::new(
-            *genesis.header(),
-            HeaderToBlockHashWitness::from(&genesis),
-        );
-        let mut response = SyncChallengeResponse {
-            blocks: Box::new(std::array::from_fn(|_| (block.clone(), block.clone()))),
-            membership_proofs: std::array::from_fn(|_| MmrMembershipProof::new(vec![])),
-            tip_parent: block.clone(),
-            tip: block.clone(),
-            pow_witnesses: Box::new(std::array::from_fn(|_| witness.clone())),
-        };
-        response.blocks[0].0.header.cumulative_proof_of_work =
-            block.header.cumulative_proof_of_work + [1u32];
-
-        assert!(!response.check_pow(network, 1u64.into()));
     }
 
     #[test]

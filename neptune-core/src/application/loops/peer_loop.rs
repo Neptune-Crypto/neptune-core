@@ -52,7 +52,6 @@ use neptune_p2p::peer::BlockProposalRequest;
 use neptune_p2p::peer::BlockRequestBatch;
 use neptune_p2p::peer::BlockWithParentAccumulator;
 use neptune_p2p::peer::ConnectionRefusedReason;
-use neptune_p2p::peer::IssuedSyncChallenge;
 use neptune_p2p::peer::MutablePeerState;
 use neptune_p2p::peer::NegativePeerSanction;
 use neptune_p2p::peer::PeerMessage;
@@ -60,15 +59,11 @@ use neptune_p2p::peer::PeerSanction;
 use neptune_p2p::peer::PeerStanding;
 use neptune_p2p::peer::PositivePeerSanction;
 use neptune_p2p::peer::SyncChallenge;
-use neptune_p2p::peer::SyncChallengeResponse;
 use neptune_p2p::peer::TransferConnectionStatus;
 use neptune_p2p::peer::ValidatedBlockRequestByHeight;
 use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::mast_hash::MastHash;
 use neptune_primitives::timestamp::Timestamp;
-use rand::rngs::StdRng;
-use rand::RngExt;
-use rand::SeedableRng;
 use tasm_lib::triton_vm::prelude::Digest;
 use tasm_lib::twenty_first::prelude::Mmr;
 use tasm_lib::twenty_first::prelude::MmrMembershipProof;
@@ -184,8 +179,6 @@ pub struct PeerLoopHandler {
     /// Whether transactions should be announced, or sent to, this peer.
     peer_tx_relay: bool,
 
-    rng: StdRng,
-
     /// Blocks served to this peer in the window starting at
     /// `blocks_served_since`.
     blocks_served: u32,
@@ -212,7 +205,6 @@ impl PeerLoopHandler {
             peer_handshake_data,
             inbound_connection,
             peer_tx_relay: peer_handshake_data.relays_transactions(),
-            rng: StdRng::from_rng(&mut rand::rng()),
             blocks_served: 0,
             blocks_served_since: SystemTime::UNIX_EPOCH,
             #[cfg(test)]
@@ -1177,146 +1169,34 @@ impl PeerLoopHandler {
         Ok(KEEP_CONNECTION_ALIVE)
     }
 
-    /// Handle a response to a sync challenge issued to this peer.
-    async fn handle_sync_challenge_response(
-        &mut self,
-        challenge_response: Box<SyncChallengeResponse>,
+    /// Ask the peer for its tip with the mutator set accumulator after the tip's
+    /// parent. Does nothing if the peer does not understand the request, or if
+    /// it still has time to answer an earlier one.
+    async fn request_tip<S>(
+        &self,
+        peer: &mut S,
         peer_state_info: &mut MutablePeerState,
-    ) -> Result<bool> {
-        const SYNC_RESPONSE_TIMEOUT: Timestamp = Timestamp::seconds(200);
+    ) -> Result<()>
+    where
+        S: Sink<PeerMessage> + Unpin,
+        <S as Sink<PeerMessage>>::Error: std::error::Error + Sync + Send + 'static,
+    {
+        const TIP_RESPONSE_TIMEOUT: Timestamp = Timestamp::seconds(200);
 
-        log_slow_scope!(fn_name!() + "::PeerMessage::SyncChallengeResponse");
-        info!("Got sync challenge response from {}", self.peer_id);
-
-        // The purpose of the sync challenge and sync challenge response
-        // is to avoid going into sync mode based on a malicious target
-        // fork. Instead of verifying that the claimed proof-of-work
-        // number is correct (which would require sending and verifying,
-        // at least, all blocks between luca (whatever that is) and the
-        // claimed tip), we use a heuristic that requires less
-        // communication and less verification work. The downside of
-        // using a heuristic here is a nonzero false positive and false
-        // negative rate. Note that the false negative event
-        // (maliciously sending someone into sync mode based on a bogus
-        // fork) still requires a significant amount of work from the
-        // attacker, *in addition* to being lucky. Also, down the line
-        // succinctness (and more specifically, recursive block
-        // validation) obviates this entire subprotocol.
-
-        // Did we issue a challenge?
-        let Some(issued_challenge) = peer_state_info.sync_challenge else {
-            warn!("Sync challenge response was not prompted.");
-            self.punish(NegativePeerSanction::UnexpectedSyncChallengeResponse)
-                .await?;
-            return Ok(KEEP_CONNECTION_ALIVE);
-        };
-
-        // Decrement the display counter.
-        let mut global_state_mut = self.global_state_lock.lock_guard_mut().await;
-        let sync_anchor = global_state_mut.net.sync_anchor.clone();
-        if let SyncStatus::Challenges(number) = global_state_mut.net.sync_status {
-            global_state_mut.net.sync_status = SyncStatus::Challenges(number.saturating_sub(1));
-        }
-        drop(global_state_mut);
-
-        // Reset the challenge, regardless of the response's success.
-        peer_state_info.sync_challenge = None;
-
-        // Does response match issued challenge?
-        let network = self.global_state_lock.cli().network;
-        if !challenge_response.matches(network, issued_challenge) {
-            self.punish(NegativePeerSanction::InvalidSyncChallengeResponse)
-                .await?;
-            return Ok(KEEP_CONNECTION_ALIVE);
-        }
-
-        let Ok(challenge_response_tip_hash) =
-            Block::try_from(challenge_response.tip.clone()).map(|block| block.hash())
-        else {
-            self.punish(NegativePeerSanction::InvalidSyncChallengeResponse)
-                .await?;
-            return Ok(KEEP_CONNECTION_ALIVE);
-        };
-
-        // Does response verify?
-        let claimed_tip_height = challenge_response.tip.header.height;
         let now = self.now();
-        if !challenge_response.is_valid(now, network).await {
-            self.punish(NegativePeerSanction::InvalidSyncChallengeResponse)
-                .await?;
-            return Ok(KEEP_CONNECTION_ALIVE);
+        let is_awaiting_answer = peer_state_info
+            .tip_requested
+            .is_some_and(|requested_at| now - requested_at < TIP_RESPONSE_TIMEOUT);
+        let version = self.peer_handshake_data.version;
+        if is_awaiting_answer || !version.serves_tip_with_parent_accumulator() {
+            return Ok(());
         }
 
-        // If we are already syncing, then most likely another peer
-        // activated the sync loop. That's great, now we can sync from
-        // multiple peers simultaneously! At this point we know that we
-        // are not at risk of being tricked into entering sync mode
-        // maliciously. So we can proceed to inform the sync loop of the
-        // extra available peer. (Otherwise we need to do more
-        // scrutiny.)
-        if sync_anchor.is_some() {
-            self.to_main_tx
-                .send(PeerTaskToMain::NewPeer(self.peer_id))
-                .await?;
-            info!("Informing sync loop of new available peer.");
-            return Ok(KEEP_CONNECTION_ALIVE);
-        }
-
-        // Does cumulative proof-of-work evolve reasonably?
-        let own_tip_header = *self
-            .global_state_lock
-            .lock_guard()
-            .await
-            .chain
-            .tip()
-            .header();
-        if !challenge_response.check_pow(network, own_tip_header.height) {
-            self.punish(NegativePeerSanction::FishyPowEvolutionChallengeResponse)
-                .await?;
-            return Ok(KEEP_CONNECTION_ALIVE);
-        }
-
-        // Is there some specific (*i.e.*, not aggregate) proof of work?
-        if network.is_main() && !challenge_response.check_difficulty(own_tip_header.difficulty) {
-            self.punish(NegativePeerSanction::FishyDifficultiesChallengeResponse)
-                .await?;
-            return Ok(KEEP_CONNECTION_ALIVE);
-        }
-
-        // Did it come in time?
-        let time_delta = now - issued_challenge.issued_at;
-        if time_delta > SYNC_RESPONSE_TIMEOUT {
-            warn!(
-                "Response from {} to sync challenge came in {} ms but timeout period is {}.",
-                self.peer_id,
-                time_delta.to_millis(),
-                SYNC_RESPONSE_TIMEOUT.to_millis()
-            );
-            self.punish(NegativePeerSanction::TimedOutSyncChallengeResponse)
-                .await?;
-            return Ok(KEEP_CONNECTION_ALIVE);
-        }
-
-        info!("Successful sync challenge response; relaying peer tip info to main loop.");
-        peer_state_info.successful_sync_challenge_response_time = Some(now);
-
-        let mut sync_mmra_anchor = challenge_response.tip.body.block_mmr_accumulator;
-        sync_mmra_anchor.append(issued_challenge.challenge.tip_digest);
-
-        // Inform main loop
-        self.to_main_tx
-            .send(PeerTaskToMain::AddPeerMaxBlockHeight {
-                peer_id: self.peer_id,
-                peer_address: self.peer_address.clone(),
-                claimed_height: claimed_tip_height,
-                claimed_cumulative_pow: issued_challenge.accumulated_pow,
-                claimed_block_mmra: sync_mmra_anchor,
-                claimed_tip_header: Box::new(challenge_response.tip.header),
-                claimed_block_digest: challenge_response_tip_hash,
-            })
+        peer.send(PeerMessage::TipWithParentAccumulatorRequest)
             .await?;
+        peer_state_info.tip_requested = Some(now);
 
-        Ok(KEEP_CONNECTION_ALIVE)
+        Ok(())
     }
 
     /// Return the tip along with the mutator set accumulator after its parent.
@@ -1440,18 +1320,28 @@ impl PeerLoopHandler {
                 Ok(KEEP_CONNECTION_ALIVE)
             }
             PeerMessage::TipWithParentAccumulator(response) => {
-                if !std::mem::take(&mut peer_state_info.tip_requested) {
+                if peer_state_info.tip_requested.take().is_none() {
                     warn!("Got a tip with parent accumulator that was not requested");
                     self.punish(NegativePeerSanction::UnwantedMessage).await?;
                     return Ok(KEEP_CONNECTION_ALIVE);
                 }
 
-                let is_searching = self
+                // Validation is expensive, so only validate a tip that is
+                // searched for or that is worth syncing to.
+                let header = response.block.header;
+                let (is_searching, is_sync_target) = self
                     .global_state_lock
-                    .lock(|s| s.net.tip_search.is_some())
+                    .lock(|s| {
+                        let is_sync_target = s.net.sync_anchor.is_none()
+                            && s.sync_mode_criterion(
+                                header.height,
+                                header.cumulative_proof_of_work,
+                            );
+                        (s.net.tip_search.is_some(), is_sync_target)
+                    })
                     .await;
-                if !is_searching {
-                    debug!("Ignoring tip with parent accumulator; no tip is searched for");
+                if !is_searching && !is_sync_target {
+                    debug!("Ignoring tip with parent accumulator; it is of no use");
                     return Ok(KEEP_CONNECTION_ALIVE);
                 }
 
@@ -1469,6 +1359,7 @@ impl PeerLoopHandler {
                     }
                 };
 
+                // A peer's tip must contain a chain proof, otherwise reject.
                 let network = self.global_state_lock.cli().network;
                 let validation = block
                     .validate_tip_with_chain_proof(&parent_accumulator, self.now(), network)
@@ -1476,7 +1367,10 @@ impl PeerLoopHandler {
                 let work_since_activation = match validation {
                     Ok(work_since_activation) => work_since_activation,
                     Err(error) => {
-                        warn!("Tip from {} is invalid: {error}", self.peer_id);
+                        warn!(
+                            "Tip from {} is invalid or precedes epsilon activation: {error}",
+                            self.peer_id
+                        );
                         self.punish(NegativePeerSanction::InvalidBlock((
                             block.header().height,
                             block.hash(),
@@ -1485,6 +1379,24 @@ impl PeerLoopHandler {
                         return Ok(KEEP_CONNECTION_ALIVE);
                     }
                 };
+
+                if !is_searching {
+                    let block_hash = block.hash();
+                    let mut block_mmra = block.body().block_mmr_accumulator.clone();
+                    block_mmra.append(block_hash);
+                    self.to_main_tx
+                        .send(PeerTaskToMain::AddPeerMaxBlockHeight {
+                            peer_id: self.peer_id,
+                            peer_address: self.peer_address.clone(),
+                            claimed_height: header.height,
+                            claimed_cumulative_pow: header.cumulative_proof_of_work,
+                            claimed_block_mmra: block_mmra,
+                            claimed_tip_header: Box::new(header),
+                            claimed_block_digest: block_hash,
+                        })
+                        .await?;
+                    return Ok(KEEP_CONNECTION_ALIVE);
+                }
 
                 let candidate = TipCandidate {
                     block,
@@ -1659,8 +1571,6 @@ impl PeerLoopHandler {
                 Ok(KEEP_CONNECTION_ALIVE)
             }
             PeerMessage::BlockNotification(_) | PeerMessage::BlockNotificationWithPowWitness(_) => {
-                const SYNC_CHALLENGE_COOLDOWN: Timestamp = Timestamp::minutes(10);
-
                 let (block_notification, verified) = match msg {
                     PeerMessage::BlockNotification(block_notification) => {
                         if self.peer_handshake_data.version.announces_blocks_with_pow() {
@@ -1750,56 +1660,21 @@ impl PeerLoopHandler {
                     return Ok(KEEP_CONNECTION_ALIVE);
                 }
 
-                // Issue challenge if appropriate.
-                let sync_mode_threshold = self.global_state_lock.cli().sync_mode_threshold;
-                let now = self.now();
-                let time_since_latest_successful_challenge = peer_state_info
-                    .successful_sync_challenge_response_time
-                    .map(|then| now - then);
-                let cooldown_expired = time_since_latest_successful_challenge
-                    .is_none_or(|time_passed| time_passed > SYNC_CHALLENGE_COOLDOWN);
-                let claimed_height_and_pow_exceed_sync_mode_threshold =
-                    GlobalState::sync_mode_threshold_stateless(
-                        &tip_header,
-                        block_notification.height,
-                        block_notification.cumulative_proof_of_work,
-                        sync_mode_threshold,
-                    );
-                if cooldown_expired && claimed_height_and_pow_exceed_sync_mode_threshold {
-                    debug!("sync mode criterion satisfied.");
-
-                    if peer_state_info.sync_challenge.is_some() {
-                        warn!("Cannot launch new sync challenge because one is already on-going.");
-                        return Ok(KEEP_CONNECTION_ALIVE);
+                // If the block is too far ahead for fork reconciliation, ask for
+                // the peer's tip, to sync to it if it is valid.
+                let exceeds_sync_mode_threshold = GlobalState::sync_mode_threshold_stateless(
+                    &tip_header,
+                    block_notification.height,
+                    block_notification.cumulative_proof_of_work,
+                    self.global_state_lock.cli().sync_mode_threshold,
+                );
+                if exceeds_sync_mode_threshold {
+                    // Blocks below the activation height have no chain proof.
+                    let network = self.global_state_lock.cli().network;
+                    let activation = ConsensusRuleSet::epsilon_activation_block_height(network);
+                    if block_notification.height >= activation {
+                        self.request_tip(peer, peer_state_info).await?;
                     }
-
-                    info!(
-                        "Peer indicates block which satisfies sync mode criterion, issuing challenge."
-                    );
-                    let challenge = SyncChallenge::generate(
-                        &block_notification,
-                        tip_header.height,
-                        self.rng.random(),
-                    );
-                    peer_state_info.sync_challenge = Some(IssuedSyncChallenge::new(
-                        challenge,
-                        block_notification.cumulative_proof_of_work,
-                        self.now(),
-                    ));
-
-                    debug!("sending challenge ...");
-                    peer.send(PeerMessage::SyncChallenge(challenge)).await?;
-
-                    // Update the display sync state to reflect the new number.
-                    let mut global_state_mut = self.global_state_lock.lock_guard_mut().await;
-                    if let SyncStatus::Challenges(number) = global_state_mut.net.sync_status {
-                        global_state_mut.net.sync_status =
-                            SyncStatus::Challenges(number.saturating_add(1));
-                    } else {
-                        global_state_mut.net.sync_status = SyncStatus::Challenges(1);
-                    }
-                    drop(global_state_mut);
-
                     return Ok(KEEP_CONNECTION_ALIVE);
                 }
 
@@ -1813,7 +1688,6 @@ impl PeerLoopHandler {
                 if block_is_new
                     && peer_state_info.fork_reconciliation_blocks.is_empty()
                     && sync_anchor_height.is_none()
-                    && !claimed_height_and_pow_exceed_sync_mode_threshold
                 {
                     let block = AnnouncedObject::Block {
                         hash: block_notification.hash,
@@ -1858,9 +1732,12 @@ impl PeerLoopHandler {
             PeerMessage::SyncChallenge(sync_challenge) => {
                 self.handle_sync_challenge(sync_challenge, peer).await
             }
-            PeerMessage::SyncChallengeResponse(challenge_response) => {
-                self.handle_sync_challenge_response(challenge_response, peer_state_info)
-                    .await
+            PeerMessage::SyncChallengeResponse(_) => {
+                // Sync challenges are never issued.
+                warn!("Sync challenge response was not prompted.");
+                self.punish(NegativePeerSanction::UnexpectedSyncChallengeResponse)
+                    .await?;
+                Ok(KEEP_CONNECTION_ALIVE)
             }
             PeerMessage::BlockRequestByHash(block_digest) => {
                 if !self.may_serve_blocks(1).await? {
@@ -3462,16 +3339,8 @@ impl PeerLoopHandler {
         }
 
         // Ask for a block to start from, if one is searched for.
-        if is_searching_for_tip
-            && !self.inbound_connection
-            && self
-                .peer_handshake_data
-                .version
-                .serves_tip_with_parent_accumulator()
-        {
-            peer.send(PeerMessage::TipWithParentAccumulatorRequest)
-                .await?;
-            peer_state_info.tip_requested = true;
+        if is_searching_for_tip && !self.inbound_connection {
+            self.request_tip(&mut peer, peer_state_info).await?;
         }
 
         // If peer indicates more canonical block, request a block notification
@@ -3815,15 +3684,7 @@ mod tests {
                 blocks_served: 0,
                 blocks_served_since: SystemTime::UNIX_EPOCH,
                 mock_now: Some(mocked_time),
-                rng: StdRng::from_rng(&mut rand::rng()),
             }
-        }
-
-        /// Overwrite the random number generator object with a specific one.
-        ///
-        /// Useful for derandomizing tests.
-        fn set_rng(&mut self, rng: StdRng) {
-            self.rng = rng;
         }
     }
 
@@ -9833,14 +9694,14 @@ mod tests {
             (setup, blocks)
         }
 
-        fn tip_with_parent_accumulator(tip: &Block, parent: &Block) -> PeerMessage {
+        pub(super) fn tip_with_parent_accumulator(tip: &Block, parent: &Block) -> PeerMessage {
             PeerMessage::TipWithParentAccumulator(Box::new(BlockWithParentAccumulator {
                 block: tip.clone().try_into().unwrap(),
                 parent_accumulator: parent.mutator_set_accumulator_after().unwrap(),
             }))
         }
 
-        fn latest_punishment(handler: &PeerLoopHandler) -> Option<NegativePeerSanction> {
+        pub(super) fn latest_punishment(handler: &PeerLoopHandler) -> Option<NegativePeerSanction> {
             handler
                 .global_state_lock
                 .peers()
@@ -9890,7 +9751,7 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                assert_eq!(expect_request, setup.peer_state.tip_requested);
+                assert_eq!(expect_request, setup.peer_state.tip_requested.is_some());
             }
         }
 
@@ -9920,7 +9781,7 @@ mod tests {
                 setup.to_main_rx.try_recv().unwrap()
             );
             assert_eq!(None, latest_punishment(&setup.peer_loop_handler));
-            assert!(!setup.peer_state.tip_requested);
+            assert_eq!(None, setup.peer_state.tip_requested);
         }
 
         #[apply(shared_tokio_runtime)]
@@ -10007,7 +9868,7 @@ mod tests {
                 .await
                 .net
                 .tip_search = None;
-            setup.peer_state.tip_requested = true;
+            setup.peer_state.tip_requested = Some(Timestamp::now());
 
             let mock = Mock::new(vec![
                 Action::Read(tip_with_parent_accumulator(&block2, &block1)),
@@ -10183,8 +10044,21 @@ mod tests {
         use itertools::Itertools;
         use neptune_p2p::peer::peer_info::pseudorandom_peer_id;
 
+        use super::block_proposals::genesis_setup;
         use super::*;
         use crate::tests::shared::blocks::fake_valid_sequence_of_blocks_for_tests_dyn;
+
+        /// The given number of valid blocks on top of the predecessor.
+        pub(super) async fn valid_blocks(predecessor: &Block, num_blocks: usize) -> Vec<Block> {
+            let mut rng = StdRng::seed_from_u64(5557001);
+            fake_valid_sequence_of_blocks_for_tests_dyn(
+                predecessor,
+                Timestamp::hours(1),
+                (0..num_blocks).map(|_| rng.random()).collect(),
+                Network::Testnet(42),
+            )
+            .await
+        }
 
         #[traced_test]
         #[apply(shared_tokio_runtime)]
@@ -10319,151 +10193,265 @@ mod tests {
             );
         }
 
-        #[traced_test]
+        /// The answer must satisfy peers up to version 0.21.0, which do not start
+        /// syncing otherwise.
         #[apply(shared_tokio_runtime)]
-        async fn sync_challenge_happy_path() -> Result<()> {
-            // Bob notifies Alice of a block whose parameters satisfy the sync mode
-            // criterion. Alice issues a challenge. Bob responds. Alice enters into
-            // sync mode.
+        async fn sync_challenge_of_older_peer_is_answered() {
+            use neptune_p2p::peer::SyncChallengeResponse;
 
-            let mut rng = rand::rng();
             let network = Network::Testnet(42);
-            let genesis_block: Block = Block::genesis(network);
-
-            const ALICE_SYNC_MODE_THRESHOLD: usize = 10;
-            let alice_cli = cli_args::Args {
-                sync_mode_threshold: ALICE_SYNC_MODE_THRESHOLD,
-                network,
-                ..Default::default()
-            };
-            let (
-                _alice_main_to_peer_tx,
-                alice_main_to_peer_rx,
-                alice_peer_to_main_tx,
-                mut alice_peer_to_main_rx,
-                _,
-                _,
-                mut alice,
-                alice_hsd,
-            ) = get_test_genesis_setup(0, alice_cli).await?;
-            let _alice_socket_address = get_dummy_socket_address(0);
-
-            let (
-                _bob_main_to_peer_tx,
-                _bob_main_to_peer_rx,
-                _bob_peer_to_main_tx,
-                _bob_peer_to_main_rx,
-                _,
-                _,
-                mut bob,
-                _bob_hsd,
-            ) = get_test_genesis_setup(0, cli_args::Args::default_with_network(network)).await?;
-            let bob_socket_address = get_dummy_socket_address(0);
-
-            let now = genesis_block.header().timestamp + Timestamp::hours(1);
-            let block_1 = fake_valid_block_for_tests(&alice, rng.random()).await;
-            assert!(
-                block_1.is_valid(&genesis_block, now, network).await,
-                "Block must be valid for this test to make sense"
-            );
-            let alice_tip = &block_1;
-            alice.set_new_tip(block_1.clone()).await?;
-            bob.set_new_tip(block_1.clone()).await?;
-
-            // produce enough blocks to ensure alice needs to go into sync mode
-            // with this block notification.
-            let blocks = fake_valid_sequence_of_blocks_for_tests_dyn(
-                &block_1,
-                network.target_block_interval(),
-                (0..rng.random_range(ALICE_SYNC_MODE_THRESHOLD + 1..20))
-                    .map(|_| rng.random())
-                    .collect_vec(),
-                network,
-            )
-            .await;
+            let mut setup = genesis_setup(cli_args::Args::default_with_network(network)).await;
+            let blocks = valid_blocks(&setup.genesis_block, 12).await;
             for block in &blocks {
-                bob.set_new_tip(block.clone()).await?;
+                let state = &mut setup.peer_loop_handler.global_state_lock;
+                state.set_new_tip(block.clone()).await.unwrap();
             }
-            let bob_tip = blocks.last().unwrap();
-            // Peers of this version announce blocks without proof of work.
-            let alice_hsd = HandshakeData {
-                version: VersionString::new_from_str("0.19.0"),
-                ..alice_hsd
+
+            // Every height that such a peer may ask for.
+            let tip = blocks.last().unwrap();
+            let challenge = SyncChallenge {
+                tip_digest: tip.hash(),
+                challenges: std::array::from_fn(|i| BlockHeight::from(2 + i as u64)),
             };
-
-            let block_notification_from_bob = PeerBlockNotification {
-                hash: bob_tip.hash(),
-                height: bob_tip.header().height,
-                cumulative_proof_of_work: bob_tip.header().cumulative_proof_of_work,
-            };
-
-            let alice_rng_seed = rng.random::<[u8; 32]>();
-            let mut alice_rng_clone = StdRng::from_seed(alice_rng_seed);
-            let sync_challenge_from_alice = SyncChallenge::generate(
-                &block_notification_from_bob,
-                alice_tip.header().height,
-                alice_rng_clone.random(),
-            );
-
-            println!(
-                "sync challenge from alice:\n{:?}",
-                sync_challenge_from_alice
-            );
-
-            let sync_challenge_response_from_bob = bob
+            let response = setup
+                .peer_loop_handler
+                .global_state_lock
                 .lock_guard()
                 .await
-                .response_to_sync_challenge(sync_challenge_from_alice)
+                .response_to_sync_challenge(challenge)
                 .await
-                .expect("should be able to respond to sync challenge");
-
-            let alice_p2p_messages = Mock::new(vec![
-                Action::Read(PeerMessage::BlockNotification(block_notification_from_bob)),
-                Action::Write(PeerMessage::SyncChallenge(sync_challenge_from_alice)),
-                Action::Read(PeerMessage::SyncChallengeResponse(Box::new(
-                    sync_challenge_response_from_bob,
+                .unwrap();
+            let mock = Mock::new(vec![
+                Action::Read(PeerMessage::SyncChallenge(challenge)),
+                Action::Write(PeerMessage::SyncChallengeResponse(Box::new(
+                    response.clone(),
                 ))),
-                Action::Read(PeerMessage::BlockNotification(block_notification_from_bob)),
-                // Ensure no 2nd sync challenge is sent, as timeout has not yet passed.
-                // The absence of a Write here checks that a 2nd challenge isn't sent
-                // when a successful was just received.
                 Action::Read(PeerMessage::Bye),
             ]);
+            setup
+                .peer_loop_handler
+                .run(mock, setup.from_main_rx, &mut setup.peer_state)
+                .await
+                .unwrap();
 
-            let bob_multiaddr = socketaddr_to_multiaddr(bob_socket_address);
-            let mut alice_peer_loop_handler = PeerLoopHandler::with_mocked_time(
-                alice_peer_to_main_tx.clone(),
-                alice.clone(),
-                pseudorandom_peer_id(&bob_socket_address),
-                bob_multiaddr.clone(),
-                alice_hsd,
-                false,
-                bob_tip.header().timestamp,
-            );
-            alice_peer_loop_handler.set_rng(StdRng::from_seed(alice_rng_seed));
-            alice_peer_loop_handler
-                .run_wrapper(alice_p2p_messages, alice_main_to_peer_rx)
-                .await?;
+            let SyncChallengeResponse {
+                blocks: block_pairs,
+                membership_proofs,
+                tip_parent,
+                tip: served_tip,
+                pow_witnesses,
+            } = response;
+            assert_eq!(tip, &Block::try_from(served_tip).unwrap());
+            let tip_parent = Block::try_from(tip_parent).unwrap();
+            assert_eq!(tip.header().prev_block_digest, tip_parent.hash());
 
-            // AddPeerMaxBlockHeight message triggered *after* sync challenge
-            let mut expected_anchor_mmra = bob_tip.body().block_mmr_accumulator.clone();
-            expected_anchor_mmra.append(bob_tip.hash());
-            let expected_message_from_alice_peer_loop = PeerTaskToMain::AddPeerMaxBlockHeight {
-                peer_id: pseudorandom_peer_id(&bob_socket_address),
-                peer_address: bob_multiaddr,
-                claimed_height: bob_tip.header().height,
-                claimed_cumulative_pow: bob_tip.header().cumulative_proof_of_work,
-                claimed_block_mmra: expected_anchor_mmra,
-                claimed_tip_header: Box::new(*bob_tip.header()),
-                claimed_block_digest: bob_tip.hash(),
+            let mut anchor = tip.body().block_mmr_accumulator.clone();
+            anchor.append(tip.hash());
+            for (i, (parent, child)) in block_pairs.into_iter().enumerate() {
+                let child = Block::try_from(child).unwrap();
+                let parent = Block::try_from(parent).unwrap();
+                assert_eq!(challenge.challenges[i], child.header().height);
+                assert!(
+                    child
+                        .is_valid(&parent, tip.header().timestamp, network)
+                        .await
+                );
+                assert!(child.has_proof_of_work(network, parent.header()));
+                assert!(membership_proofs[i].verify(
+                    child.header().height.into(),
+                    child.hash(),
+                    &anchor.peaks(),
+                    anchor.num_leafs(),
+                ));
+            }
+
+            assert_eq!(tip.hash(), pow_witnesses[0].hash());
+            assert!(pow_witnesses
+                .iter()
+                .tuple_windows()
+                .all(|(child, parent)| child.is_successor_of(parent)));
+        }
+    }
+
+    /// Tests of how a node far behind its peers learns which tip to sync to.
+    mod sync_target {
+        use super::block_proposals::genesis_setup;
+        use super::block_proposals::TestSetup;
+        use super::sync_challenges::valid_blocks;
+        use super::tip_search::latest_punishment;
+        use super::tip_search::tip_with_parent_accumulator;
+        use super::*;
+
+        const NETWORK: Network = Network::Testnet(42);
+        const THRESHOLD: usize = 10;
+
+        async fn node_at_genesis(network: Network) -> TestSetup {
+            let cli = cli_args::Args {
+                sync_mode_threshold: THRESHOLD,
+                ..cli_args::Args::default_with_network(network)
             };
-            let observed_message_from_alice_peer_loop = alice_peer_to_main_rx.recv().await.unwrap();
-            assert_eq!(
-                expected_message_from_alice_peer_loop,
-                observed_message_from_alice_peer_loop
-            );
+            let mut setup = genesis_setup(cli).await;
+            let genesis_timestamp = setup.genesis_block.header().timestamp;
+            setup.peer_loop_handler.mock_now = Some(genesis_timestamp + Timestamp::days(30));
+            setup
+        }
 
-            Ok(())
+        fn announcement(block: &Block) -> Action<PeerMessage> {
+            Action::Read(PeerMessage::BlockNotificationWithPowWitness(Box::new(
+                BlockHeaderWithBlockHashWitness::new(
+                    *block.header(),
+                    HeaderToBlockHashWitness::from(block),
+                ),
+            )))
+        }
+
+        fn served_tip(tip: &Block, parent: &Block) -> Action<PeerMessage> {
+            Action::Read(tip_with_parent_accumulator(tip, parent))
+        }
+
+        fn tip_request() -> Action<PeerMessage> {
+            Action::Write(PeerMessage::TipWithParentAccumulatorRequest)
+        }
+
+        /// Run the peer loop through the actions, and return the message it
+        /// sent to the main loop and the sanction the peer got, if any.
+        async fn run(
+            setup: &mut TestSetup,
+            mut actions: Vec<Action<PeerMessage>>,
+        ) -> (Option<PeerTaskToMain>, Option<NegativePeerSanction>) {
+            actions.push(Action::Read(PeerMessage::Bye));
+            setup
+                .peer_loop_handler
+                .run(
+                    Mock::new(actions),
+                    setup.peer_broadcast_tx.subscribe(),
+                    &mut setup.peer_state,
+                )
+                .await
+                .unwrap();
+
+            (
+                setup.to_main_rx.try_recv().ok(),
+                latest_punishment(&setup.peer_loop_handler),
+            )
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn valid_tip_far_ahead_is_passed_to_main_loop() {
+            let mut setup = node_at_genesis(NETWORK).await;
+            let blocks = valid_blocks(&setup.genesis_block, THRESHOLD + 1).await;
+            let [.., parent, tip] = blocks.as_slice() else {
+                unreachable!()
+            };
+
+            // Only one request is sent until the peer has answered.
+            let actions = vec![
+                announcement(tip),
+                tip_request(),
+                announcement(tip),
+                served_tip(tip, parent),
+            ];
+
+            let mut block_mmra = tip.body().block_mmr_accumulator.clone();
+            block_mmra.append(tip.hash());
+            let sync_target = PeerTaskToMain::AddPeerMaxBlockHeight {
+                peer_id: setup.peer_loop_handler.peer_id,
+                peer_address: setup.peer_loop_handler.peer_address.clone(),
+                claimed_height: tip.header().height,
+                claimed_cumulative_pow: tip.header().cumulative_proof_of_work,
+                claimed_block_mmra: block_mmra,
+                claimed_tip_header: Box::new(*tip.header()),
+                claimed_block_digest: tip.hash(),
+            };
+            assert_eq!((Some(sync_target), None), run(&mut setup, actions).await);
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn invalid_tip_far_ahead_is_sanctioned() {
+            let mut setup = node_at_genesis(NETWORK).await;
+            let blocks = valid_blocks(&setup.genesis_block, THRESHOLD + 1).await;
+            let tip = blocks.last().unwrap();
+
+            // The accumulator is not that of the tip's parent.
+            let actions = vec![
+                announcement(tip),
+                tip_request(),
+                served_tip(tip, &setup.genesis_block),
+            ];
+            let sanction = NegativePeerSanction::InvalidBlock((tip.header().height, tip.hash()));
+            assert_eq!((None, Some(sanction)), run(&mut setup, actions).await);
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn served_tip_that_is_not_far_ahead_is_ignored() {
+            let mut setup = node_at_genesis(NETWORK).await;
+            let blocks = valid_blocks(&setup.genesis_block, THRESHOLD + 1).await;
+
+            // The served tip is as high as the threshold allows, so not beyond
+            // it. It is also invalid, which goes unnoticed.
+            let actions = vec![
+                announcement(&blocks[THRESHOLD]),
+                tip_request(),
+                served_tip(&blocks[THRESHOLD - 1], &setup.genesis_block),
+            ];
+            assert_eq!((None, None), run(&mut setup, actions).await);
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn tip_is_requested_again_if_the_peer_did_not_answer_in_time() {
+            let mut setup = node_at_genesis(NETWORK).await;
+            let blocks = valid_blocks(&setup.genesis_block, THRESHOLD + 1).await;
+            let tip = blocks.last().unwrap();
+
+            let start = setup.peer_loop_handler.mock_now.unwrap();
+            for (seconds, is_requested) in [(0, true), (199, false), (200, true), (201, false)] {
+                setup.peer_loop_handler.mock_now = Some(start + Timestamp::seconds(seconds));
+                let mut actions = vec![announcement(tip)];
+                if is_requested {
+                    actions.push(tip_request());
+                }
+                assert_eq!((None, None), run(&mut setup, actions).await);
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn no_tip_is_requested_from_a_peer_that_cannot_serve_it() {
+            let mut setup = node_at_genesis(NETWORK).await;
+            let blocks = valid_blocks(&setup.genesis_block, THRESHOLD + 1).await;
+            let tip = blocks.last().unwrap();
+
+            // Peers of this version announce blocks without proof of work.
+            setup.peer_loop_handler.peer_handshake_data.version =
+                VersionString::new_from_str("0.19.0");
+            let actions = vec![Action::Read(PeerMessage::BlockNotification(tip.into()))];
+            assert_eq!((None, None), run(&mut setup, actions).await);
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn no_tip_is_requested_below_the_activation_of_chain_proofs() {
+            let network = Network::Main;
+            let activation = ConsensusRuleSet::epsilon_activation_block_height(network);
+            for (height, is_requested) in
+                [(activation.previous().unwrap(), false), (activation, true)]
+            {
+                let mut setup = node_at_genesis(network).await;
+                let mut header = *setup.genesis_block.header();
+                header.height = height;
+                header.prev_block_digest = Digest::default();
+                header.cumulative_proof_of_work =
+                    header.cumulative_proof_of_work + header.difficulty;
+
+                let mut actions = vec![Action::Read(PeerMessage::BlockNotificationWithPowWitness(
+                    Box::new(BlockHeaderWithBlockHashWitness::new(
+                        header,
+                        HeaderToBlockHashWitness::from(&setup.genesis_block),
+                    )),
+                ))];
+                if is_requested {
+                    actions.push(tip_request());
+                }
+                assert_eq!((None, None), run(&mut setup, actions).await);
+            }
         }
     }
 }
