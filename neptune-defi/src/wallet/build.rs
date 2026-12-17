@@ -2,8 +2,8 @@
 //! primitive witnesses.
 //!
 //! A transaction spends the account's unspent UTXOs that are released by its
-//! timestamp, at most [`MAX_NPT_INPUTS`] of them, so that an upgrader raises
-//! its proof collection. A send takes the largest UTXOs first; a
+//! timestamp, at most [`MAX_NPT_INPUTS`] of them, which bounds the memory
+//! that proving it takes. A send takes the largest UTXOs first; a
 //! consolidation takes the smallest. The change goes to the account's change
 //! key. The fee is the caller's or [`default_fee`]. The membership proofs come
 //! from the node, which restores them from its archival mutator set, and the
@@ -54,20 +54,10 @@ use super::signing::MlDsaKey;
 use super::state::WalletState;
 use super::state::WalletUtxo;
 
-/// The most proofs in a proof collection that an upgrader raises at
-/// `neptune-core`'s default `--max-num-proofs`.
-const MAX_NUM_PROOFS: usize = 16;
-
-/// The proofs of a proof collection besides one per input and one per type
-/// script.
-const BASE_PROOFS: usize = 4;
-
-/// The type scripts of an NPT transaction: `NativeCurrency` and `TimeLock`.
-const NPT_TYPE_SCRIPTS: usize = 2;
-
-/// The most inputs of an NPT transaction whose proof collection an upgrader
-/// raises at `neptune-core`'s default settings.
-pub const MAX_NPT_INPUTS: usize = MAX_NUM_PROOFS - BASE_PROOFS - NPT_TYPE_SCRIPTS;
+/// The most inputs of an NPT transaction. Proving the transaction takes more
+/// memory the more inputs it has: at this many under the ML-DSA-44 lock script,
+/// `Forge` takes 50 GiB.
+pub const MAX_NPT_INPUTS: usize = 10;
 
 /// How long after its timestamp a transaction retires at the earliest.
 ///

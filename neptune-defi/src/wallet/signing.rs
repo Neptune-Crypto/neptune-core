@@ -270,16 +270,18 @@ impl MlDsaKey {
 #[cfg(test)]
 mod tests {
     use fips204::traits::Verifier;
-    use neptune_consensus::proof_abstractions::SecretWitness;
+    use neptune_consensus::chaintx::forge::forge;
+    use neptune_consensus::consensus_rule_set::ConsensusRuleSet;
+    use neptune_consensus::proof_abstractions::tasm::program::TritonProgram;
+    use neptune_consensus::proof_abstractions::triton_vm_job_queue::vm_job_queue;
     use neptune_consensus::transaction::primitive_witness::PrimitiveWitness;
     use neptune_consensus::transaction::transaction_kernel::TransactionKernel;
     use neptune_consensus::transaction::utxo::Utxo;
-    use neptune_consensus::transaction::validity::collect_lock_scripts::CollectLockScriptsWitness;
-    use neptune_consensus::transaction::validity::collect_type_scripts::CollectTypeScriptsWitness;
-    use neptune_consensus::transaction::validity::kernel_to_outputs::KernelToOutputsWitness;
-    use neptune_consensus::transaction::validity::removal_records_integrity::RemovalRecordsIntegrityWitness;
+    use neptune_consensus::transaction::validity::single_proof::fix_link_tx;
+    use neptune_consensus::transaction::validity::single_proof::SingleProof;
     use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
     use neptune_mutator_set::commit;
+    use neptune_mutator_set::ms_membership_proof::MsMembershipProof;
     use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
     use neptune_primitives::mast_hash::MastHash;
     use neptune_primitives::network::Network;
@@ -292,9 +294,6 @@ mod tests {
     use neptune_wallet::utxo_notification::UtxoNotificationPayload;
     use proptest::prop_assert;
     use proptest::prop_assume;
-    use proptest::strategy::Strategy;
-    use proptest::strategy::ValueTree;
-    use proptest::test_runner::TestRunner;
     use proptest_arbitrary_interop::arb;
     use serde::Deserialize;
     use sha2::Digest as _;
@@ -303,8 +302,9 @@ mod tests {
     use test_strategy::proptest;
 
     use super::*;
-    use crate::wallet::build::MAX_NPT_INPUTS;
     use crate::wallet::keys::SeedManager;
+    use crate::wallet::prove::link_primitive_witness;
+    use crate::wallet::prove::proof_job_options;
 
     /// A few of NIST's ACVP vectors for ML-DSA-44, with the expected keys and
     /// signatures replaced by their SHA-256 digests.
@@ -580,110 +580,100 @@ mod tests {
         println!("padded height: {}", aet.padded_height());
     }
 
-    /// Prove that `program` halts on `claim`'s input as `neptune-prover` does,
-    /// and print the padded height, the wall time of executing and proving, and
-    /// the process's peak memory during it.
-    ///
-    /// The peak is read from `/proc`, so it is known only on Linux. It counts
-    /// memory that the process keeps from earlier proofs, so it is an upper
-    /// bound.
-    fn measure_proof(name: &str, program: Program, claim: &Claim, nondeterminism: NonDeterminism) {
-        // Writing 5 resets the peak, `VmHWM`, to the memory now in use.
-        let _ = std::fs::write("/proc/self/clear_refs", "5");
-        let start = std::time::Instant::now();
-        let (aet, _) = VM::trace_execution(program, (&claim.input).into(), nondeterminism).unwrap();
-        let proof = Stark::default().prove(claim, &aet).unwrap();
-        let elapsed = start.elapsed();
+    /// A transaction that spends `num_inputs` UTXOs under the lock script of
+    /// `key`, each signed.
+    fn spend_many(key: &SigningKey, num_inputs: usize) -> PrimitiveWitness {
+        let lock = key.public_key().lock_script();
+        let amount = NativeCurrencyAmount::coins(1);
+        let utxo = Utxo::new_native_currency(lock.lock_script().hash(), amount);
+        let item = Tip5::hash(&utxo);
+        let mut mutator_set = MutatorSetAccumulator::default();
+        let mut proofs: Vec<MsMembershipProof> = vec![];
+        for _ in 0..num_inputs {
+            let (sender_randomness, receiver_preimage): (Digest, Digest) =
+                (rand::random(), rand::random());
+            let addition_record = commit(item, sender_randomness, receiver_preimage.hash());
+            let proof = mutator_set.prove(item, sender_randomness, receiver_preimage);
+            for earlier in &mut proofs {
+                earlier
+                    .update_from_addition(item, &mutator_set, &addition_record)
+                    .unwrap();
+            }
+            proofs.push(proof);
+            mutator_set.add(&addition_record);
+        }
 
-        let peak = std::fs::read_to_string("/proc/self/status")
-            .ok()
-            .and_then(|status| {
-                let line = status.lines().find(|line| line.starts_with("VmHWM"))?;
-                line.split_whitespace().nth(1)?.parse::<f64>().ok()
-            })
-            .map_or("unknown".to_string(), |kib| {
-                format!("{:.1} GiB", kib / f64::from(1 << 20))
-            });
-        println!(
-            "{name}: 2^{}, {:.1} s, peak {peak}",
-            aet.padded_height().ilog2(),
-            elapsed.as_secs_f64(),
+        let stand_in = lock
+            .unlock(&key.public_key(), &key.sign(Digest::default()))
+            .unwrap();
+        let inputs: Vec<_> = proofs
+            .into_iter()
+            .map(|proof| UnlockedUtxo::unlock(utxo.clone(), stand_in.clone(), proof))
+            .collect();
+        let output = |amount| {
+            TxOutput::no_notification_as_change(
+                Utxo::new_native_currency(Digest::default(), amount),
+                rand::random(),
+                rand::random(),
+            )
+        };
+        let half = amount.half();
+        let outputs = (0..2).map(|_| output(half.scalar_mul(num_inputs as u32)));
+        let details = TransactionDetails::new(
+            inputs,
+            outputs.collect::<Vec<_>>(),
+            NativeCurrencyAmount::coins(0),
+            None,
+            Timestamp::now(),
+            mutator_set,
+            Network::Main,
         );
-        assert!(Stark::default().verify(claim, &proof).is_ok());
+
+        let mut witness = details.primitive_witness();
+        let signed = lock
+            .unlock(&key.public_key(), &key.sign(witness.kernel.mast_hash()))
+            .unwrap();
+        witness.lock_scripts_and_witnesses = vec![signed; num_inputs];
+        witness
     }
 
-    /// The proving cost of the proofs of a proof collection besides its lock
-    /// scripts', at 1 input and at the most inputs the wallet takes, and of the
-    /// ML-DSA-44 lock script beside a hash lock's. The transaction is a
-    /// generated one, whose only type script is `NativeCurrency`.
+    /// The time that proving a transaction takes through the chain pipeline,
+    /// by `neptune-prover`, for the number of ML-DSA-44 inputs in the
+    /// environment variable `NUM_INPUTS`, 1 by default: `Forge`, with the proofs
+    /// of its scripts, and `Fix`.
     ///
-    /// A proof collection holds one lock script proof per input, proven one
-    /// after another, and the lock script's cost does not depend on the
-    /// transaction, so one is measured, three times. Run in release mode, with
-    /// `--ignored --nocapture`.
-    #[test]
+    /// Build `neptune-prover` in release mode first, and run this in release
+    /// mode, with `--ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread")]
     #[ignore = "a measurement, not an assertion"]
-    fn proving_cost() {
-        let mut runner = TestRunner::deterministic();
-        for num_inputs in [1, MAX_NPT_INPUTS] {
-            println!("--- {num_inputs} inputs, 2 outputs, 2 announcements");
-            let witness = PrimitiveWitness::arbitrary_with_size_numbers(Some(num_inputs), 2, 2)
-                .new_tree(&mut runner)
-                .unwrap()
-                .current();
-            let measure = |name: &str, part: &dyn SecretWitness| {
-                measure_proof(name, part.program(), &part.claim(), part.nondeterminism());
-            };
-            measure(
-                "removal records integrity",
-                &RemovalRecordsIntegrityWitness::from(&witness),
-            );
-            measure(
-                "collect lock scripts",
-                &CollectLockScriptsWitness::from(&witness),
-            );
-            measure("kernel to outputs", &KernelToOutputsWitness::from(&witness));
-            measure(
-                "collect type scripts",
-                &CollectTypeScriptsWitness::from(&witness),
-            );
-            let input = [
-                witness.kernel.mast_hash(),
-                Tip5::hash(&witness.input_utxos),
-                Tip5::hash(&witness.output_utxos),
-            ]
-            .into_iter()
-            .flat_map(|digest| digest.reversed().values())
-            .collect::<Vec<_>>();
-            for script in &witness.type_scripts_and_witnesses {
-                let claim = Claim::new(script.program.hash()).with_input(input.clone());
-                measure_proof(
-                    "type script",
-                    script.program.clone(),
-                    &claim,
-                    script.nondeterminism(),
-                );
-            }
-        }
+    async fn chain_pipeline_cost() {
+        let num_inputs = std::env::var("NUM_INPUTS").map_or(1, |n| n.parse().unwrap());
+        let rules = ConsensusRuleSet::HardforkDelta;
+        let witness = spend_many(&SigningKey::from_seed(&rand::random()), num_inputs);
+        witness.validate().await.unwrap();
 
-        println!("--- one lock script");
-        let kernel_mast_hash: Digest = rand::random();
-        let key = SigningKey::from_seed(&rand::random());
-        let ml_dsa = key
-            .public_key()
-            .lock_script()
-            .unlock(&key.public_key(), &key.sign(kernel_mast_hash))
-            .unwrap();
-        let hash_lock = LockScriptAndWitness::standard_hash_lock_from_preimage(rand::random());
-        for (name, lock) in [
-            ("hash lock", &hash_lock),
-            ("ML-DSA-44 lock", &ml_dsa),
-            ("ML-DSA-44 lock", &ml_dsa),
-            ("ML-DSA-44 lock", &ml_dsa),
-        ] {
-            let claim = Claim::new(lock.program.hash())
-                .with_input(kernel_mast_hash.reversed().values().to_vec());
-            measure_proof(name, lock.program.clone(), &claim, lock.nondeterminism());
-        }
+        let start = std::time::Instant::now();
+        let link_tx = forge(
+            &link_primitive_witness(witness),
+            SingleProof::new(rules).hash(),
+            rules,
+            vm_job_queue(),
+            proof_job_options(Network::Main),
+        )
+        .await
+        .unwrap();
+        println!("{num_inputs} inputs: forged in {:?}", start.elapsed());
+
+        let start = std::time::Instant::now();
+        let transaction = fix_link_tx(
+            link_tx,
+            rules,
+            vm_job_queue(),
+            proof_job_options(Network::Main),
+        )
+        .await
+        .unwrap();
+        println!("{num_inputs} inputs: fixed in {:?}", start.elapsed());
+        assert!(transaction.is_valid(Network::Main, rules).await);
     }
 }

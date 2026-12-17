@@ -20,6 +20,7 @@ use aes_gcm::aead::Aead;
 use aes_gcm::aead::Payload;
 use aes_gcm::Nonce;
 use neptune_consensus::transaction::primitive_witness::PrimitiveWitness;
+use neptune_consensus::transaction::transaction_kernel::TransactionKernel;
 use neptune_consensus::transaction::utxo::Utxo;
 use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
 use neptune_primitives::timestamp::Timestamp;
@@ -126,7 +127,10 @@ impl WalletState {
 
     /// Reserve the inputs of `witness`, a transaction the wallet built.
     pub fn reserve(&mut self, witness: &PrimitiveWitness) {
-        self.reserve_inputs(inputs_of(witness), witness.kernel.earliest_retirement());
+        self.reserve_inputs(
+            inputs_of(&witness.kernel),
+            witness.kernel.earliest_retirement(),
+        );
     }
 
     fn reserve_inputs(&mut self, inputs: Vec<AbsoluteIndexSet>, retirement: Option<Timestamp>) {
@@ -137,11 +141,11 @@ impl WalletState {
         });
     }
 
-    /// Release the reservation of the inputs of `witness`, a transaction the
+    /// Release the reservation of the inputs of `transaction`, which the
     /// wallet built and will not submit, so that other transactions may
     /// spend them.
-    pub fn release(&mut self, witness: &PrimitiveWitness) {
-        let inputs = inputs_of(witness);
+    pub fn release(&mut self, transaction: &TransactionKernel) {
+        let inputs = inputs_of(transaction);
         self.reservations
             .retain(|reservation| reservation.cleared_in.is_some() || reservation.inputs != inputs);
     }
@@ -163,10 +167,9 @@ impl WalletState {
     }
 }
 
-/// The absolute index sets of the inputs of `witness`.
-fn inputs_of(witness: &PrimitiveWitness) -> Vec<AbsoluteIndexSet> {
-    witness
-        .kernel
+/// The absolute index sets of the inputs of `transaction`.
+fn inputs_of(transaction: &TransactionKernel) -> Vec<AbsoluteIndexSet> {
+    transaction
         .inputs
         .iter()
         .map(|input| input.absolute_indices)
