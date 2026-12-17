@@ -1,6 +1,6 @@
 # The defi wallet, `neptune-defi-wallet`
 
-Status: steps 1 to 6 of the implementation plan (§8) are implemented, in
+Status: steps 1 to 6, and the proving and submitting of step 7, of the implementation plan (§8) are implemented, in
 `neptune-wallet`, `neptune-defi/src/chain.rs` and `neptune-defi/src/wallet/`.
 Last updated: 2026-12-17.
 
@@ -79,6 +79,10 @@ contracts of third parties.
   *upgrader* is a node that raises other people's transactions and takes part
   of their fee, the *gobbling fee*, in return. *Merging* combines two
   transactions backed by single proofs into one.
+- **The chain pipeline** is a second way to a single proof, active from
+  hardfork delta on. *Forge* proves a primitive witness in one proof, which
+  verifies the proofs of its lock scripts and type scripts; *Advance* brings
+  such a proof to a newer mutator set; *Fix* turns it into a single proof.
 - **A vault** is a UTXO that holds NPT under the vault type script, which
   anyone may spend on that script's terms. **vNPT** is the token of
   `Vault(NativeCurrency, Bearer)`: depositing NPT into a vault mints as much
@@ -630,30 +634,24 @@ type. Inputs are chosen among the tracked UTXOs, besides those a contract names,
 such as the vault of a withdrawal (§4.1). The wallet validates the primitive
 witness before proving it.
 
-The fee is the `--fee` given to the command or, by default, the least fee that
-an upgrader and a relaying node take at `neptune-core`'s default settings. An
-upgrader raises a transaction only if `fee · gobbling_fraction ≥
-min_gobbling_fee`, and a node relays a proof collection only if
-`fee ≥ n · min_relay_pctx_fee_per_input`, where `n` is the number of inputs.
-The defaults are `gobbling_fraction = 0.6`, `min_gobbling_fee = 0.01` NPT and
-`min_relay_pctx_fee_per_input = 0.0005` NPT, so the default fee is
-`max(0.01 / 0.6, n · 0.0005)` NPT. The first term is rounded up to a whole
-nau and then raised past the loss of the upgrader's `f64` multiplication by
-the gobbling fraction, about 2^-50 of it. Other nodes'
-settings are not published, so the wallet cannot do better than their
-defaults; a user whose transaction waits raises the fee with `--fee`. The fee
-is paid from the inputs, so it enters input selection.
+The fee is the `--fee` given to the command or, by default,
+`max(0.01 / 0.6, n · 0.0005)` NPT for `n` inputs, the least fee that an
+upgrader would raise and a node would relay as a proof collection at
+`neptune-core`'s defaults. The first term is rounded up to a whole nau and then
+raised past the loss of an `f64` multiplication by 0.6, about 2^-50 of it. The
+wallet submits single proofs, which need no upgrader, so this default is kept
+only until a fee for them is chosen (§9). The fee is paid from the inputs, so it
+enters input selection.
 
-An upgrader raises a proof collection of at most `--max-num-proofs` proofs, 16
-by default (§5.2). A proof collection holds `4 + n + s` proofs for `n` inputs
-and `s` type scripts, so a transaction takes at most `16 − 4 − s` inputs: about
-10 for an NPT send and 9 for a vNPT send. The wallet selects the largest UTXOs
-first, up to that cap, among those unspent and released by the transaction's
-timestamp; a time-locked UTXO is spendable only after its release date. If
-they do not cover the amount and the fee, it refuses
-and says how much one transaction can pay; the user then runs `consolidate`,
-which pays the smallest UTXOs, up to the cap, to one viewing-address key of the
-wallet, as `neptune-core`'s consolidation does.
+A transaction takes at most 10 inputs. The wallet proves its transactions
+itself (§5.2), and the memory that proving takes grows with the number of
+inputs: at 10 inputs under the ML-DSA-44 lock script, `Forge` takes 50 GiB
+(§5.2). The wallet selects the largest UTXOs first, up to that cap, among those
+unspent and released by the transaction's timestamp; a time-locked UTXO is
+spendable only after its release date. If they do not cover the amount and the
+fee, it refuses and says how much one transaction can pay; the user then runs
+`consolidate`, which pays the smallest UTXOs, up to the cap, to one
+viewing-address key of the wallet, as `neptune-core`'s consolidation does.
 
 Change, and a consolidation's output, go to the viewing-address key at the
 first index at which no UTXO was found, notified on chain; for an account of
@@ -675,9 +673,11 @@ lie before the time at which it was found.
 Nodes, by policy, admit a transaction only if it retires at least 4 hours and 5
 minutes later, merge it only if at least 5 hours and 35 minutes later, and
 compose with it only if at least 2 hours and 5 minutes later, since a block
-inherits the earliest retirement of the transactions merged into it. So 6 hours
-leave 1 hour and 55 minutes for proving, raising and relaying, and 3 hours and
-55 minutes for composing; a lifetime of 1 hour would be refused. The
+inherits the earliest retirement of the transactions merged into it. So a
+lifetime of 6 hours leaves 3 hours and 55 minutes for composing; a lifetime of
+1 hour would be refused. Proving takes far less than either margin; what bounds
+it is that a node admits a transaction only if it was built on one of the last
+4 blocks (§5.2). The
 announcement is public and `neptune-core`'s wallet sets none, so it shows that
 another wallet built the transaction. The hour is full so that it does not also
 show when.
@@ -694,61 +694,56 @@ says how much its reservations hold.
 
 ### 5.2 Proving and submitting
 
-The wallet proves a proof collection (§1.1) with `neptune-consensus`'s
-prover and submits it with `wallet_submitTransaction`. Making one takes a
-fraction of the memory and time of raising. The
-wallet never sends a primitive witness: it reveals the transaction's secrets.
+The wallet proves its transactions itself, through the chain pipeline (§1.1),
+and submits a single proof with `wallet_submitTransaction`; no one has to raise
+anything. Defi wallets are assumed to run on machines that can. The wallet
+never sends a primitive witness: it reveals the transaction's secrets.
 
-Measured on 2026-12-17, each proof on its own, by executing the program and
-calling `Stark::prove` as `neptune-prover` does:
+1. **Forge.** The wallet proves each lock script and each type script, one
+   after another, and then `Forge`, which verifies them.
+2. **Advance.** A node admits a transaction only if it was built on one of the
+   last 4 blocks, the tip or one of its 3 parents (`MAX_TX_SYNC_DEPTH`). If
+   more than 1 block has arrived since the transaction was built, the wallet
+   brings it to the tip with `Advance`, and asks again, until at most 1 block
+   has arrived. It reads the new removal records from the node's archival
+   mutator set (`wallet_restoreMembershipProof`) and the AOCL leafs appended
+   since from the blocks in between, and checks that these leafs take the old
+   AOCL to the new one, which fails on a reorganization past the block it built
+   on.
+3. **Fix.** The wallet turns the proof into a single proof, which leaves 2
+   blocks for `Fix` and submission.
+4. **Submit.** If the node refuses the transaction, or is shutting down, no one
+   has it, and the wallet releases its reservation. If the call fails
+   otherwise, the node may have it, and the reservation stays until the
+   transaction is confirmed or retires.
 
-| Proof | Padded height | Time | Peak memory |
-|---|---|---|---|
-| Removal records integrity, 1 input | 2^16 | 3.7 s | 0.9 GiB |
-| Removal records integrity, 10 inputs | 2^19 | 38.2 s | 6.5 GiB |
-| The other three and `NativeCurrency`, 1 input | at most 2^14 | 2.1 s in all | 0.9 GiB |
-| The other three and `NativeCurrency`, 10 inputs | at most 2^14 | 2.5 s in all | not above the 6.5 GiB before them |
-| Hash lock, per input | 2^8 | 0.1 s | not above the 6.5 GiB before it |
-| ML-DSA-44 lock script, per input | 2^20 | 81.0 to 83.3 s, mean 81.9 s | 12.5 GiB |
+The wallet stops if proving takes so long that the transaction retires within
+4 hours and 5 minutes, since no node would then admit it.
 
-The machine is an Intel Core i9-12900K with 123 GiB of memory, the build is a
-release build with Triton VM 9.1.0, and the run had `RAYON_NUM_THREADS=10` and
-`TVM_LDE_TRACE=no_cache`. The proofs ran in one process, which keeps memory
-between them, so a peak is an upper bound on the proof's own. The transaction
-was a generated one with 2 outputs and 2 announcements, without the `TimeLock`
-type script, whose proof is not measured. The ignored test `proving_cost` in
-`wallet/signing.rs` repeats the measurement.
+Measured on 2026-12-17, by the ignored test `chain_pipeline_cost` in
+`wallet/signing.rs`, on an NPT transaction whose inputs are all under the
+ML-DSA-44 lock script, with 2 outputs:
 
-The proofs of a collection are made one after another, so their times add up and
-the peak is the largest one's. A collection whose inputs are under the ML-DSA-44
-lock script takes about 88 s for 1 input and 14 minutes 20 s for 10, against
-about 6 s and 42 s under hash locks. Of the 1 hour and 55 minutes for proving,
-raising and relaying (§5.1), 10 such inputs leave about 1 hour and 40 minutes,
-so the input cap is the same for both kinds of account. A machine 8 times
-slower could not prove 10 such inputs in time.
+| | 1 input | 10 inputs |
+|---|---|---|
+| Lock scripts, one after another | 78 s | 10 proofs of 77 to 105 s, 924 s in all |
+| `NativeCurrency` | under 1 s | under 1 s |
+| `Forge` | 77 s, 12.4 GiB | 439 s, 49.9 GiB |
+| Forge in all | 159 s | 1,365 s |
+| `Fix` | 36 s, 6.3 GiB | 39 s, 6.5 GiB |
+| In all | 3 minutes 18 s | 23 minutes 26 s |
 
-Everything after submission is `neptune-core`'s.
+A lock script's proof peaks at 12.4 GiB. The machine is an Intel Core i9-12900K
+with 123 GiB of memory, the build is a release build with Triton VM 9.1.0, the
+proofs were made by `neptune-prover`, one process per proof, and the run had
+`RAYON_NUM_THREADS=10` and `TVM_LDE_TRACE=no_cache`. `Advance` was not
+measured. At the target block interval of 588 seconds, 23 minutes is 2.4 blocks
+on average, so a transaction of 10 such inputs is usually advanced once.
 
-- **Upgrading.** `neptune-core` admits the transaction to its mempool at
-  `UpgradePriority::Critical`, as it does every transaction submitted over
-  RPC, and a node run with `--tx-proof-upgrading` raises it to a single proof
-  with no gobbling fee. Any other upgrader of the network raises it only if its
-  gobbling fraction of the fee is at least its minimum gobbling fee (§5.1).
-  An upgrader raises only proof collections of at most `--max-num-proofs`
-  proofs, 16 by default, which bounds the number of inputs (§5.1). Neither the
-  mempool nor the upgrader asks whether a type script is known: the single
-  proof verifies each type script's proof, which names the script only by its
-  hash.
-- **Blocks before the upgrade.** The mempool keeps a transaction until one of
-  its inputs is spent, it expires, or it is evicted because the mempool is
-  full; a block arriving before the transaction is raised is none of these.
-  An upgrader raises a proof collection against the transaction's own mutator
-  set, read from its archival state, and then updates the single proof to the
-  tip. It looks back at most 100 blocks for that mutator set
-  (`SEARCH_DEPTH_FOR_BLOCKS_FOR_MS_UPDATE`), so a proof collection more than 100
-  blocks behind the tip is never raised.
-- **Merging.** After raising, the upgrader looks for a merge partner in the
-  mempool, as for every transaction it upgrades.
+Once the node has the transaction, it is the node's. It admits it at
+`UpgradePriority::Critical`, as it does every transaction submitted over RPC,
+relays it, and updates its single proof to every new tip, which our own node
+does whether or not it runs with `--tx-proof-upgrading`.
 
 The wallet submits a transaction once and never builds it again by itself. A
 transaction that left the mempool, because it was evicted or never reached it,
@@ -756,13 +751,9 @@ may still be held by another node, so it counts as unconfirmed until it is
 confirmed or retires (§5.1). When it retires, the wallet reports that it was not
 confirmed, with the number of blocks since: only a reorganization past the
 block at which it retired could still confirm it. The user then decides whether
-to send again. A transaction that the node refuses on submission, for instance
-because proving it took so long that it retires too soon, was never sent, so the
-wallet releases its reservation and reports the refusal.
+to send again.
 
-A transaction retires before the mempool's age limit of 10 hours, and, at the
-target block interval of 588 seconds, some 43 blocks after it was built at the
-latest, before the upgrader's limit of 100.
+A transaction retires before the mempool's age limit of 10 hours.
 
 ### 5.3 What it can do
 
@@ -894,14 +885,13 @@ Each phase ends with its tests passing and is committed separately.
    transaction retires at a full hour, 6 to 7 hours after its timestamp, and its
    reservation clears at a block with that timestamp and not one before it;
    `consolidate` merges the smallest UTXOs into one; the default fee passes both
-   thresholds at 1 input and at the most inputs a raisable proof collection
-   allows, and `--fee` overrides it.
-7. **Proving and submitting.** The proof collection, `wallet_submitTransaction`,
-   and reporting a transaction confirmed, retired or refused. Tests, on RegTest
-   with `--tx-proof-upgrading`: two NPT sends are confirmed, the second after a
-   block arrived before its upgrade; a transaction never confirmed is reported
-   retired, and its inputs are spendable again; a transaction the node refuses
-   releases its reservation.
+   thresholds at 1 input and at the cap, and `--fee` overrides it.
+7. **Proving and submitting.** `Forge`, `Advance` and `Fix`, and
+   `wallet_submitTransaction`. Tests, on RegTest: a send is confirmed; so is one
+   during whose proving 3 blocks arrived, after it is advanced to the tip; one
+   that is 4 blocks behind at submission is refused, and its reservation
+   released. Then the wallet's state keeps its submitted transactions and
+   reports each confirmed, retired, or spent by another transaction.
 8. **Daemon and client.** The `neptune-defi-wallet` binary on the driver, its
    JSON-RPC interface and cookie, and `neptune-defi-wallet-cli`. Tests: every
    method end to end on RegTest through the command line; a request without
@@ -934,9 +924,8 @@ Each phase ends with its tests passing and is committed separately.
 
 - Whether importing `incoming_randomness.dat` is enough, or whether the wallet
   should read `neptune-core`'s wallet database for UTXOs notified off-chain.
-- What raising a proof collection costs when its lock scripts are ML-DSA-44
-  ones (§2.2), whose proofs have padded height 2^20. Only the proof collection
-  itself is measured (§5.2).
+- The default fee of a single proof that no one has to raise (§5.1).
+- What `Advance` costs (§5.2).
 - The interface between the wallet and a hardware wallet: how the hardware
   wallet hands over the viewing node, public keys and hash-lock images, signs a
   kernel MAST hash and reveals a hash-lock secret, over which transport, and

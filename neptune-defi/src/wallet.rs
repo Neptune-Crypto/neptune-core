@@ -3,6 +3,7 @@
 pub mod address;
 pub mod build;
 pub mod keys;
+pub mod prove;
 pub mod scan;
 pub mod signing;
 pub mod state;

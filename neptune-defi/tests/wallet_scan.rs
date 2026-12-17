@@ -25,6 +25,9 @@ use neptune_defi::wallet::build::Signer;
 use neptune_defi::wallet::keys::CoinTypeNode;
 use neptune_defi::wallet::keys::Phrase;
 use neptune_defi::wallet::keys::SeedManager;
+use neptune_defi::wallet::prove::prove;
+use neptune_defi::wallet::prove::submit;
+use neptune_defi::wallet::prove::SubmitError;
 use neptune_defi::wallet::scan::FoundUtxo;
 use neptune_defi::wallet::scan::PublicKeys;
 use neptune_defi::wallet::scan::Scanner;
@@ -39,6 +42,7 @@ use neptune_primitives::data_directory::DataDirectory;
 use neptune_primitives::mast_hash::MastHash;
 use neptune_primitives::timestamp::Timestamp;
 use neptune_rpc_api::api::rpc::RpcApi;
+use neptune_rpc_api::api::rpc::SubmitTransactionError;
 use neptune_rpc_api::model::mining::RpcPrimitiveWitness;
 use neptune_rpc_client::http::HttpClient;
 use neptune_wallet::address::generation_address::GenerationSpendingKey;
@@ -355,8 +359,94 @@ async fn an_18_word_wallet_builds_valid_sends_and_consolidations() {
         driver.state().reserved()
     );
 
-    driver.state_mut().release(&sent);
+    driver.state_mut().release(&sent.kernel);
     assert_eq!(inputs(&consolidated), driver.state().reserved());
+}
+
+/// Have the node mine a block that includes the transactions of its mempool,
+/// and the wallet follow it.
+async fn mine_mempool(
+    client: &HttpClient,
+    state: &mut GlobalStateLock,
+    driver: &mut Driver<WalletState>,
+) -> Block {
+    state
+        .api_mut()
+        .regtest_mut()
+        .mine_blocks_to_wallet(1, true)
+        .await
+        .unwrap();
+    let block = state.lock_guard().await.chain.tip().clone();
+    let chain = RpcChain {
+        client: client.clone(),
+    };
+    driver.on_block(block.hash(), &chain).await.unwrap();
+    block
+}
+
+/// On a RegTest chain, whose proofs are mock proofs, a send that the wallet
+/// proves and submits is confirmed by the next block. So is one during whose
+/// proving three blocks arrived, since the wallet updates it to the tip. One
+/// that is four blocks behind the tip when it is submitted is refused, and its
+/// inputs are spendable again.
+#[tokio::test(flavor = "multi_thread")]
+async fn sends_are_proven_submitted_and_confirmed() {
+    let (client, mut state) = start_node().await;
+    for _ in 0..4 {
+        mine_block(&mut state).await;
+    }
+    let mut driver = caught_up(&client, &state).await;
+    let recipient: ReceivingAddress = GenerationSpendingKey::derive_from_seed(rand::random())
+        .to_address()
+        .into();
+    let payment = || {
+        vec![(
+            Recipient::Address(recipient.clone()),
+            NativeCurrencyAmount::coins(1),
+        )]
+    };
+
+    for blocks_while_proving in [0, 3] {
+        let witness = send(driver.state_mut(), None, &client, payment(), None, NETWORK)
+            .await
+            .unwrap();
+        let reserved = driver.state().reserved();
+        assert!(!reserved.is_empty());
+        for _ in 0..blocks_while_proving {
+            mine_block(&mut state).await;
+        }
+        let transaction = prove(witness, &client, NETWORK).await.unwrap();
+        let tip = state.lock_guard().await.chain.tip().clone();
+        assert_eq!(
+            tip.mutator_set_accumulator_after().unwrap().hash(),
+            transaction.kernel.mutator_set_hash
+        );
+        submit(driver.state_mut(), transaction, &client)
+            .await
+            .unwrap();
+        assert_eq!(reserved, driver.state().reserved());
+
+        // The node takes a moment to put the transaction in its mempool.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let block = mine_mempool(&client, &mut state, &mut driver).await;
+        let spent: HashSet<_> = ObservedBlock::from(&block).spent.into_iter().collect();
+        assert!(reserved.is_subset(&spent));
+        assert!(driver.state().reserved().is_empty());
+    }
+
+    let witness = send(driver.state_mut(), None, &client, payment(), None, NETWORK)
+        .await
+        .unwrap();
+    let transaction = prove(witness, &client, NETWORK).await.unwrap();
+    for _ in 0..4 {
+        mine_block(&mut state).await;
+    }
+    assert!(!driver.state().reserved().is_empty());
+    assert!(matches!(
+        submit(driver.state_mut(), transaction, &client).await,
+        Err(SubmitError::Refused(SubmitTransactionError::NotConfirmable))
+    ));
+    assert!(driver.state().reserved().is_empty());
 }
 
 /// On a RegTest chain, an account of a 24-word phrase builds a send and a
@@ -465,7 +555,7 @@ async fn a_24_word_account_builds_valid_sends_and_consolidations() {
         consolidate(driver.state_mut(), Some(signer), &client, None, NETWORK).await,
         Err(BuildError::NothingToConsolidate)
     ));
-    driver.state_mut().release(&witness);
+    driver.state_mut().release(&witness.kernel);
     let witness = consolidate(driver.state_mut(), Some(signer), &client, None, NETWORK)
         .await
         .unwrap();
