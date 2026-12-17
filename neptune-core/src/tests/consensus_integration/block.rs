@@ -1113,3 +1113,194 @@ async fn relative_guesser_reward() {
         assert_eq!(fraction, block.relative_guesser_reward().unwrap());
     }
 }
+
+/// Tests of blocks of which only the proof's hash is known.
+mod block_without_proof {
+    use std::path::PathBuf;
+
+    use neptune_consensus::block::block_appendix::BlockAppendix;
+    use neptune_consensus::block::block_validation_error::BlockValidationError;
+    use neptune_consensus::block::BlockProof;
+    use neptune_consensus::consensus_rule_set::ConsensusRuleSet;
+
+    use super::*;
+    use crate::application::config::cli_args;
+    use crate::state::GlobalStateLock;
+    use crate::tests::shared::blocks::fake_valid_block_proposal_successor_for_test;
+    use crate::tests::shared::blocks::fake_valid_sequence_of_blocks_for_tests;
+    use crate::tests::shared::blocks::fake_valid_successor_for_tests;
+    use crate::tests::shared::globalstate::mock_genesis_global_state;
+    use crate::tests::shared_tokio_runtime;
+
+    const NETWORK: Network = Network::Testnet(42);
+
+    async fn two_valid_blocks() -> [Block; 2] {
+        fake_valid_sequence_of_blocks_for_tests(
+            &Block::genesis(NETWORK),
+            Timestamp::hours(1),
+            StdRng::seed_from_u64(5559001).random(),
+            NETWORK,
+        )
+        .await
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn otherwise_valid_block_is_invalid_only_for_its_missing_proof() {
+        let [parent, block] = two_valid_blocks().await;
+        let now = block.header().timestamp;
+        assert_eq!(Ok(()), block.validate(&parent, now, NETWORK).await);
+
+        let mut without_proof = block.clone();
+        without_proof.set_proof(BlockProof::OnlyHash(block.proof.hash()));
+        assert_eq!(
+            Err(BlockValidationError::ProofQuality),
+            without_proof.validate(&parent, now, NETWORK).await
+        );
+
+        // Any other violation takes precedence.
+        let grandparent = Block::genesis(NETWORK);
+        assert_eq!(
+            Err(BlockValidationError::BlockHeight),
+            without_proof.validate(&grandparent, now, NETWORK).await
+        );
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn canonical_chain_stored_without_proofs_can_be_revalidated() {
+        let cli = cli_args::Args::default_with_network(NETWORK);
+        let mut state = mock_genesis_global_state(0, WalletEntropy::devnet_wallet(), cli).await;
+        let blocks = two_valid_blocks().await;
+        for block in &blocks {
+            state.set_new_tip(block.clone()).await.unwrap();
+        }
+        let [first, last] = blocks.map(|block| block.header().height);
+        state.revalidate_canonical_chain(first, last).await.unwrap();
+    }
+
+    async fn new_node() -> GlobalStateLock {
+        let cli = cli_args::Args::default_with_network(NETWORK);
+        mock_genesis_global_state(0, WalletEntropy::devnet_wallet(), cli).await
+    }
+
+    /// The directory of blocks of a node that does not store proofs.
+    async fn directory_with(blocks: &[Block]) -> PathBuf {
+        let mut node = new_node().await;
+        for block in blocks {
+            node.set_new_tip(block.clone()).await.unwrap();
+        }
+
+        let state = node.lock_guard().await;
+        state.chain.archival_state().block_dir_path()
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn blocks_without_proofs_are_otherwise_validated_when_imported() {
+        let [first, second] = two_valid_blocks().await;
+        let mut header = *second.header();
+        header.timestamp = first.header().timestamp;
+        let bad_timestamp = Block::new(
+            header,
+            second.body().clone(),
+            second.appendix().clone(),
+            second.proof.clone(),
+        );
+        let timestamp = second.header().timestamp;
+        let seed = StdRng::seed_from_u64(5559002).random();
+        let no_pow =
+            fake_valid_block_proposal_successor_for_test(&first, timestamp, seed, NETWORK).await;
+
+        for (last, expected_error) in [
+            (second, None),
+            (bad_timestamp, Some("which is invalid")),
+            (no_pow, Some("required PoW")),
+        ] {
+            let directory = directory_with(&[first.clone(), last]).await;
+            let mut node = new_node().await;
+            let mut node = node.lock_guard_mut().await;
+            let result = node
+                .import_blocks_from_directory(&directory, 0, true, None)
+                .await;
+            match expected_error {
+                None => assert_eq!(2, result.unwrap()),
+                Some(expected) => {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains(expected), "{error}");
+                }
+            }
+        }
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn imported_tip_is_set_with_its_proof_only_if_its_chain_is_valid() {
+        let [first, second] = two_valid_blocks().await;
+        let directory = directory_with(&[first.clone(), second.clone()]).await;
+        let tip_file = directory.join("tip.bin");
+
+        let mut without_proof = second.clone();
+        without_proof.set_proof(BlockProof::OnlyHash(second.proof.hash()));
+
+        // Change the block program's claim, as the original one is cached as true.
+        let mut claims = second.appendix().claims().to_vec();
+        claims.push(claims[0].clone());
+        let mut invalid_proof = second.clone();
+        invalid_proof.set_appendix(BlockAppendix::new(claims));
+        let rules = ConsensusRuleSet::infer_from(NETWORK, second.header().height);
+        invalid_proof.satisfy_pow(first.header().difficulty, rules);
+        assert_ne!(second.hash(), invalid_proof.hash());
+
+        let timestamp = second.header().timestamp;
+        let mut rng = StdRng::seed_from_u64(5559003);
+        let no_pow =
+            fake_valid_block_proposal_successor_for_test(&first, timestamp, rng.random(), NETWORK)
+                .await;
+        assert!(!no_pow.has_proof_of_work(NETWORK, first.header()));
+        let timestamp = timestamp + Timestamp::hours(1);
+        let third = fake_valid_successor_for_tests(&second, timestamp, rng.random(), NETWORK).await;
+        let timestamp = timestamp + Timestamp::hours(1);
+        let fourth = fake_valid_successor_for_tests(&third, timestamp, rng.random(), NETWORK).await;
+
+        for validate_blocks in [false, true] {
+            for (tip, expected_error) in [
+                (&without_proof, "block proof must be SingleProof"),
+                (&invalid_proof, "block proof must be valid"),
+                (&no_pow, "must have proof of work"),
+                (&fourth, "Parent of the tip is not known"),
+            ] {
+                std::fs::write(&tip_file, bincode::serialize(tip).unwrap()).unwrap();
+                let mut node = new_node().await;
+                let mut node = node.lock_guard_mut().await;
+                let result = node
+                    .import_blocks_from_directory(&directory, 0, validate_blocks, Some(&tip_file))
+                    .await;
+                let error = result.expect_err(expected_error).to_string();
+                assert!(error.contains(expected_error), "{error}");
+                assert!(node.chain.tip().header().height.is_genesis());
+                let archival_state = node.chain.archival_state();
+                assert_eq!(
+                    Block::genesis(NETWORK).hash(),
+                    archival_state.get_tip().await.hash()
+                );
+            }
+
+            std::fs::write(&tip_file, bincode::serialize(&second).unwrap()).unwrap();
+            let mut node = new_node().await;
+            let mut node = node.lock_guard_mut().await;
+            let num_imported = node
+                .import_blocks_from_directory(&directory, 0, validate_blocks, Some(&tip_file))
+                .await
+                .unwrap();
+            assert_eq!(2, num_imported);
+            assert_eq!(second.hash(), node.chain.tip_hash());
+            assert_eq!(second.proof, node.chain.tip().proof);
+
+            // A later startup with the same arguments keeps the newer tip.
+            node.set_new_tip(third.clone()).await.unwrap();
+            let num_imported_again = node
+                .import_blocks_from_directory(&directory, 0, validate_blocks, Some(&tip_file))
+                .await
+                .unwrap();
+            assert_eq!(0, num_imported_again);
+            assert_eq!(third.hash(), node.chain.tip_hash());
+        }
+    }
+}

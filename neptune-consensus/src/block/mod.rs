@@ -53,6 +53,7 @@ use strum::EnumCount;
 use tasm_lib::triton_vm::prelude::*;
 use tasm_lib::twenty_first::math::b_field_element::BFieldElement;
 use tasm_lib::twenty_first::math::bfield_codec::BFieldCodec;
+use tasm_lib::twenty_first::prelude::MerkleTree;
 use tasm_lib::twenty_first::tip5::digest::Digest;
 use tasm_lib::twenty_first::util_types::mmr::mmr_accumulator::MmrAccumulator;
 use tasm_lib::twenty_first::util_types::mmr::mmr_trait::Mmr;
@@ -129,6 +130,10 @@ pub enum BlockProof {
     #[default]
     Invalid,
     SingleProof(Proof),
+
+    /// The hash of a proof that is not known. Allows for the calculation of
+    /// a block hash, without knowledge of the proof.
+    OnlyHash(Digest),
 }
 
 impl BlockProof {
@@ -138,6 +143,14 @@ impl BlockProof {
     /// Number of words the encoding of [`Self::SingleProof`] puts before the
     /// actual proof's encoding: discriminant and the proof's length.
     pub const SINGLE_PROOF_PREFIX_LEN: u64 = 2;
+
+    /// The hash of the proof, as it enters the block's hash.
+    pub fn hash(&self) -> Digest {
+        match self {
+            Self::OnlyHash(hash) => *hash,
+            Self::Genesis | Self::Invalid | Self::SingleProof(_) => Tip5::hash(self),
+        }
+    }
 }
 
 /// Witness data required for consensus-required claims activated with hard fork
@@ -238,6 +251,11 @@ impl MastHash for Block {
 
     fn mast_sequences(&self) -> Vec<Vec<BFieldElement>> {
         vec![self.kernel.mast_hash().encode(), self.proof.encode()]
+    }
+
+    fn merkle_tree(&self) -> MerkleTree {
+        let kernel_leaf = Tip5::hash(&self.kernel.mast_hash());
+        MerkleTree::sequential_new(&[kernel_leaf, self.proof.hash()]).unwrap()
     }
 }
 
@@ -803,6 +821,11 @@ impl Block {
             kernel,
             proof: block_proof,
         }
+    }
+
+    /// Whether more than the hash of the block's proof is known.
+    pub fn has_proof(&self) -> bool {
+        !matches!(self.proof, BlockProof::OnlyHash(_))
     }
 
     /// Verify a block. It is assumed that `previous_block` is valid.
@@ -3250,6 +3273,7 @@ pub(crate) mod tests {
     mod digest_encapsulation {
 
         use super::*;
+        use crate::block::block_header::HeaderToBlockHashWitness;
         use crate::transaction::validity::neptune_proof::NeptuneProof;
 
         // test: verify clone + modify does not change original.
@@ -3283,6 +3307,36 @@ pub(crate) mod tests {
                 g2.proof,
             );
             assert_eq!(gblock.hash(), block.hash());
+        }
+
+        #[test]
+        fn hash_of_the_proof_can_replace_the_proof_in_the_block_hash() {
+            let network = Network::Main;
+            let block = invalid_empty_block(&Block::genesis(network), network);
+            for proof in [
+                BlockProof::Genesis,
+                BlockProof::Invalid,
+                BlockProof::SingleProof(NeptuneProof::invalid()),
+                BlockProof::SingleProof(NeptuneProof::invalid_with_size(5)),
+                BlockProof::SingleProof(NeptuneProof::invalid_with_size(65)),
+            ] {
+                let mut with_proof = block.clone();
+                with_proof.set_proof(proof.clone());
+                let mut without_proof = block.clone();
+                without_proof.set_proof(BlockProof::OnlyHash(proof.hash()));
+
+                assert!(with_proof.has_proof());
+                assert!(!without_proof.has_proof());
+                assert_eq!(with_proof.hash(), without_proof.hash());
+                assert_eq!(with_proof.pow_mast_paths(), without_proof.pow_mast_paths());
+                assert_eq!(
+                    HeaderToBlockHashWitness::from(&with_proof),
+                    HeaderToBlockHashWitness::from(&without_proof)
+                );
+
+                // The block hash is defined by the encoding of the proof.
+                assert_eq!(Tip5::hash_varlen(&proof.encode()), proof.hash());
+            }
         }
 
         #[test]

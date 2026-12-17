@@ -2516,7 +2516,11 @@ impl RPC for NeptuneRPCServer {
         let tip_digest = state.chain.tip_hash();
         let archival_state = state.chain.archival_state();
 
-        let Some(block) = archival_state.get_block(digest).await.unwrap() else {
+        let Some(block) = archival_state
+            .get_block_maybe_without_proof(digest)
+            .await
+            .unwrap()
+        else {
             return Ok(None);
         };
         let is_canonical = archival_state

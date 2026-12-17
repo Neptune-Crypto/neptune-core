@@ -181,10 +181,16 @@ pub async fn initialize(
 
         let flush_period = global_state_lock.cli().import_block_flush_period;
         let validate_blocks = !global_state_lock.cli().disable_validation_in_block_import;
+        let tip_file = global_state_lock.cli().import_tip_file.clone();
         let num_blocks_read = global_state_lock
             .lock_guard_mut()
             .await
-            .import_blocks_from_directory(&block_import_directory, flush_period, validate_blocks)
+            .import_blocks_from_directory(
+                &block_import_directory,
+                flush_period,
+                validate_blocks,
+                tip_file.as_deref(),
+            )
             .await?;
         info!("Successfully imported {num_blocks_read} blocks.");
     }
@@ -192,6 +198,7 @@ pub async fn initialize(
     // If current tip is invalid, roll back to most recent checkpoint.
     let tip = global_state_lock.lock_guard().await.chain.tip().to_owned();
     if !tip.header().height.is_genesis()
+        && tip.has_proof()
         && tip.validate_block_proof(cli_args.network).await.is_err()
     {
         info!("tip height was {} prior to rollback", tip.header().height);

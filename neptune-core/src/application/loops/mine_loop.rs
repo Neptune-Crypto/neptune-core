@@ -1010,7 +1010,9 @@ pub(crate) async fn mine(
         let (cancel_compose_tx, cancel_compose_rx) = tokio::sync::watch::channel(());
 
         let (composer_tx, composer_rx) = oneshot::channel::<Option<(Block, Vec<ExpectedUtxo>)>>();
-        let compose = cli_args.compose;
+        // The next block's proof builds on that of the tip.
+        let compose =
+            cli_args.compose && global_state_lock.lock(|s| s.chain.tip().has_proof()).await;
         let mut composer_task = if !wait_for_confirmation
             && compose
             && guesser_task.is_none()

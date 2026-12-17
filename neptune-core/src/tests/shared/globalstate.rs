@@ -50,6 +50,7 @@ pub(crate) async fn mock_genesis_global_state_with_block(
         data_dir.clone(),
         genesis_block.clone(),
         cli.utxo_index,
+        cli.store_block_proofs,
         cli.network,
     )
     .await;

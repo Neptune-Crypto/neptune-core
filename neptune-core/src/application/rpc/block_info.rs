@@ -15,6 +15,7 @@ use rand::Rng;
 use rand::RngExt;
 use serde::Deserialize;
 use serde::Serialize;
+use tasm_lib::triton_vm::prelude::BFieldCodec;
 use tasm_lib::twenty_first::tip5::digest::Digest;
 
 /// Provides summary information about a Block
@@ -22,7 +23,7 @@ use tasm_lib::twenty_first::tip5::digest::Digest;
 pub struct BlockInfo {
     pub height: BlockHeight,
 
-    /// Block size in number of
+    /// Size of the block without its proof, in number of
     /// [`BFieldElement`](tasm_lib::twenty_first::math::b_field_element::BFieldElement)s.
     pub size: usize,
     pub digest: Digest,
@@ -100,7 +101,7 @@ impl BlockInfo {
             digest,
             prev_block_digest: header.prev_block_digest,
             height: header.height,
-            size: block.size(),
+            size: block.kernel.encode().len(),
             timestamp: header.timestamp,
             difficulty: header.difficulty,
             cumulative_proof_of_work: header.cumulative_proof_of_work,

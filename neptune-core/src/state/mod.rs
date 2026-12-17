@@ -42,6 +42,7 @@ use mining::mining_status::GuessingWorkInfo;
 use mining::mining_status::MiningStatus;
 use neptune_consensus::block::block_header::BlockHeader;
 use neptune_consensus::block::block_header::BlockHeaderWithBlockHashWitness;
+use neptune_consensus::block::block_validation_error::BlockValidationError;
 use neptune_consensus::block::guesser_receiver_data::GuesserReceiverData;
 use neptune_consensus::block::mutator_set_update::MutatorSetUpdate;
 use neptune_consensus::block::Block;
@@ -425,6 +426,7 @@ impl GlobalStateLock {
 
         let network = self.cli.network;
         let now = Timestamp::now();
+        let mut num_without_proof = 0;
         for height in first.value()..=last.value() {
             let height: BlockHeight = height.into();
             let block = self
@@ -440,7 +442,14 @@ impl GlobalStateLock {
                 return Ok(());
             };
 
-            if let Err(err) = block.validate(&previous, now, network).await {
+            let validity = block.validate(&previous, now, network).await;
+
+            // The proof is checked last, so nothing else is wrong.
+            let only_lacks_proof =
+                !block.has_proof() && validity == Err(BlockValidationError::ProofQuality);
+            if only_lacks_proof {
+                num_without_proof += 1;
+            } else if let Err(err) = validity {
                 bail!(
                     "Canonical block of height {height} not valid. Hash: {:x}. Error: {err}",
                     block.hash()
@@ -464,6 +473,9 @@ impl GlobalStateLock {
         }
 
         info!("All blocks in range {first}..={last} are valid.");
+        if num_without_proof > 0 {
+            info!("The proofs of {num_without_proof} of them are not stored and were not checked.");
+        }
 
         Ok(())
     }
@@ -980,8 +992,14 @@ impl GlobalState {
         cli: cli_args::Args,
         wallet_state: WalletState,
     ) -> Result<Self> {
-        let archival_state =
-            ArchivalState::new(data_directory.clone(), genesis, cli.utxo_index, cli.network).await;
+        let archival_state = ArchivalState::new(
+            data_directory.clone(),
+            genesis,
+            cli.utxo_index,
+            cli.store_block_proofs,
+            cli.network,
+        )
+        .await;
         debug!("Got archival state");
 
         // Get latest block. Use hardcoded genesis block if nothing is in database.
@@ -2147,6 +2165,7 @@ impl GlobalState {
             extra_data: HandshakeData::extra_data(
                 relay_transactions,
                 serve_ams.then(|| self.cli().archival_mutator_set_work()),
+                self.cli().store_block_proofs,
             ),
         }
     }
@@ -3023,6 +3042,8 @@ impl GlobalState {
     /// the node is archival. If any of these assumptions are not met then this
     /// function returns an error.
     ///
+    /// If the block's proof is not stored, the new tip does not have one.
+    ///
     /// # Panics
     ///
     /// - If the stored block is found but does not have a mutator set update.
@@ -3036,7 +3057,7 @@ impl GlobalState {
         let block = self
             .chain
             .archival_state()
-            .get_block(block_digest)
+            .get_block_maybe_without_proof(block_digest)
             .await?
             .ok_or(anyhow::Error::msg(format!("unknown block {block_digest}")))?;
 
@@ -3238,48 +3259,39 @@ impl GlobalState {
         todo!("We don't yet support non-archival nodes");
     }
 
+    /// The response to a peer's sync challenge. `None` if the proof of a block
+    /// in the response is not stored.
     pub(crate) async fn response_to_sync_challenge(
         &self,
         sync_challenge: SyncChallenge,
-    ) -> Result<SyncChallengeResponse> {
+    ) -> Result<Option<SyncChallengeResponse>> {
         async fn fetch_block_pair(
             state: &GlobalState,
             child_digest: Digest,
-        ) -> Option<(Block, Block)> {
-            let child = state
-                .chain
-                .archival_state()
-                .get_block(child_digest)
-                .await
-                .expect("fetching block from archival state should work.");
-            let Some(child) = child else {
-                warn!("Got sync challenge for unknown tip");
-
-                return None;
-            };
-            if child.header().height < 2.into() {
-                warn!("Got sync challenge for tip of too low height; cannot send genesis block");
-
-                return None;
-            }
-
-            let parent_digest = child.header().prev_block_digest;
-            let parent = state
-                .chain
-                .archival_state()
-                .get_block(parent_digest)
-                .await
-                .expect("fetching block from archival state should work.")
-                .expect(
-                    "parent of known block from archival state must exist, if height exceeds 1.",
+        ) -> Result<Option<(Block, Block)>> {
+            let archival_state = state.chain.archival_state();
+            let Some(child) = archival_state.get_block_with_proof(child_digest).await? else {
+                ensure!(
+                    archival_state.block_is_stored(child_digest).await,
+                    "Got sync challenge for unknown tip"
                 );
 
-            Some((parent, child))
+                return Ok(None);
+            };
+            ensure!(
+                child.header().height >= 2.into(),
+                "Got sync challenge for tip of too low height; cannot send genesis block"
+            );
+
+            let parent_digest = child.header().prev_block_digest;
+            let parent = archival_state.get_block_with_proof(parent_digest).await?;
+
+            Ok(parent.map(|parent| (parent, child)))
         }
 
-        let Some((tip_parent, tip)) = fetch_block_pair(self, sync_challenge.tip_digest).await
+        let Some((tip_parent, tip)) = fetch_block_pair(self, sync_challenge.tip_digest).await?
         else {
-            bail!("could not fetch tip and tip predecessor");
+            return Ok(None);
         };
 
         let tip_height = tip.header().height;
@@ -3310,8 +3322,8 @@ impl GlobalState {
             else {
                 bail!("could not get leaf from archival block mmr");
             };
-            let Some((p, c)) = fetch_block_pair(self, child_digest).await else {
-                bail!("could not fetch indicated block pair");
+            let Some((p, c)) = fetch_block_pair(self, child_digest).await? else {
+                return Ok(None);
             };
 
             // Notice that the MMR membership proofs are relative to an MMR
@@ -3365,7 +3377,7 @@ impl GlobalState {
             pow_witnesses: pow_witnesses.try_into().unwrap(),
         };
 
-        Ok(response)
+        Ok(Some(response))
     }
 
     #[inline]
@@ -3573,7 +3585,12 @@ impl GlobalState {
     /// Will ignore blocks that are already known to this node but logs a
     /// warning when such blocks are encountered. Will return an error if any
     /// processed block is either invalid or does not have sufficient PoW, iff
-    /// block validation is specified.
+    /// block validation is specified. Blocks that were stored without their
+    /// proofs are validated in all other respects.
+    ///
+    /// If a file with the tip of the imported chain is given, that block is set
+    /// as tip if its proof shows that the entire chain is valid. Otherwise, the
+    /// node returns to the tip it had before, and an error is returned.
     ///
     /// Can be used to bootstrap the node without having to download all blocks
     /// from a peer. Assumes the same file structure as is created in the
@@ -3586,13 +3603,21 @@ impl GlobalState {
         directory: &Path,
         flush_period: usize,
         validate_blocks: bool,
+        tip_file: Option<&Path>,
     ) -> Result<usize> {
+        let imported_tip: Option<Block> = match tip_file {
+            Some(path) => Some(bincode::deserialize(&tokio::fs::read(path).await?)?),
+            None => None,
+        };
+        let original_tip = self.chain.tip().clone();
+
         debug!(
             "Reading all blocks from directory '{}'",
             directory.to_string_lossy()
         );
         let block_file_paths = ArchivalState::read_block_file_names_from_directory(directory)?;
         let mut num_stored_blocks = 0;
+        let mut num_without_proof = 0;
         let mut predecessor = self.chain.tip().kernel.clone();
         let mut predecessor_hash = self.chain.tip_hash();
         let network = self.cli.network;
@@ -3635,7 +3660,12 @@ impl GlobalState {
                         )
                         .await;
 
-                    if let Err(error) = validity {
+                    // The proof is checked last, so nothing else is wrong.
+                    let only_lacks_proof =
+                        !block.has_proof() && validity == Err(BlockValidationError::ProofQuality);
+                    if only_lacks_proof {
+                        num_without_proof += 1;
+                    } else if let Err(error) = validity {
                         // Skip/ignore invalid blocks that were explicitly
                         // canonized.
                         if block_height <= canon_threshold {
@@ -3686,9 +3716,40 @@ impl GlobalState {
             }
         }
 
+        // Don't return to this tip on later startups with the same arguments.
+        let imported_tip =
+            imported_tip.filter(|_| num_stored_blocks > 0 || !self.chain.tip().has_proof());
+        if let Some(imported_tip) = imported_tip {
+            if let Err(error) = self.set_tip_with_chain_proof(imported_tip).await {
+                self.set_new_tip_internal(original_tip).await?;
+                self.flush_databases().await?;
+                bail!("Could not validate the tip of the imported blocks: {error}");
+            }
+            info!("The proof of the imported tip shows that the imported chain is valid.");
+        } else if num_without_proof > 0 {
+            warn!("Proofs of {num_without_proof} blocks are missing and were not checked.");
+        }
+
         self.flush_databases().await?;
 
         Ok(num_stored_blocks)
+    }
+
+    /// Set the block as tip if it and, according to its proof, all blocks before
+    /// it are valid. Its parent must be stored.
+    async fn set_tip_with_chain_proof(&mut self, tip: Block) -> Result<()> {
+        let parent_hash = tip.header().prev_block_digest;
+        let archival_state = self.chain.archival_state();
+        let Some(parent) = archival_state.get_block_kernel(parent_hash).await? else {
+            bail!("Parent of the tip is not known");
+        };
+
+        let parent_mutator_set = parent.mutator_set_accumulator_after(parent_hash)?;
+        tip.validate_tip_with_chain_proof(&parent_mutator_set, Timestamp::now(), self.cli.network)
+            .await?;
+        self.set_new_tip_internal(tip).await?;
+
+        Ok(())
     }
 }
 
@@ -7130,12 +7191,12 @@ mod tests {
             );
 
             let peer_count = 0;
-            let mut state = mock_genesis_global_state(
-                peer_count,
-                WalletEntropy::devnet_wallet(),
-                cli_args::Args::default_with_network(network),
-            )
-            .await;
+            let cli = cli_args::Args {
+                store_block_proofs: true,
+                ..cli_args::Args::default_with_network(network)
+            };
+            let mut state =
+                mock_genesis_global_state(peer_count, WalletEntropy::devnet_wallet(), cli).await;
             {
                 let mut state = state.lock_guard_mut().await;
                 for block in blocks {
@@ -7164,7 +7225,7 @@ mod tests {
             let block_dir = old_state.chain.archival_state().block_dir_path();
             let validate_blocks = true;
             assert!(new_state
-                .import_blocks_from_directory(&block_dir, 0, validate_blocks)
+                .import_blocks_from_directory(&block_dir, 0, validate_blocks, None)
                 .await
                 .is_err());
         }
@@ -7192,7 +7253,7 @@ mod tests {
             let block_dir = old_state.chain.archival_state().block_dir_path();
             let validate_blocks = false;
             new_state
-                .import_blocks_from_directory(&block_dir, 0, validate_blocks)
+                .import_blocks_from_directory(&block_dir, 0, validate_blocks, None)
                 .await
                 .unwrap();
 
@@ -7213,6 +7274,70 @@ mod tests {
                     .collect_vec(),
                 "Restored wallet state must agree with original state"
             );
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn databases_can_be_rebuilt_from_blocks_stored_with_and_without_proofs() {
+            let network = Network::Main;
+            let new_node = |store_block_proofs| async move {
+                let cli = cli_args::Args {
+                    store_block_proofs,
+                    ..cli_args::Args::default_with_network(network)
+                };
+                mock_genesis_global_state(0, WalletEntropy::devnet_wallet(), cli).await
+            };
+            let genesis = Block::genesis(network);
+            let blocks = invalid_empty_blocks_with_proof_size(&genesis, 4, network, 100);
+
+            // The first file has blocks 1 and 2 with their proofs, the second one
+            // has all four blocks without.
+            let block_dir = crate::tests::shared::files::unit_test_data_directory(network)
+                .unwrap()
+                .root_dir_path();
+            std::fs::create_dir_all(&block_dir).unwrap();
+            let block_dir = block_dir.as_path();
+            let mut node_with_proofs = new_node(true).await;
+            let mut node_without_proofs = new_node(false).await;
+            let mut with_proofs = node_with_proofs.lock_guard_mut().await;
+            let mut without_proofs = node_without_proofs.lock_guard_mut().await;
+            for (node, stored_blocks, file_name) in [
+                (&mut with_proofs, &blocks[..2], "blk0.dat"),
+                (&mut without_proofs, &blocks[..], "blk1.dat"),
+            ] {
+                for block in stored_blocks {
+                    node.set_new_tip(block.clone()).await.unwrap();
+                }
+                let stored = node.chain.archival_state().block_dir_path();
+                std::fs::copy(stored.join("blk0.dat"), block_dir.join(file_name)).unwrap();
+            }
+            let old = without_proofs.chain.archival_state();
+
+            for store_block_proofs in [false, true] {
+                let mut new_node = new_node(store_block_proofs).await;
+                let mut new = new_node.lock_guard_mut().await;
+
+                let num_imported = new
+                    .import_blocks_from_directory(block_dir, 0, false, None)
+                    .await
+                    .unwrap();
+                assert_eq!(blocks.len(), num_imported);
+
+                let new = new.chain.archival_state();
+                new.assert_consistent(blocks.last().unwrap()).await;
+                for block in &blocks {
+                    let hash = block.hash();
+                    let height = block.header().height;
+                    assert_eq!(
+                        old.block_header_with_hash_witness(hash).await,
+                        new.block_header_with_hash_witness(hash).await
+                    );
+                    assert_eq!(
+                        Some(&block.kernel),
+                        new.get_block_kernel(hash).await.unwrap().as_ref()
+                    );
+                    assert_eq!(vec![hash], new.block_height_to_block_digests(height).await);
+                }
+            }
         }
     }
 

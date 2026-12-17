@@ -25,6 +25,7 @@ pub async fn sync_with_validated_blocks() {
     let mut base_args = GenesisNode::default_args().await;
     base_args.tx_proving_capability = Some(TxProvingCapability::SingleProof);
     base_args.sync_mode_threshold = 11;
+    base_args.store_block_proofs = true;
     base_args.sync_dir = Some(
         GenesisNode::integration_test_data_directory(network)
             .unwrap()
@@ -116,6 +117,7 @@ pub async fn syncing_peers_complete_sync_from_each_other() {
     let common_args = |mut args: Args| {
         args.tx_proving_capability = Some(TxProvingCapability::SingleProof);
         args.sync_mode_threshold = 11;
+        args.store_block_proofs = true;
         args.advertised_version = Some("0.99.0".to_string());
         args
     };
@@ -252,6 +254,7 @@ pub async fn basic_sync() {
     let mut base_args = GenesisNode::default_args().await;
     base_args.tx_proving_capability = Some(TxProvingCapability::SingleProof);
     base_args.sync_mode_threshold = 11;
+    base_args.store_block_proofs = true;
     base_args.sync_dir = Some(
         GenesisNode::integration_test_data_directory(network)
             .unwrap()

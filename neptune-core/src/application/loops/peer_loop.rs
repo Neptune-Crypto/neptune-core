@@ -1151,7 +1151,11 @@ impl PeerLoopHandler {
                 .await;
 
             match response {
-                Ok(resp) => resp,
+                Ok(Some(resp)) => resp,
+                Ok(None) => {
+                    debug!("Declined sync challenge; proof of a block is not stored");
+                    return Ok(KEEP_CONNECTION_ALIVE);
+                }
                 Err(e) => {
                     warn!("could not generate sync challenge response:\n{e}");
                     self.punish(NegativePeerSanction::InvalidSyncChallenge)
@@ -1199,15 +1203,49 @@ impl PeerLoopHandler {
         Ok(())
     }
 
+    /// Whether the block is stored, with or without its proof.
+    ///
+    /// Locking:
+    ///   * Acquires `global_state_lock` for read.
+    async fn block_is_stored(&self, block_digest: Digest) -> bool {
+        let state = self.global_state_lock.lock_guard().await;
+        state
+            .chain
+            .archival_state()
+            .block_is_stored(block_digest)
+            .await
+    }
+
+    /// Return the blocks with their proofs. None if any of these is not stored.
+    async fn blocks_with_proofs(
+        state: &GlobalState,
+        block_digests: Vec<Digest>,
+    ) -> Result<Option<Vec<Block>>> {
+        let mut blocks = Vec::with_capacity(block_digests.len());
+        for block_digest in block_digests {
+            let archival_state = state.chain.archival_state();
+            let Some(block) = archival_state.get_block_with_proof(block_digest).await? else {
+                return Ok(None);
+            };
+            blocks.push(block);
+        }
+
+        Ok(Some(blocks))
+    }
+
     /// Return the tip along with the mutator set accumulator after its parent.
     ///
-    /// None if the parent is not known.
+    /// None if the parent or the tip's proof is not known.
     ///
     /// Locking:
     ///   * Acquires `global_state_lock` for read.
     async fn tip_with_parent_accumulator(&self) -> Result<Option<BlockWithParentAccumulator>> {
         let state = self.global_state_lock.lock_guard().await;
         let tip = state.chain.tip();
+        if !tip.has_proof() {
+            return Ok(None);
+        }
+
         let parent_accumulator = state
             .chain
             .recent_mutator_sets()
@@ -1564,9 +1602,13 @@ impl PeerLoopHandler {
 
                 let notification = {
                     let state = self.global_state_lock.lock_guard().await;
-                    self.block_notification(state.chain.tip())
+                    let tip = state.chain.tip();
+                    tip.has_proof().then(|| self.block_notification(tip))
                 };
-                peer.send(notification).await?;
+                match notification {
+                    Some(notification) => peer.send(notification).await?,
+                    None => debug!("Not announcing tip; its proof is not stored"),
+                }
 
                 Ok(KEEP_CONNECTION_ALIVE)
             }
@@ -1750,10 +1792,14 @@ impl PeerLoopHandler {
                     .await
                     .chain
                     .archival_state()
-                    .get_block(block_digest)
+                    .get_block_with_proof(block_digest)
                     .await?;
 
                 match block {
+                    None if self.block_is_stored(block_digest).await => {
+                        debug!("Declined block request; proof of {block_digest:x} is not stored");
+                        Ok(KEEP_CONNECTION_ALIVE)
+                    }
                     None => {
                         if self
                             .global_state_lock
@@ -1816,9 +1862,12 @@ impl PeerLoopHandler {
                         .await
                         .chain
                         .archival_state()
-                        .get_block(block_digest)
-                        .await?
-                        .expect("block should live in archival state because fetching the block digest from height worked");
+                        .get_block_with_proof(block_digest)
+                        .await?;
+                    let Some(block) = block else {
+                        debug!("Declined block request; proof of {block_digest:x} is not stored");
+                        return Ok(KEEP_CONNECTION_ALIVE);
+                    };
 
                     debug!("Sending block");
                     let transfer_block = TransferBlock::try_from(block)
@@ -2063,17 +2112,14 @@ impl PeerLoopHandler {
                     i += 1;
                 }
 
-                let mut returned_blocks: Vec<Block> =
-                    Vec::with_capacity(digests_of_returned_blocks.len());
-                for block_digest in digests_of_returned_blocks {
-                    let block = state
-                        .chain
-                        .archival_state()
-                        .get_block(block_digest)
-                        .await?
-                        .unwrap();
-                    returned_blocks.push(block);
-                }
+                let returned_blocks =
+                    Self::blocks_with_proofs(&state, digests_of_returned_blocks).await?;
+                let Some(returned_blocks) = returned_blocks else {
+                    drop(state);
+                    debug!("Declined batch request; proof of a block is not stored");
+                    peer.send(PeerMessage::UnableToSatisfyBatchRequest).await?;
+                    return Ok(KEEP_CONNECTION_ALIVE);
+                };
 
                 let authenticated_response =
                     Self::anchor_authenticated_block_response(&state, returned_blocks, &anchor)
@@ -2252,13 +2298,15 @@ impl PeerLoopHandler {
                 let block = state
                     .chain
                     .archival_state()
-                    .get_block(block_digest)
-                    .await?
-                    .expect("block should live in archival state because fetching the block digest from height worked");
-
-                let authenticated_response =
-                    Self::anchor_authenticated_block_response(&state, vec![block.clone()], &anchor)
-                        .await;
+                    .get_block_with_proof(block_digest)
+                    .await?;
+                let authenticated_response = match block {
+                    Some(block) => {
+                        Self::anchor_authenticated_block_response(&state, vec![block], &anchor)
+                            .await
+                    }
+                    None => None,
+                };
 
                 // issue 457. do not hold lock across a peer.send(), nor self.punish()
                 drop(state);
@@ -2273,7 +2321,8 @@ impl PeerLoopHandler {
                     }
                     None => {
                         // No authentication path relative to the requester's
-                        // anchor can be produced, so decline. How to proceed
+                        // anchor can be produced, or the block's proof is not
+                        // stored, so decline. How to proceed
                         // is the caller's decision.
                         peer.send(PeerMessage::UnableToSatisfyBatchRequest).await?;
                         debug!("Declined validated block request of height {block_height}");
@@ -4571,6 +4620,10 @@ mod tests {
             // from all possible starting points, and client responds with the
             // correct list of blocks.
             let network = Network::Testnet(42);
+            let cli = cli_args::Args {
+                store_block_proofs: true,
+                ..cli_args::Args::default_with_network(network)
+            };
             let (
                 _peer_broadcast_tx,
                 from_main_rx_clone,
@@ -4580,9 +4633,7 @@ mod tests {
                 _,
                 mut state_lock,
                 handshake,
-            ) = get_test_genesis_setup(0, cli_args::Args::default_with_network(network))
-                .await
-                .unwrap();
+            ) = get_test_genesis_setup(0, cli).await.unwrap();
             let genesis_block: Block = Block::genesis(network);
             let peer_address = get_dummy_socket_address(0);
             let [block_1, block_2, block_3, block_4, block_5] =
@@ -4660,6 +4711,10 @@ mod tests {
             // MMR authentication path that is valid relative to the request's
             // anchor.
             let network = Network::Testnet(42);
+            let cli = cli_args::Args {
+                store_block_proofs: true,
+                ..cli_args::Args::default_with_network(network)
+            };
             let (
                 _peer_broadcast_tx,
                 from_main_rx_clone,
@@ -4669,9 +4724,7 @@ mod tests {
                 _,
                 mut state_lock,
                 handshake,
-            ) = get_test_genesis_setup(0, cli_args::Args::default_with_network(network))
-                .await
-                .unwrap();
+            ) = get_test_genesis_setup(0, cli).await.unwrap();
             let genesis_block: Block = Block::genesis(network);
             let peer_address = get_dummy_socket_address(0);
             let [block_1, block_2, block_3, block_4, block_5] =
@@ -4756,6 +4809,10 @@ mod tests {
             // does not require a longer path than the own chain provides;
             // otherwise the request is declined, without punishment.
             let network = Network::Testnet(42);
+            let cli = cli_args::Args {
+                store_block_proofs: true,
+                ..cli_args::Args::default_with_network(network)
+            };
             let (
                 _peer_broadcast_tx,
                 from_main_rx_clone,
@@ -4765,7 +4822,7 @@ mod tests {
                 _,
                 mut state_lock,
                 handshake,
-            ) = get_test_genesis_setup(0, cli_args::Args::default_with_network(network)).await?;
+            ) = get_test_genesis_setup(0, cli).await?;
             let genesis_block: Block = Block::genesis(network);
             let peer_address = get_dummy_socket_address(0);
             let mut rng = StdRng::seed_from_u64(5550005);
@@ -4903,6 +4960,10 @@ mod tests {
             }
 
             let network = Network::Testnet(42);
+            let cli = cli_args::Args {
+                store_block_proofs: true,
+                ..cli_args::Args::default_with_network(network)
+            };
             let (
                 _peer_broadcast_tx,
                 from_main_rx_clone,
@@ -4912,7 +4973,7 @@ mod tests {
                 _,
                 mut state_lock,
                 handshake,
-            ) = get_test_genesis_setup(0, cli_args::Args::default_with_network(network)).await?;
+            ) = get_test_genesis_setup(0, cli).await?;
             let genesis_block: Block = Block::genesis(network);
             let peer_address = get_dummy_socket_address(0);
             let mut rng = StdRng::seed_from_u64(5550006);
@@ -5544,6 +5605,10 @@ mod tests {
             // are returned.
 
             let network = Network::Testnet(42);
+            let cli = cli_args::Args {
+                store_block_proofs: true,
+                ..cli_args::Args::default_with_network(network)
+            };
             let (
                 _peer_broadcast_tx,
                 from_main_rx_clone,
@@ -5553,7 +5618,7 @@ mod tests {
                 _,
                 mut state_lock,
                 hsd,
-            ) = get_test_genesis_setup(0, cli_args::Args::default_with_network(network)).await?;
+            ) = get_test_genesis_setup(0, cli).await?;
             let genesis_block: Block = Block::genesis(network);
             let peer_address = get_dummy_socket_address(0);
             let [block_1, block_2_a, block_3_a] = fake_valid_sequence_of_blocks_for_tests(
@@ -5670,6 +5735,10 @@ mod tests {
             // the list that is known and canonical.
 
             let network = Network::Testnet(42);
+            let cli = cli_args::Args {
+                store_block_proofs: true,
+                ..cli_args::Args::default_with_network(network)
+            };
             let (
                 _peer_broadcast_tx,
                 from_main_rx_clone,
@@ -5679,7 +5748,7 @@ mod tests {
                 _,
                 mut state_lock,
                 hsd,
-            ) = get_test_genesis_setup(0, cli_args::Args::default_with_network(network)).await?;
+            ) = get_test_genesis_setup(0, cli).await?;
             let genesis_block = Block::genesis(network);
             let peer_address = get_dummy_socket_address(0);
             let [block_1, block_2_a, block_3_a] = fake_valid_sequence_of_blocks_for_tests(
@@ -7022,7 +7091,7 @@ mod tests {
         async fn receiving_node() -> TestSetup {
             let mut setup = genesis_setup(cli_args::Args::default_with_network(NETWORK)).await;
             setup.peer_loop_handler.peer_handshake_data.extra_data =
-                HandshakeData::extra_data(true, Some(0));
+                HandshakeData::extra_data(true, Some(0), true);
             setup
         }
 
@@ -7102,7 +7171,11 @@ mod tests {
             let set = &state.chain.archival_state().archival_mutator_set;
             assert_eq!(tip_hash, set.get_sync_label());
             assert_eq!(expected.hash(), set.ams().accumulator().await.hash());
-            let stored_block = state.chain.archival_state().get_block(tip_hash).await;
+            let stored_block = state
+                .chain
+                .archival_state()
+                .get_block_with_proof(tip_hash)
+                .await;
             assert!(
                 stored_block.unwrap().is_none(),
                 "the set is adopted for a block that the receiver does not have"
@@ -7503,7 +7576,7 @@ mod tests {
         async fn a_peer_that_wants_too_much_work_is_not_asked() {
             let mut receiver = receiving_node().await;
             receiver.peer_loop_handler.peer_handshake_data.extra_data =
-                HandshakeData::extra_data(true, Some(MAX_ARCHIVAL_MUTATOR_SET_WORK + 1));
+                HandshakeData::extra_data(true, Some(MAX_ARCHIVAL_MUTATOR_SET_WORK + 1), true);
             let mut mock = Mock::new(vec![]);
             let target_peer = receiver.peer_loop_handler.peer_id;
             receiver
@@ -8388,7 +8461,7 @@ mod tests {
                 };
                 let mut setup = genesis_setup(cli).await;
                 let mut peer_handshake_data = setup.peer_loop_handler.peer_handshake_data;
-                peer_handshake_data.extra_data = HandshakeData::extra_data(peer_relays, None);
+                peer_handshake_data.extra_data = HandshakeData::extra_data(peer_relays, None, true);
                 setup.peer_loop_handler = PeerLoopHandler::new(
                     setup.to_main_tx.clone(),
                     setup.peer_loop_handler.global_state_lock.clone(),
@@ -10067,6 +10140,10 @@ mod tests {
             // request.
 
             let network = Network::Testnet(42);
+            let cli = cli_args::Args {
+                store_block_proofs: true,
+                ..cli_args::Args::default_with_network(network)
+            };
             let (
                 _alice_main_to_peer_tx,
                 alice_main_to_peer_rx,
@@ -10076,9 +10153,7 @@ mod tests {
                 _,
                 mut alice,
                 alice_hsd,
-            ) = get_test_genesis_setup(0, cli_args::Args::default_with_network(network))
-                .await
-                .unwrap();
+            ) = get_test_genesis_setup(0, cli).await.unwrap();
             let genesis_block: Block = Block::genesis(network);
             let blocks: [Block; 11] = fake_valid_sequence_of_blocks_for_tests(
                 &genesis_block,
@@ -10200,7 +10275,11 @@ mod tests {
             use neptune_p2p::peer::SyncChallengeResponse;
 
             let network = Network::Testnet(42);
-            let mut setup = genesis_setup(cli_args::Args::default_with_network(network)).await;
+            let cli = cli_args::Args {
+                store_block_proofs: true,
+                ..cli_args::Args::default_with_network(network)
+            };
+            let mut setup = genesis_setup(cli).await;
             let blocks = valid_blocks(&setup.genesis_block, 12).await;
             for block in &blocks {
                 let state = &mut setup.peer_loop_handler.global_state_lock;
@@ -10220,6 +10299,7 @@ mod tests {
                 .await
                 .response_to_sync_challenge(challenge)
                 .await
+                .unwrap()
                 .unwrap();
             let mock = Mock::new(vec![
                 Action::Read(PeerMessage::SyncChallenge(challenge)),
@@ -10270,6 +10350,140 @@ mod tests {
                 .iter()
                 .tuple_windows()
                 .all(|(child, parent)| child.is_successor_of(parent)));
+        }
+    }
+
+    /// Tests of how requests for blocks stored without their proofs are handled.
+    mod blocks_without_proof {
+        use super::block_proposals::genesis_setup;
+        use super::sync_challenges::valid_blocks;
+        use super::tip_search::latest_punishment;
+        use super::tip_search::tip_with_parent_accumulator;
+        use super::*;
+
+        #[apply(shared_tokio_runtime)]
+        async fn only_the_tip_is_served_and_other_requests_are_not_punished() {
+            let network = Network::Testnet(42);
+            let blocks = valid_blocks(&Block::genesis(network), 12).await;
+            let [first, second, .., parent, tip] = blocks.as_slice() else {
+                unreachable!()
+            };
+            let mut anchor = tip.body().block_mmr_accumulator.clone();
+            anchor.append(tip.hash());
+            let height = second.header().height;
+
+            let decline = || vec![Action::Write(PeerMessage::UnableToSatisfyBatchRequest)];
+            let cases = [
+                (PeerMessage::BlockRequestByHash(second.hash()), vec![]),
+                (PeerMessage::BlockRequestByHeight(height), vec![]),
+                (
+                    PeerMessage::ValidatedBlockRequestByHeight(ValidatedBlockRequestByHeight {
+                        height,
+                        anchor: anchor.clone(),
+                    }),
+                    decline(),
+                ),
+                (
+                    PeerMessage::BlockRequestBatch(BlockRequestBatch {
+                        known_blocks: vec![first.hash()],
+                        max_response_len: 10,
+                        anchor,
+                    }),
+                    decline(),
+                ),
+                (
+                    PeerMessage::BlockRequestByHash(tip.hash()),
+                    vec![Action::Write(PeerMessage::Block(Box::new(
+                        tip.try_into().unwrap(),
+                    )))],
+                ),
+                (
+                    PeerMessage::TipWithParentAccumulatorRequest,
+                    vec![Action::Write(tip_with_parent_accumulator(tip, parent))],
+                ),
+            ];
+
+            let mut setup = genesis_setup(cli_args::Args::default_with_network(network)).await;
+            for block in &blocks {
+                let state = &mut setup.peer_loop_handler.global_state_lock;
+                state.set_new_tip(block.clone()).await.unwrap();
+            }
+            for (request, response) in cases {
+                println!("{}", request.get_type());
+                let mut actions = vec![Action::Read(request)];
+                actions.extend(response);
+                actions.push(Action::Read(PeerMessage::Bye));
+                setup
+                    .peer_loop_handler
+                    .run(
+                        Mock::new(actions),
+                        setup.peer_broadcast_tx.subscribe(),
+                        &mut setup.peer_state,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(None, latest_punishment(&setup.peer_loop_handler));
+            }
+        }
+
+        /// Every sync challenge is sanctioned, but this one is not invalid.
+        #[apply(shared_tokio_runtime)]
+        async fn sync_challenge_is_declined_but_not_as_an_invalid_one() {
+            let network = Network::Testnet(42);
+            let blocks = valid_blocks(&Block::genesis(network), 12).await;
+            let mut setup = genesis_setup(cli_args::Args::default_with_network(network)).await;
+            for block in &blocks {
+                let state = &mut setup.peer_loop_handler.global_state_lock;
+                state.set_new_tip(block.clone()).await.unwrap();
+            }
+
+            let challenge = SyncChallenge {
+                tip_digest: blocks.last().unwrap().hash(),
+                challenges: std::array::from_fn(|i| BlockHeight::from(2 + i as u64)),
+            };
+            let mock = Mock::new(vec![
+                Action::Read(PeerMessage::SyncChallenge(challenge)),
+                Action::Read(PeerMessage::Bye),
+            ]);
+            setup
+                .peer_loop_handler
+                .run(mock, setup.from_main_rx, &mut setup.peer_state)
+                .await
+                .unwrap();
+            assert_eq!(
+                Some(NegativePeerSanction::ReceivedSyncChallenge),
+                latest_punishment(&setup.peer_loop_handler)
+            );
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn tip_without_proof_is_neither_announced_nor_served() {
+            let network = Network::Testnet(42);
+            let blocks = valid_blocks(&Block::genesis(network), 2).await;
+            let mut setup = genesis_setup(cli_args::Args::default_with_network(network)).await;
+            let state = &mut setup.peer_loop_handler.global_state_lock;
+            for block in &blocks {
+                state.set_new_tip(block.clone()).await.unwrap();
+            }
+            state
+                .lock_guard_mut()
+                .await
+                .set_tip_to_stored_block(blocks[0].hash())
+                .await
+                .unwrap();
+
+            let mock = Mock::new(vec![
+                Action::Read(PeerMessage::BlockNotificationRequest),
+                Action::Read(PeerMessage::TipWithParentAccumulatorRequest),
+                Action::Read(PeerMessage::BlockRequestByHash(blocks[0].hash())),
+                Action::Read(PeerMessage::Bye),
+            ]);
+            setup
+                .peer_loop_handler
+                .run(mock, setup.from_main_rx, &mut setup.peer_state)
+                .await
+                .unwrap();
+            assert_eq!(None, latest_punishment(&setup.peer_loop_handler));
         }
     }
 

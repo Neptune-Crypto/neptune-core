@@ -60,7 +60,7 @@ pub type RpcBlockProof = Option<RpcBFieldElements>;
 /// Convert a consensus [`BlockProof`] into its RPC representation.
 pub fn rpc_block_proof_from(proof: &BlockProof) -> RpcBlockProof {
     match proof {
-        BlockProof::Genesis | BlockProof::Invalid => None,
+        BlockProof::Genesis | BlockProof::Invalid | BlockProof::OnlyHash(_) => None,
         BlockProof::SingleProof(proof) => Some(proof.0.clone().into()),
     }
 }

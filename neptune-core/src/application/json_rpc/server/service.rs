@@ -199,7 +199,7 @@ impl RpcApi for RpcServer {
             Some(digest) => state
                 .chain
                 .archival_state()
-                .get_block(digest)
+                .get_block_with_proof(digest)
                 .await
                 .unwrap()
                 .as_ref()
@@ -221,7 +221,7 @@ impl RpcApi for RpcServer {
             Some(digest) => state
                 .chain
                 .archival_state()
-                .get_block(digest)
+                .get_block_with_proof(digest)
                 .await
                 .unwrap()
                 .as_ref()
@@ -3016,7 +3016,7 @@ pub mod tests {
                     .await
                     .chain
                     .archival_state()
-                    .get_block(incoming.confirmed_block)
+                    .get_block_maybe_without_proof(incoming.confirmed_block)
                     .await
                     .unwrap()
                     .unwrap();
@@ -3078,7 +3078,7 @@ pub mod tests {
                     .await
                     .chain
                     .archival_state()
-                    .get_block(incoming.confirmed_block)
+                    .get_block_maybe_without_proof(incoming.confirmed_block)
                     .await
                     .unwrap()
                     .unwrap();

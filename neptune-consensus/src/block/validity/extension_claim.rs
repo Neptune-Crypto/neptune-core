@@ -45,7 +45,7 @@ impl ParentForExtension {
         Self {
             header_mast_hash: parent.header().mast_hash(),
             body_mast_hash: parent.body().mast_hash(),
-            proof_leaf: Tip5::hash_varlen(&parent.proof.encode()),
+            proof_leaf: parent.proof.hash(),
             appendix: parent.appendix().clone(),
         }
     }

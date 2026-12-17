@@ -114,6 +114,12 @@ const AMS_WORK_POSITION: usize = 1;
 const NO_AMS: char = '0';
 const AMS_WORK_BASE: u8 = b'1';
 
+/// `'0'` at this position means the node does not store the proofs of new
+/// blocks, except that of its tip.
+const BLOCK_PROOFS_POSITION: usize = 2;
+const NO_BLOCK_PROOFS: char = '0';
+const BLOCK_PROOFS: char = '1';
+
 /// Datastruct defining the handshake peers exchange when establishing a new
 /// connection.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -164,6 +170,7 @@ impl HandshakeData {
     pub fn extra_data(
         relay_transactions: bool,
         archival_mutator_set_work: Option<u8>,
+        store_block_proofs: bool,
     ) -> ExtraDataString {
         let tx_relay_flag = if relay_transactions {
             TX_RELAY
@@ -174,7 +181,12 @@ impl HandshakeData {
             Some(work) => char::from(AMS_WORK_BASE + work),
             None => NO_AMS,
         };
-        ExtraDataString::from_chars([tx_relay_flag, ams_flag])
+        let block_proofs_flag = if store_block_proofs {
+            BLOCK_PROOFS
+        } else {
+            NO_BLOCK_PROOFS
+        };
+        ExtraDataString::from_chars([tx_relay_flag, ams_flag, block_proofs_flag])
     }
 
     /// Whether the peer accepts transactions and their announcements. It
@@ -189,6 +201,12 @@ impl HandshakeData {
     pub fn archival_mutator_set_work(&self) -> Option<u8> {
         let flag = self.extra_data.chars().nth(AMS_WORK_POSITION)?;
         u8::try_from(flag).ok()?.checked_sub(AMS_WORK_BASE)
+    }
+
+    /// Whether the peer stores new blocks with their proofs. It may still lack
+    /// the proofs of some blocks, or have them if this is false.
+    pub fn stores_block_proofs(&self) -> bool {
+        self.extra_data.chars().nth(BLOCK_PROOFS_POSITION) != Some(NO_BLOCK_PROOFS)
     }
 
     /// Determine whether two handshakes are compatible, up to everything that
@@ -402,9 +420,9 @@ mod tests {
     fn tx_relay_flag_is_the_first_character_of_the_extra_data(
         #[strategy(HandshakeData::arbitrary())] mut handshake: HandshakeData,
     ) {
-        handshake.extra_data = HandshakeData::extra_data(true, None);
+        handshake.extra_data = HandshakeData::extra_data(true, None, true);
         prop_assert!(handshake.relays_transactions());
-        handshake.extra_data = HandshakeData::extra_data(false, None);
+        handshake.extra_data = HandshakeData::extra_data(false, None, true);
         prop_assert!(!handshake.relays_transactions());
 
         // Peers that predate the flag send no extra data.
@@ -439,15 +457,24 @@ mod tests {
             .current();
         for relays in [false, true] {
             for work in [None, Some(0), Some(26), Some(63)] {
-                handshake.extra_data = HandshakeData::extra_data(relays, work);
-                assert_eq!(relays, handshake.relays_transactions());
-                assert_eq!(work, handshake.archival_mutator_set_work());
+                for proofs in [false, true] {
+                    handshake.extra_data = HandshakeData::extra_data(relays, work, proofs);
+                    assert_eq!(relays, handshake.relays_transactions());
+                    assert_eq!(work, handshake.archival_mutator_set_work());
+                    assert_eq!(proofs, handshake.stores_block_proofs());
+                }
             }
         }
 
         // Peers that predate the field announce no work.
         handshake.extra_data = ExtraDataString::from_chars("1".chars());
         assert_eq!(None, handshake.archival_mutator_set_work());
+
+        // Peers that predate the flag store all proofs.
+        for extra_data in ["", "1", "11"] {
+            handshake.extra_data = ExtraDataString::from_chars(extra_data.chars());
+            assert!(handshake.stores_block_proofs());
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@ impl From<&Block> for RpcWalletBlock {
     fn from(block: &Block) -> Self {
         RpcWalletBlock {
             kernel: RpcBlockKernel::from(&block.kernel),
-            proof_leaf: Tip5::hash_varlen(&block.proof.encode()),
+            proof_leaf: block.proof.hash(),
         }
     }
 }

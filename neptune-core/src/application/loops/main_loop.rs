@@ -1698,6 +1698,20 @@ impl MainLoopHandler {
             RPCServerToMain::SetTipToStoredBlock(digest) => {
                 info!("setting tip to {digest:x}");
 
+                // The tip's proof is needed to serve the tip and to build on it.
+                let block = self
+                    .global_state_lock
+                    .lock_guard()
+                    .await
+                    .chain
+                    .archival_state()
+                    .get_block_with_proof(digest)
+                    .await;
+                if !matches!(block, Ok(Some(_))) {
+                    error!("Cannot set tip to {digest:x}: the block or its proof is not stored.");
+                    return Ok(false);
+                }
+
                 let block_notify = self.global_state_lock.cli().block_notify.clone();
                 let res = self
                     .global_state_lock()

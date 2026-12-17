@@ -64,6 +64,15 @@ pub struct Args {
     #[clap(long, value_name = "DIR")]
     pub import_blocks_from_directory: Option<PathBuf>,
 
+    /// The file holding the last block of the imported chain, with its proof:
+    /// `tip.bin`, from the database directory of the node that stored the blocks.
+    ///
+    /// Its proof attests to the validity of all blocks before it. So the
+    /// imported chain is fully validated even if its blocks were stored without
+    /// their proofs. The import fails if the tip is not valid.
+    #[clap(long, value_name = "FILE", requires = "import_blocks_from_directory")]
+    pub import_tip_file: Option<PathBuf>,
+
     /// The number of blocks between each database flush during block-importing.
     ///
     /// A value of 0 disables automatic flushing during block-importing.
@@ -77,6 +86,14 @@ pub struct Args {
     /// Set this to disable block validation for a faster block-import.
     #[clap(long)]
     pub disable_validation_in_block_import: bool,
+
+    /// Store all new blocks with their proofs.
+    ///
+    /// Without this flag, only the proof of the tip is stored. Historical
+    /// blocks are only stored as block kernels. Only blocks stored with their
+    /// proofs can be served to peers of version v0.21 or older.
+    #[clap(long)]
+    pub store_block_proofs: bool,
 
     /// Execute command when the best block changes (%s in cmd is replaced by
     /// block hash).

@@ -48,7 +48,14 @@ pub(super) mod tests {
         let data_dir: DataDirectory = unit_test_data_directory(cli.network).unwrap();
 
         let genesis_block = Block::genesis(cli.network);
-        ArchivalState::new(data_dir, genesis_block, cli.utxo_index, cli.network).await
+        ArchivalState::new(
+            data_dir,
+            genesis_block,
+            cli.utxo_index,
+            cli.store_block_proofs,
+            cli.network,
+        )
+        .await
     }
 
     #[traced_test]

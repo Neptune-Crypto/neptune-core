@@ -216,6 +216,11 @@ impl DataDirectory {
         self.database_dir_path().join("mutator_set_snapshot")
     }
 
+    /// Where the tip is kept along with its proof.
+    pub fn tip_file_path(&self) -> PathBuf {
+        self.database_dir_path().join("tip.bin")
+    }
+
     /// Where a mutator set received from a peer is kept until it is
     /// validated and adopted.
     pub fn mutator_set_import_dir_path(&self) -> PathBuf {

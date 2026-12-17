@@ -54,6 +54,7 @@ async fn print_block_claims(min_height: u64, max_height: u64, network: Option<Ne
         data_directory.clone(),
         genesis.clone(),
         cli_args.utxo_index,
+        cli_args.store_block_proofs,
         cli_args.network,
     )
     .await;

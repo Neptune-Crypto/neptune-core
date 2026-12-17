@@ -241,7 +241,7 @@ impl From<&Block> for HeaderToBlockHashWitness {
         Self {
             body_leaf: Tip5::hash_varlen(&value.body().mast_hash().encode()),
             appendix_leaf: Tip5::hash_varlen(&value.appendix().encode()),
-            proof_leaf: Tip5::hash_varlen(&value.proof.encode()),
+            proof_leaf: value.proof.hash(),
         }
     }
 }

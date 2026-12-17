@@ -73,6 +73,9 @@ impl TryFrom<&Block> for TransferBlock {
             BlockProof::Invalid => {
                 bail!("Invalid blocks cannot be transferred");
             }
+            BlockProof::OnlyHash(_) => {
+                bail!("Blocks without their proof cannot be transferred");
+            }
         };
         Ok(Self {
             header: block.kernel.header,
@@ -116,6 +119,14 @@ mod tests {
             .mutator_set_accumulator_mut()
             .swbf_inactive = one_leaf_no_peaks;
         assert!(Block::try_from(bad_swbf_inactive).is_err());
+    }
+
+    #[test]
+    fn block_without_its_proof_cannot_be_transferred() {
+        let network = Network::Main;
+        let mut block = invalid_empty_block(&Block::genesis(network), network);
+        block.set_proof(BlockProof::OnlyHash(block.proof.hash()));
+        assert!(TransferBlock::try_from(block).is_err());
     }
 
     #[test]

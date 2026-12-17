@@ -258,7 +258,7 @@ async fn can_restore_from_real_mainnet_data_with_reorganizations() {
 
     let validate_blocks = true;
     state
-        .import_blocks_from_directory(&test_data_dir, 0, validate_blocks)
+        .import_blocks_from_directory(&test_data_dir, 0, validate_blocks, None)
         .await
         .unwrap();
     let restored_block_height = state.chain.tip().header().height;

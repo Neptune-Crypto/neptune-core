@@ -13,6 +13,7 @@ use itertools::Itertools;
 use memmap2::MmapOptions;
 use neptune_archival_mutator_set::rusty_archival_mutator_set::RustyArchivalMutatorSet;
 use neptune_consensus::block::Block;
+use neptune_consensus::block::BlockProof;
 use neptune_consensus::block::INITIAL_BLOCK_SUBSIDY;
 use neptune_consensus::block::PREMINE_MAX_SIZE;
 use neptune_consensus::block::block_header::BlockHeader;
@@ -112,6 +113,10 @@ pub struct ArchivalState {
     /// the CLI flag `--utxo-index`, which implies that this value is Some(T).
     /// If the node is not started with this flag, this value is `None`.
     pub utxo_index: Option<RustyUtxoIndex>,
+
+    /// Whether new blocks are stored with their proofs, instead of only with
+    /// the proofs' hashes.
+    store_block_proofs: bool,
 
     /// The network that this node is on. Used to simplify method interfaces.
     network: Network,
@@ -517,6 +522,7 @@ impl ArchivalState {
         data_dir: DataDirectory,
         genesis_block: Block,
         utxo_index: bool,
+        store_block_proofs: bool,
         network: Network,
     ) -> Self {
         let mut archival_mutator_set = ArchivalState::initialize_mutator_set(&data_dir)
@@ -598,6 +604,7 @@ impl ArchivalState {
             archival_block_mmr,
             network,
             utxo_index,
+            store_block_proofs,
         }
     }
 
@@ -646,9 +653,20 @@ impl ArchivalState {
             .map(|x| x.as_last_file_record())
             .unwrap_or_default();
 
+        let block_hash_witness = HeaderToBlockHashWitness::from(new_block);
+
         // Open the file that was last used for storing a block
         let mut block_file_path = self.data_dir.block_file_path(last_rec.last_file);
-        let serialized_block: Vec<u8> = bincode::serialize(new_block)?;
+        let serialized_block: Vec<u8> = if self.store_block_proofs {
+            bincode::serialize(new_block)?
+        } else {
+            // Write the block with the hash in place of its proof, without cloning
+            // the block. A pair serializes like a `Block`.
+            bincode::serialize(&(
+                &new_block.kernel,
+                BlockProof::OnlyHash(block_hash_witness.proof_leaf()),
+            ))?
+        };
         let serialized_block_size: u64 = serialized_block.len() as u64;
 
         let mut block_file = DataDirectory::open_ensure_parent_dir_exists(&block_file_path).await?;
@@ -750,7 +768,7 @@ impl ArchivalState {
                 .num_leafs()
                 - num_additions,
             num_additions,
-            block_hash_witness: HeaderToBlockHashWitness::from(new_block),
+            block_hash_witness,
         }));
 
         block_index_entries.push((file_record_key, BlockIndexValue::File(file_record_value)));
@@ -816,6 +834,9 @@ impl ArchivalState {
         self.write_block_not_tip(block).await?;
         self.update_mutator_set(block).await?;
 
+        // Store the tip's proof before the database refers to the tip.
+        self.write_tip_file(block).await?;
+
         // Only mark as tip once the mutator set update passed.
         let mut mark_tip = WriteBatchAsync::new();
         mark_tip.op_write(
@@ -857,6 +878,39 @@ impl ArchivalState {
     /// database entries and block stored on disk are considered valid.
     pub async fn write_block_not_tip(&mut self, block: &Block) -> Result<()> {
         self.write_block_internal(block, false).await
+    }
+
+    /// Store the tip, with its proof if that is known, in place of the tip that
+    /// was stored there before.
+    async fn write_tip_file(&self, tip: &Block) -> Result<()> {
+        // Make the new tip visible only when it is completely written.
+        let path = self.data_dir.tip_file_path();
+        let partial = path.with_extension("partial");
+        let mut file = tokio::fs::File::create(&partial).await?;
+        file.write_all(&bincode::serialize(tip)?).await?;
+        file.sync_all().await?;
+        tokio::fs::rename(&partial, &path).await?;
+
+        Ok(())
+    }
+
+    /// The tip that was last stored by [`Self::write_tip_file`]. `None` if there is none, if
+    /// it does not decode, or if the block index does not know the block.
+    async fn read_tip_file(&self) -> Result<Option<Block>> {
+        let bytes = match tokio::fs::read(self.data_dir.tip_file_path()).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let tip: Block = match bincode::deserialize(&bytes) {
+            Ok(tip) => tip,
+            Err(error) => {
+                warn!("Tip file does not decode: {error}");
+                return Ok(None);
+            }
+        };
+
+        Ok(self.block_is_stored(tip.hash()).await.then_some(tip))
     }
 
     /// Sets a block as tip for the archival block MMR.
@@ -1014,6 +1068,8 @@ impl ArchivalState {
         }
     }
 
+    /// Read the block that the block record points to, without its proof if that
+    /// is not stored.
     pub(crate) async fn get_block_from_block_record(
         &self,
         block_record: BlockRecord,
@@ -1084,6 +1140,11 @@ impl ArchivalState {
     /// Return the latest block that was stored to disk. If no block has been stored to disk, i.e.
     /// if tip is genesis, then `None` is returned
     pub(crate) async fn get_tip_from_disk(&self) -> Result<Option<Block>> {
+        // After a crash, the tip file can be one block ahead of the database.
+        if let Some(tip) = self.read_tip_file().await? {
+            return Ok(Some(tip));
+        }
+
         let tip_block_record = self.tip_block_record().await;
         let Some(tip_block_record) = tip_block_record else {
             return Ok(None);
@@ -1634,13 +1695,39 @@ impl ArchivalState {
             .map(|x| x.as_block_record())
     }
 
-    /// Return the block as identified by its digest.
+    /// Return the block as identified by its digest, with its proof.
+    ///
+    /// Return:
+    ///  - `Ok(Some(block))` in case of success.
+    ///  - `Ok(None)` if the block does not live in archival state, or if its
+    ///    proof is not stored.
+    ///  - `Err(_)` if there was a problem reading from archival state.
+    pub async fn get_block_with_proof(&self, block_digest: Digest) -> Result<Option<Block>> {
+        let block = self.get_block_maybe_without_proof(block_digest).await?;
+        let lacks_proof = block.as_ref().is_some_and(|block| !block.has_proof());
+        if !lacks_proof {
+            return Ok(block);
+        }
+
+        if block_digest != self.tip_digest().await {
+            return Ok(None);
+        }
+
+        let tip = self.read_tip_file().await?;
+        Ok(tip.filter(|tip| tip.has_proof() && tip.hash() == block_digest))
+    }
+
+    /// Return the block as identified by its digest, without its proof if that
+    /// is not stored in the block files.
     ///
     /// Return:
     ///  - `Ok(Some(block))` in case of success.
     ///  - `Ok(None)` if the block does not live in archival state.
     ///  - `Err(_)` if there was a problem reading from archival state.
-    pub async fn get_block(&self, block_digest: Digest) -> Result<Option<Block>> {
+    pub async fn get_block_maybe_without_proof(
+        &self,
+        block_digest: Digest,
+    ) -> Result<Option<Block>> {
         let maybe_record = self.get_block_record(block_digest).await;
         let Some(record) = maybe_record else {
             let maybe_genesis_block =
@@ -1702,8 +1789,9 @@ impl ArchivalState {
         Ok(Some((kernel, Some(record.block_hash_witness.proof_leaf()))))
     }
 
-    /// Return the canonical block with the given height. None if no height of
-    /// this block is known yet.
+    /// Return the canonical block with the given height, without its proof if
+    /// that is not stored in the block files. None if no height of this block is
+    /// known yet.
     pub async fn canonical_block_by_height(&self, block_height: BlockHeight) -> Option<Block> {
         let block_hash = self
             .archival_block_mmr
@@ -1711,7 +1799,7 @@ impl ArchivalState {
             .try_get_leaf(block_height.value())
             .await?;
         Some(
-            self.get_block(block_hash)
+            self.get_block_maybe_without_proof(block_hash)
                 .await
                 .expect("Block loading must work")
                 .expect("Canonical block with in-range height must exist"),
@@ -2624,7 +2712,7 @@ impl ArchivalState {
         }
 
         let parent = self
-            .get_block(tip_header.prev_block_digest)
+            .get_block_maybe_without_proof(tip_header.prev_block_digest)
             .await
             .expect("Fetching indicated block must succeed");
 
@@ -2658,7 +2746,7 @@ impl ArchivalState {
 
         if expected_tip_digest
             != self
-                .get_block(expected_tip_digest)
+                .get_block_maybe_without_proof(expected_tip_digest)
                 .await
                 .unwrap()
                 .unwrap()
@@ -2719,11 +2807,13 @@ mod tests {
     use anyhow::Result;
     use macro_rules_attr::apply;
     use neptune_consensus::block::Block;
+    use neptune_consensus::block::BlockProof;
     use neptune_consensus::block::block_header::BlockHeaderWithBlockHashWitness;
     use neptune_consensus::block::test_helpers::invalid_empty_block;
     use neptune_consensus::block::test_helpers::invalid_empty_block_with_announcements;
     use neptune_consensus::block::test_helpers::invalid_empty_block_with_proof_size;
     use neptune_consensus::block::test_helpers::invalid_empty_blocks;
+    use neptune_consensus::block::test_helpers::invalid_empty_blocks_with_proof_size;
     use neptune_consensus::block::validity::knows_mutator_set::KnowsMutatorSet;
     use neptune_consensus::consensus_rule_set::ConsensusRuleSet;
     use neptune_consensus::proof_abstractions::SecretWitness;
@@ -2763,6 +2853,7 @@ mod tests {
         /// Write a block to database and to disk, and set it as tip, with no
         /// other part of the archival state updated.
         async fn write_block_as_tip(&mut self, new_block: &Block) -> Result<()> {
+            self.write_tip_file(new_block).await?;
             self.write_block_internal(new_block, true).await
         }
     }
@@ -2781,7 +2872,7 @@ mod tests {
     /// Build an `ArchivalState` on a throwaway data directory.
     async fn make_test_archival_state(network: Network, utxo_index: bool) -> ArchivalState {
         let data_dir = unit_test_data_directory(network).unwrap();
-        ArchivalState::new(data_dir, Block::genesis(network), utxo_index, network).await
+        ArchivalState::new(data_dir, Block::genesis(network), utxo_index, true, network).await
     }
 
     #[apply(shared_tokio_runtime)]
@@ -3149,6 +3240,124 @@ mod tests {
                 kernel.mutator_set_accumulator_after(block_hash).unwrap()
             );
         }
+    }
+
+    /// An archival state that does not store proofs, with three blocks, the last
+    /// of which is the tip.
+    async fn archive_without_proofs() -> (ArchivalState, [Block; 3]) {
+        let network = Network::Main;
+        let mut archive = make_test_archival_state(network, false).await;
+        archive.store_block_proofs = false;
+        let genesis = Block::genesis(network);
+        let blocks: [Block; 3] = invalid_empty_blocks_with_proof_size(&genesis, 3, network, 1000)
+            .try_into()
+            .unwrap();
+        for block in &blocks {
+            archive.set_new_tip(block).await.unwrap();
+        }
+
+        (archive, blocks)
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn file_with_blocks_stored_with_and_without_proofs_can_be_read() {
+        let network = Network::Main;
+        let mut archive = make_test_archival_state(network, false).await;
+        let genesis = Block::genesis(network);
+        let blocks = invalid_empty_blocks_with_proof_size(&genesis, 4, network, 1000);
+        for (i, block) in blocks.iter().enumerate() {
+            archive.store_block_proofs = i.is_multiple_of(2);
+            archive.set_new_tip(block).await.unwrap();
+        }
+
+        let path = archive.data_dir.block_file_path(0);
+        let read = ArchivalState::blocks_from_file_without_record(&path)
+            .await
+            .unwrap();
+        assert_eq!(blocks.len(), read.len());
+        for (i, (block, read)) in blocks.iter().zip(read).enumerate() {
+            assert_eq!(block.hash(), read.hash());
+            assert_eq!(block.kernel, read.kernel);
+            if i.is_multiple_of(2) {
+                assert_eq!(block.proof, read.proof);
+            } else {
+                assert_eq!(BlockProof::OnlyHash(Tip5::hash(&block.proof)), read.proof);
+            }
+        }
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn only_the_tip_has_a_proof_if_proofs_are_not_stored() {
+        let (archive, blocks) = archive_without_proofs().await;
+        let [block_1, block_2, tip] = &blocks;
+
+        for block in [block_1, block_2] {
+            let hash = block.hash();
+            assert_eq!(None, archive.get_block_with_proof(hash).await.unwrap());
+
+            let stored = archive.get_block_maybe_without_proof(hash).await;
+            let stored = stored.unwrap().unwrap();
+            assert!(!stored.has_proof());
+            assert_eq!(hash, stored.hash());
+            assert_eq!(block.kernel, stored.kernel);
+        }
+
+        let served_tip = archive
+            .get_block_with_proof(tip.hash())
+            .await
+            .unwrap()
+            .unwrap();
+        for served_tip in [served_tip, archive.get_tip().await] {
+            assert_eq!(tip.kernel, served_tip.kernel);
+            assert_eq!(tip.proof, served_tip.proof);
+        }
+        archive.assert_consistent(tip).await;
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn tip_keeps_its_proof_if_the_node_crashes_while_setting_it() {
+        let (mut archive, blocks) = archive_without_proofs().await;
+        let tip = invalid_empty_block_with_proof_size(&blocks[2], Network::Main, 1000);
+
+        // Crash right before the database refers to the new tip.
+        archive.write_block_not_tip(&tip).await.unwrap();
+        archive.update_mutator_set(&tip).await.unwrap();
+        archive.write_tip_file(&tip).await.unwrap();
+        assert_eq!(blocks[2].hash(), archive.tip_digest().await);
+
+        archive.recover().await.unwrap();
+        assert_eq!(tip.proof, archive.get_tip().await.proof);
+        archive.assert_consistent(&tip).await;
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn tip_set_back_to_a_block_without_proof_stays_the_tip() {
+        let (mut archive, blocks) = archive_without_proofs().await;
+        let hash = blocks[0].hash();
+        let block = archive.get_block_maybe_without_proof(hash).await;
+        let block = block.unwrap().unwrap();
+        archive.set_new_tip(&block).await.unwrap();
+
+        for _ in 0..2 {
+            let tip = archive.get_tip().await;
+            assert_eq!(hash, tip.hash());
+            assert!(!tip.has_proof());
+            assert_eq!(None, archive.get_block_with_proof(hash).await.unwrap());
+            archive.assert_consistent(&tip).await;
+
+            archive.recover().await.unwrap();
+        }
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn unreadable_tip_file_costs_only_the_proof() {
+        let (archive, blocks) = archive_without_proofs().await;
+        let path = archive.data_dir.tip_file_path();
+        std::fs::write(&path, [1, 2, 3]).unwrap();
+        assert_eq!(blocks[2].hash(), archive.get_tip().await.hash());
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(blocks[2].hash(), archive.get_tip().await.hash());
     }
 
     #[traced_test]
@@ -3622,7 +3831,7 @@ mod tests {
         let (block_1, _) = make_mock_block(&b, None, some_key, rng.random(), network);
         archival_state0.set_new_tip(&block_1).await.unwrap();
         let _c = archival_state0
-            .get_block(block_1.hash())
+            .get_block_with_proof(block_1.hash())
             .await
             .unwrap()
             .unwrap();
@@ -3637,7 +3846,7 @@ mod tests {
         let network = Network::Main;
         let data_dir = unit_test_data_directory(network).unwrap();
         let mut archival_state =
-            ArchivalState::new(data_dir, Block::genesis(network), false, network).await;
+            ArchivalState::new(data_dir, Block::genesis(network), false, true, network).await;
 
         let own_wallet = WalletEntropy::new_random();
         let own_key = own_wallet.nth_generation_spending_key_for_tests(0);
@@ -3785,7 +3994,7 @@ mod tests {
         // Lookup a block in an empty database, expect None to be returned
         assert!(
             archival_state
-                .get_block(mock_block_1.hash())
+                .get_block_with_proof(mock_block_1.hash())
                 .await?
                 .is_none(),
             "Must return none when not stored to DB"
@@ -3795,7 +4004,7 @@ mod tests {
         assert_eq!(
             mock_block_1,
             archival_state
-                .get_block(mock_block_1.hash())
+                .get_block_with_proof(mock_block_1.hash())
                 .await?
                 .unwrap(),
             "Returned block must match the one inserted"
@@ -3806,7 +4015,7 @@ mod tests {
             make_mock_block(&mock_block_1.clone(), None, own_key, rng.random(), network);
         archival_state.set_new_tip(&mock_block_2).await?;
         let fetched2 = archival_state
-            .get_block(mock_block_2.hash())
+            .get_block_with_proof(mock_block_2.hash())
             .await?
             .unwrap();
         assert_eq!(
@@ -3814,7 +4023,7 @@ mod tests {
             "Returned block must match the one inserted"
         );
         let fetched1 = archival_state
-            .get_block(mock_block_1.hash())
+            .get_block_with_proof(mock_block_1.hash())
             .await?
             .unwrap();
         assert_eq!(
@@ -3835,7 +4044,10 @@ mod tests {
         for block in blocks {
             assert_eq!(
                 block,
-                archival_state.get_block(block.hash()).await?.unwrap()
+                archival_state
+                    .get_block_with_proof(block.hash())
+                    .await?
+                    .unwrap()
             );
         }
 
