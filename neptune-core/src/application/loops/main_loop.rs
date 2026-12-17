@@ -2267,6 +2267,10 @@ impl MainLoopHandler {
                 self.main_to_miner_tx.send(MainToMiner::StopSyncing);
                 self.main_to_miner_tx.send(MainToMiner::NewBlock);
 
+                // A block that arrived after the sync loop ended was dropped.
+                // Ask peers for their tips, to learn about it again.
+                self.main_to_peer_broadcast(MainToPeerTask::RequestBlockNotification);
+
                 // Show finished where RPC server will look.
                 self.global_state_lock
                     .lock_guard_mut()
@@ -3351,6 +3355,26 @@ mod tests {
                 assert_eq!(is_missing, lacks_proof.unwrap());
             }
             assert_eq!(tip_hash, state.chain.tip_hash());
+        }
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn peers_are_asked_for_their_tips_when_syncing_ends() {
+        let network = Network::Main;
+        let cli = cli_args::Args::default_with_network(network);
+        let mut setup = setup(1, 0, cli).await;
+        for message in [SyncToMain::Finished(1u64.into()), SyncToMain::Error] {
+            let genesis = Block::genesis(network);
+            let sync_loop = SyncLoopHandle::new(genesis, 1u64.into(), network, false, None).await;
+            let sync_loop = setup
+                .main_loop_handler
+                .handle_sync_loop_message(message, sync_loop)
+                .await;
+            assert!(sync_loop.is_none());
+            assert!(matches!(
+                setup.main_to_peer_rx.try_recv(),
+                Ok(MainToPeerTask::RequestBlockNotification)
+            ));
         }
     }
 
