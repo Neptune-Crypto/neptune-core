@@ -129,6 +129,7 @@ mod tests {
         cli_args.tcp_port = port_offset + 4;
         cli_args.rpc_modules = activated_namespaces.into_iter().collect();
         cli_args.unsafe_rpc = unsafe_rpc;
+        cli_args.store_block_proofs = true;
         let tmp_root: PathBuf = env::temp_dir()
             .join("neptune-unit-tests")
             .join(Path::new(&Alphanumeric.sample_string(&mut rand::rng(), 16)));

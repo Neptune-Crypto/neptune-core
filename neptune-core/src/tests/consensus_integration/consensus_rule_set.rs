@@ -543,6 +543,7 @@ async fn lustration_counter_errors() {
         block.set_proof(BlockProof::SingleProof(NeptuneProof::valid_mock()));
         block.set_lustration_status(parent.header().pow.lustration_status().unwrap());
 
+        ConsensusRuleSet::override_epsilon_activation_parent_hash(parent.hash());
         let now = block.header().timestamp;
         assert_eq!(
             expected_error,
