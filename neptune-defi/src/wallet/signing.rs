@@ -270,9 +270,14 @@ impl MlDsaKey {
 #[cfg(test)]
 mod tests {
     use fips204::traits::Verifier;
+    use neptune_consensus::proof_abstractions::SecretWitness;
     use neptune_consensus::transaction::primitive_witness::PrimitiveWitness;
     use neptune_consensus::transaction::transaction_kernel::TransactionKernel;
     use neptune_consensus::transaction::utxo::Utxo;
+    use neptune_consensus::transaction::validity::collect_lock_scripts::CollectLockScriptsWitness;
+    use neptune_consensus::transaction::validity::collect_type_scripts::CollectTypeScriptsWitness;
+    use neptune_consensus::transaction::validity::kernel_to_outputs::KernelToOutputsWitness;
+    use neptune_consensus::transaction::validity::removal_records_integrity::RemovalRecordsIntegrityWitness;
     use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
     use neptune_mutator_set::commit;
     use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
@@ -287,6 +292,9 @@ mod tests {
     use neptune_wallet::utxo_notification::UtxoNotificationPayload;
     use proptest::prop_assert;
     use proptest::prop_assume;
+    use proptest::strategy::Strategy;
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::TestRunner;
     use proptest_arbitrary_interop::arb;
     use serde::Deserialize;
     use sha2::Digest as _;
@@ -295,6 +303,7 @@ mod tests {
     use test_strategy::proptest;
 
     use super::*;
+    use crate::wallet::build::MAX_NPT_INPUTS;
     use crate::wallet::keys::SeedManager;
 
     /// A few of NIST's ACVP vectors for ML-DSA-44, with the expected keys and
@@ -569,5 +578,112 @@ mod tests {
             println!("{table}: {}", aet.height_of_table(table));
         }
         println!("padded height: {}", aet.padded_height());
+    }
+
+    /// Prove that `program` halts on `claim`'s input as `neptune-prover` does,
+    /// and print the padded height, the wall time of executing and proving, and
+    /// the process's peak memory during it.
+    ///
+    /// The peak is read from `/proc`, so it is known only on Linux. It counts
+    /// memory that the process keeps from earlier proofs, so it is an upper
+    /// bound.
+    fn measure_proof(name: &str, program: Program, claim: &Claim, nondeterminism: NonDeterminism) {
+        // Writing 5 resets the peak, `VmHWM`, to the memory now in use.
+        let _ = std::fs::write("/proc/self/clear_refs", "5");
+        let start = std::time::Instant::now();
+        let (aet, _) = VM::trace_execution(program, (&claim.input).into(), nondeterminism).unwrap();
+        let proof = Stark::default().prove(claim, &aet).unwrap();
+        let elapsed = start.elapsed();
+
+        let peak = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                let line = status.lines().find(|line| line.starts_with("VmHWM"))?;
+                line.split_whitespace().nth(1)?.parse::<f64>().ok()
+            })
+            .map_or("unknown".to_string(), |kib| {
+                format!("{:.1} GiB", kib / f64::from(1 << 20))
+            });
+        println!(
+            "{name}: 2^{}, {:.1} s, peak {peak}",
+            aet.padded_height().ilog2(),
+            elapsed.as_secs_f64(),
+        );
+        assert!(Stark::default().verify(claim, &proof).is_ok());
+    }
+
+    /// The proving cost of the proofs of a proof collection besides its lock
+    /// scripts', at 1 input and at the most inputs the wallet takes, and of the
+    /// ML-DSA-44 lock script beside a hash lock's. The transaction is a
+    /// generated one, whose only type script is `NativeCurrency`.
+    ///
+    /// A proof collection holds one lock script proof per input, proven one
+    /// after another, and the lock script's cost does not depend on the
+    /// transaction, so one is measured, three times. Run in release mode, with
+    /// `--ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not an assertion"]
+    fn proving_cost() {
+        let mut runner = TestRunner::deterministic();
+        for num_inputs in [1, MAX_NPT_INPUTS] {
+            println!("--- {num_inputs} inputs, 2 outputs, 2 announcements");
+            let witness = PrimitiveWitness::arbitrary_with_size_numbers(Some(num_inputs), 2, 2)
+                .new_tree(&mut runner)
+                .unwrap()
+                .current();
+            let measure = |name: &str, part: &dyn SecretWitness| {
+                measure_proof(name, part.program(), &part.claim(), part.nondeterminism());
+            };
+            measure(
+                "removal records integrity",
+                &RemovalRecordsIntegrityWitness::from(&witness),
+            );
+            measure(
+                "collect lock scripts",
+                &CollectLockScriptsWitness::from(&witness),
+            );
+            measure("kernel to outputs", &KernelToOutputsWitness::from(&witness));
+            measure(
+                "collect type scripts",
+                &CollectTypeScriptsWitness::from(&witness),
+            );
+            let input = [
+                witness.kernel.mast_hash(),
+                Tip5::hash(&witness.input_utxos),
+                Tip5::hash(&witness.output_utxos),
+            ]
+            .into_iter()
+            .flat_map(|digest| digest.reversed().values())
+            .collect::<Vec<_>>();
+            for script in &witness.type_scripts_and_witnesses {
+                let claim = Claim::new(script.program.hash()).with_input(input.clone());
+                measure_proof(
+                    "type script",
+                    script.program.clone(),
+                    &claim,
+                    script.nondeterminism(),
+                );
+            }
+        }
+
+        println!("--- one lock script");
+        let kernel_mast_hash: Digest = rand::random();
+        let key = SigningKey::from_seed(&rand::random());
+        let ml_dsa = key
+            .public_key()
+            .lock_script()
+            .unlock(&key.public_key(), &key.sign(kernel_mast_hash))
+            .unwrap();
+        let hash_lock = LockScriptAndWitness::standard_hash_lock_from_preimage(rand::random());
+        for (name, lock) in [
+            ("hash lock", &hash_lock),
+            ("ML-DSA-44 lock", &ml_dsa),
+            ("ML-DSA-44 lock", &ml_dsa),
+            ("ML-DSA-44 lock", &ml_dsa),
+        ] {
+            let claim = Claim::new(lock.program.hash())
+                .with_input(kernel_mast_hash.reversed().values().to_vec());
+            measure_proof(name, lock.program.clone(), &claim, lock.nondeterminism());
+        }
     }
 }

@@ -699,6 +699,34 @@ prover and submits it with `wallet_submitTransaction`. Making one takes a
 fraction of the memory and time of raising. The
 wallet never sends a primitive witness: it reveals the transaction's secrets.
 
+Measured on 2026-12-17, each proof on its own, by executing the program and
+calling `Stark::prove` as `neptune-prover` does:
+
+| Proof | Padded height | Time | Peak memory |
+|---|---|---|---|
+| Removal records integrity, 1 input | 2^16 | 3.7 s | 0.9 GiB |
+| Removal records integrity, 10 inputs | 2^19 | 38.2 s | 6.5 GiB |
+| The other three and `NativeCurrency`, 1 input | at most 2^14 | 2.1 s in all | 0.9 GiB |
+| The other three and `NativeCurrency`, 10 inputs | at most 2^14 | 2.5 s in all | not above the 6.5 GiB before them |
+| Hash lock, per input | 2^8 | 0.1 s | not above the 6.5 GiB before it |
+| ML-DSA-44 lock script, per input | 2^20 | 81.0 to 83.3 s, mean 81.9 s | 12.5 GiB |
+
+The machine is an Intel Core i9-12900K with 123 GiB of memory, the build is a
+release build with Triton VM 9.1.0, and the run had `RAYON_NUM_THREADS=10` and
+`TVM_LDE_TRACE=no_cache`. The proofs ran in one process, which keeps memory
+between them, so a peak is an upper bound on the proof's own. The transaction
+was a generated one with 2 outputs and 2 announcements, without the `TimeLock`
+type script, whose proof is not measured. The ignored test `proving_cost` in
+`wallet/signing.rs` repeats the measurement.
+
+The proofs of a collection are made one after another, so their times add up and
+the peak is the largest one's. A collection whose inputs are under the ML-DSA-44
+lock script takes about 88 s for 1 input and 14 minutes 20 s for 10, against
+about 6 s and 42 s under hash locks. Of the 1 hour and 55 minutes for proving,
+raising and relaying (§5.1), 10 such inputs leave about 1 hour and 40 minutes,
+so the input cap is the same for both kinds of account. A machine 8 times
+slower could not prove 10 such inputs in time.
+
 Everything after submission is `neptune-core`'s.
 
 - **Upgrading.** `neptune-core` admits the transaction to its mempool at
@@ -906,8 +934,9 @@ Each phase ends with its tests passing and is committed separately.
 
 - Whether importing `incoming_randomness.dat` is enough, or whether the wallet
   should read `neptune-core`'s wallet database for UTXOs notified off-chain.
-- What the ML-DSA-44 lock script (§2.2) does to a proof collection's proving
-  time and memory. It is 971,574 cycles at padded height 2^20.
+- What raising a proof collection costs when its lock scripts are ML-DSA-44
+  ones (§2.2), whose proofs have padded height 2^20. Only the proof collection
+  itself is measured (§5.2).
 - The interface between the wallet and a hardware wallet: how the hardware
   wallet hands over the viewing node, public keys and hash-lock images, signs a
   kernel MAST hash and reveals a hash-lock secret, over which transport, and
