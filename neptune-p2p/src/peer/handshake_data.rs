@@ -74,7 +74,7 @@ impl VersionString {
     /// Whether a peer of this version understands
     /// [`PeerMessage::BlockKernelRequestByHash`](super::PeerMessage::BlockKernelRequestByHash)
     /// and
-    /// [`PeerMessage::BlockKernelRequestBatch`](super::PeerMessage::BlockKernelRequestBatch).
+    /// [`PeerMessage::ValidatedBlockKernelRequestByHeight`](super::PeerMessage::ValidatedBlockKernelRequestByHeight).
     /// True for every version above 0.21.0.
     pub fn answers_block_kernel_requests(self) -> bool {
         semver::Version::parse(&self).is_ok_and(|version| version > semver::Version::new(0, 21, 0))

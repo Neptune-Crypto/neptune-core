@@ -614,15 +614,15 @@ pub enum PeerMessage {
     /// Response to [`PeerMessage::BlockKernelRequestByHash`].
     BlockKernel(Box<TransferBlockKernel>),
 
-    /// Like [`PeerMessage::BlockRequestBatch`], for blocks without their
-    /// proofs. Only peers with a version exceeding 0.21.0 understand this
+    /// Like [`PeerMessage::ValidatedBlockRequestByHeight`], for a block without
+    /// its proof. Only peers with a version exceeding 0.21.0 understand this
     /// message.
-    BlockKernelRequestBatch(BlockRequestBatch),
+    ValidatedBlockKernelRequestByHeight(ValidatedBlockRequestByHeight),
 
-    /// Response to [`PeerMessage::BlockKernelRequestBatch`]: blocks without
-    /// their proofs, each with an MMR authentication path relative to the
-    /// request's anchor.
-    BlockKernelResponseBatch(Vec<(TransferBlockKernel, MmrMembershipProof)>),
+    /// Response to [`PeerMessage::ValidatedBlockKernelRequestByHeight`]: the
+    /// block without its proof, together with an MMR authentication path
+    /// relative to the request's anchor.
+    ValidatedBlockKernel(Box<(TransferBlockKernel, MmrMembershipProof)>),
     // New variants must be added here at the bottom to be backwards compatible.
 }
 
@@ -651,6 +651,7 @@ impl PeerMessageKind {
             | Self::BlockRequestByHeight
             | Self::BlockRequestByHash
             | Self::BlockKernelRequestByHash
+            | Self::ValidatedBlockKernelRequestByHeight
             | Self::UnableToSatisfyBatchRequest
             | Self::SyncChallenge
             | Self::BlockProposalNotification
@@ -667,19 +668,17 @@ impl PeerMessageKind {
             | Self::BlockNotificationWithPowWitness
             | Self::TipWithParentAccumulatorRequest
             | Self::ArchivalMutatorSetRequest => 64 * KIB,
-            Self::BlockRequestBatch
-            | Self::BlockKernelRequestBatch
-            | Self::PeerListResponse
-            | Self::SyncCoverage => 2 * MIB,
+            Self::BlockRequestBatch | Self::PeerListResponse | Self::SyncCoverage => 2 * MIB,
             Self::Block
             | Self::BlockKernel
+            | Self::ValidatedBlockKernel
             | Self::BlockProposal
             | Self::ValidatedBlock
             | Self::TipWithParentAccumulator => 20 * MIB,
             Self::LinkTx => 64 * MIB,
             Self::ArchivalMutatorSet => 65 * MIB,
             Self::Transaction | Self::SyncChallengeResponse => 270 * MIB,
-            Self::BlockResponseBatch | Self::BlockKernelResponseBatch => return None,
+            Self::BlockResponseBatch => return None,
         };
 
         Some(limit)
@@ -706,8 +705,10 @@ impl PeerMessage {
             PeerMessage::BlockResponseBatch(_) => "block resp batch",
             PeerMessage::BlockKernelRequestByHash(_) => "block kernel req by hash",
             PeerMessage::BlockKernel(_) => "block kernel",
-            PeerMessage::BlockKernelRequestBatch(_) => "block kernel req batch",
-            PeerMessage::BlockKernelResponseBatch(_) => "block kernel resp batch",
+            PeerMessage::ValidatedBlockKernelRequestByHeight(_) => {
+                "validated block kernel req by height"
+            }
+            PeerMessage::ValidatedBlockKernel(_) => "validated block kernel",
             PeerMessage::Transaction(_) => "send",
             PeerMessage::TransactionNotification(_) => "transaction notification",
             PeerMessage::TransactionRequest(_) => "transaction request",
@@ -749,8 +750,8 @@ impl PeerMessage {
             PeerMessage::BlockResponseBatch(_) => true,
             PeerMessage::BlockKernelRequestByHash(_) => false,
             PeerMessage::BlockKernel(_) => false,
-            PeerMessage::BlockKernelRequestBatch(_) => false,
-            PeerMessage::BlockKernelResponseBatch(_) => true,
+            PeerMessage::ValidatedBlockKernelRequestByHeight(_) => false,
+            PeerMessage::ValidatedBlockKernel(_) => true,
             PeerMessage::Transaction(_) => false,
             PeerMessage::TransactionNotification(_) => false,
             PeerMessage::TransactionRequest(_) => false,
@@ -792,8 +793,8 @@ impl PeerMessage {
             PeerMessage::BlockResponseBatch(_) => false,
             PeerMessage::BlockKernelRequestByHash(_) => false,
             PeerMessage::BlockKernel(_) => false,
-            PeerMessage::BlockKernelRequestBatch(_) => false,
-            PeerMessage::BlockKernelResponseBatch(_) => false,
+            PeerMessage::ValidatedBlockKernelRequestByHeight(_) => false,
+            PeerMessage::ValidatedBlockKernel(_) => false,
             PeerMessage::Transaction(_) => true,
             PeerMessage::TransactionNotification(_) => false,
             PeerMessage::TransactionRequest(_) => false,
@@ -836,8 +837,8 @@ impl PeerMessage {
             PeerMessage::BlockResponseBatch(_) => true,
             PeerMessage::BlockKernelRequestByHash(_) => true,
             PeerMessage::BlockKernel(_) => true,
-            PeerMessage::BlockKernelRequestBatch(_) => true,
-            PeerMessage::BlockKernelResponseBatch(_) => true,
+            PeerMessage::ValidatedBlockKernelRequestByHeight(_) => true,
+            PeerMessage::ValidatedBlockKernel(_) => true,
             PeerMessage::UnableToSatisfyBatchRequest => true,
             PeerMessage::SyncChallenge(_) => true,
             PeerMessage::SyncChallengeResponse(_) => true,
@@ -1085,7 +1086,10 @@ mod tests {
             }),
             PeerMessage::BlockProposalNotificationRequest,
             PeerMessage::BlockKernelRequestByHash(Digest::default()),
-            PeerMessage::BlockKernelResponseBatch(vec![]),
+            PeerMessage::ValidatedBlockKernelRequestByHeight(ValidatedBlockRequestByHeight {
+                height: BlockHeight::genesis(),
+                anchor: MmrAccumulator::init(vec![], 0),
+            }),
         ];
         let expected = [
             PeerMessageKind::Bye,
@@ -1094,7 +1098,7 @@ mod tests {
             PeerMessageKind::ArchivalMutatorSetRequest,
             PeerMessageKind::BlockProposalNotificationRequest,
             PeerMessageKind::BlockKernelRequestByHash,
-            PeerMessageKind::BlockKernelResponseBatch,
+            PeerMessageKind::ValidatedBlockKernelRequestByHeight,
         ];
         for (message, kind) in messages.into_iter().zip(expected) {
             let bincode = bincode::DefaultOptions::new().serialize(&message).unwrap();

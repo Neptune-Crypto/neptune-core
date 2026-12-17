@@ -1331,178 +1331,6 @@ impl PeerLoopHandler {
             .await
     }
 
-    /// Answer a request for a batch of blocks, with or without their proofs.
-    async fn answer_batch_request<S>(
-        &mut self,
-        request: BlockRequestBatch,
-        with_proofs: bool,
-        peer: &mut S,
-    ) -> Result<()>
-    where
-        S: Sink<PeerMessage> + Unpin,
-        <S as Sink<PeerMessage>>::Error: std::error::Error + Sync + Send + 'static,
-    {
-        let BlockRequestBatch {
-            known_blocks,
-            max_response_len,
-            anchor,
-        } = request;
-
-        // Charged as a full batch; the count is fixed before the lock
-        // is taken.
-        if !self
-            .may_serve_blocks(STANDARD_BLOCK_BATCH_SIZE as u32)
-            .await?
-        {
-            return Ok(());
-        }
-
-        debug!(
-            "Received batch request from peer {}, max_response_len: {max_response_len}, with proofs: {with_proofs}",
-            self.peer_id
-        );
-
-        if known_blocks.len() > MAX_NUM_DIGESTS_IN_BATCH_REQUEST {
-            self.punish(NegativePeerSanction::BatchBlocksRequestTooManyDigests)
-                .await?;
-
-            return Ok(());
-        }
-
-        // The last block in the list of the peer's known block is the
-        // earliest block, block with lowest height, the peer has
-        // requested. If it does not belong to canonical chain, none of
-        // the later will. So we can do an early abort in that case.
-        let least_preferred = match known_blocks.last() {
-            Some(least_preferred) => *least_preferred,
-            None => {
-                self.punish(NegativePeerSanction::BatchBlocksRequestEmpty)
-                    .await?;
-
-                return Ok(());
-            }
-        };
-
-        let state = self.global_state_lock.lock_guard().await;
-        let block_mmr_num_leafs = state.chain.tip().header().height.next().into();
-        let luca_is_known = state
-            .chain
-            .archival_state()
-            .block_belongs_to_canonical_chain(least_preferred)
-            .await;
-        if !luca_is_known || anchor.num_leafs() > block_mmr_num_leafs {
-            drop(state);
-            self.punish(NegativePeerSanction::BatchBlocksUnknownRequest)
-                .await?;
-            peer.send(PeerMessage::UnableToSatisfyBatchRequest).await?;
-
-            return Ok(());
-        }
-
-        // Happy case: At least *one* of the blocks referenced by peer
-        // is known to us.
-        let first_block_in_response = {
-            let mut first_block_in_response: Option<BlockHeight> = None;
-            for block_digest in known_blocks {
-                if state
-                    .chain
-                    .archival_state()
-                    .block_belongs_to_canonical_chain(block_digest)
-                    .await
-                {
-                    let height = state
-                        .chain
-                        .archival_state()
-                        .get_block_header(block_digest)
-                        .await
-                        .unwrap()
-                        .height;
-                    first_block_in_response = Some(height);
-                    debug!(
-                        "Found block in canonical chain for batch response: {}",
-                        block_digest
-                    );
-                    break;
-                }
-            }
-
-            first_block_in_response
-                .expect("existence of LUCA should have been established already.")
-        };
-
-        debug!(
-            "Peer's most preferred block has height {first_block_in_response}.\
-         Now building response from that height."
-        );
-
-        // Get the relevant blocks, at most batch-size many, descending from the
-        // peer's (alleged) most canonical block. Don't exceed `max_response_len`
-        // or `STANDARD_BLOCK_BATCH_SIZE` number of blocks in response.
-        let max_response_len = cmp::min(
-            max_response_len,
-            self.global_state_lock.cli().sync_mode_threshold,
-        );
-        let max_response_len = cmp::max(max_response_len, MINIMUM_BLOCK_BATCH_SIZE);
-        let max_response_len = cmp::min(max_response_len, STANDARD_BLOCK_BATCH_SIZE);
-
-        let mut digests_of_returned_blocks = Vec::with_capacity(max_response_len);
-        let response_start_height: u64 = first_block_in_response.into();
-        let mut i: u64 = 1;
-        while digests_of_returned_blocks.len() < max_response_len {
-            let block_height = response_start_height + i;
-            match state
-                .chain
-                .archival_state()
-                .archival_block_mmr
-                .ammr()
-                .try_get_leaf(block_height)
-                .await
-            {
-                Some(digest) => {
-                    digests_of_returned_blocks.push(digest);
-                }
-                None => break,
-            }
-            i += 1;
-        }
-
-        let returned_blocks = Self::blocks(&state, digests_of_returned_blocks, with_proofs).await?;
-        let Some(returned_blocks) = returned_blocks else {
-            drop(state);
-            debug!("Declined batch request; proof of a block is not stored");
-            peer.send(PeerMessage::UnableToSatisfyBatchRequest).await?;
-            return Ok(());
-        };
-
-        debug!(
-            "Returning {} blocks in batch response",
-            returned_blocks.len()
-        );
-        let response = if with_proofs {
-            Self::anchor_authenticated_block_response(&state, returned_blocks, &anchor)
-                .await
-                .map(PeerMessage::BlockResponseBatch)
-        } else {
-            Self::anchor_authenticated_block_response(&state, returned_blocks, &anchor)
-                .await
-                .map(PeerMessage::BlockKernelResponseBatch)
-        };
-
-        // issue 457. do not hold lock across a peer.send(), nor self.punish()
-        drop(state);
-
-        let Some(response) = response else {
-            warn!("Unable to satisfy batch-block request");
-            self.punish(NegativePeerSanction::BatchBlocksUnknownRequest)
-                .await?;
-            return Ok(());
-        };
-
-        peer.send(response).await?;
-
-        Ok(())
-    }
-
     /// Answer a request for a block without its proof. Not answered if the
     /// block is not known.
     async fn answer_block_kernel_request<S>(
@@ -1534,22 +1362,120 @@ impl PeerLoopHandler {
         Ok(())
     }
 
-    /// Return the blocks, with or without their proofs. None if any block or
-    /// any requested proof is not stored.
-    async fn blocks(
+    /// Answer a request for a canonical block by its height, with or without its
+    /// proof, along with an authentication path relative to the request's anchor.
+    async fn answer_validated_block_request<S>(
+        &mut self,
+        request: ValidatedBlockRequestByHeight,
+        with_proof: bool,
+        peer: &mut S,
+    ) -> Result<()>
+    where
+        S: Sink<PeerMessage> + Unpin,
+        <S as Sink<PeerMessage>>::Error: std::error::Error + Sync + Send + 'static,
+    {
+        if !self.may_serve_blocks(1).await? {
+            return Ok(());
+        }
+
+        let ValidatedBlockRequestByHeight {
+            height: block_height,
+            anchor,
+        } = request;
+        debug!("Got validated block request of height {block_height}, with proof: {with_proof}");
+
+        if block_height.is_genesis() {
+            self.punish(NegativePeerSanction::RequestForGenesisBlock)
+                .await?;
+            return Ok(());
+        }
+
+        let state = self.global_state_lock.lock_guard().await;
+        let canonical_block_digest = state
+            .chain
+            .archival_state()
+            .archival_block_mmr
+            .ammr()
+            .try_get_leaf(block_height.into())
+            .await;
+        let Some(block_digest) = canonical_block_digest else {
+            let sync_mode_active = state.net.sync_anchor.is_some();
+            drop(state);
+
+            // If this node is itself syncing, the requested block
+            // might be managed by the sync loop. The requester's
+            // anchor travels along, so that the sync loop can serve
+            // the block with its stored authentication path where
+            // that path suits the anchor, and decline otherwise.
+            if sync_mode_active {
+                let _ = self
+                    .to_main_tx
+                    .send(PeerTaskToMain::PeerWantsSyncBlock(
+                        self.peer_id,
+                        block_height,
+                        Some(anchor),
+                    ))
+                    .await;
+
+                return Ok(());
+            }
+
+            warn!("Got validated block request by height ({block_height}) for unknown block.");
+            self.punish(NegativePeerSanction::BlockRequestUnknownHeight)
+                .await?;
+
+            return Ok(());
+        };
+
+        let archival_state = state.chain.archival_state();
+        let block = if with_proof {
+            archival_state.get_block_with_proof(block_digest).await?
+        } else {
+            archival_state.get_block_without_proof(block_digest).await?
+        };
+        let response = match block {
+            Some(block) if with_proof => {
+                Self::anchor_authenticated_block_response(&state, vec![block], &anchor)
+                    .await
+                    .and_then(|mut response| response.pop())
+                    .map(|block| PeerMessage::ValidatedBlock(Box::new(block)))
+            }
+            Some(block) => Self::anchor_authenticated_block_response(&state, vec![block], &anchor)
+                .await
+                .and_then(|mut response| response.pop())
+                .map(|block| PeerMessage::ValidatedBlockKernel(Box::new(block))),
+            None => None,
+        };
+
+        // issue 457. do not hold lock across a peer.send(), nor self.punish()
+        drop(state);
+
+        match response {
+            Some(response) => {
+                peer.send(response).await?;
+                debug!("Sent validated block of height {block_height}");
+            }
+            None => {
+                // No authentication path relative to the requester's anchor can
+                // be produced, or the block's proof is requested but not stored,
+                // so decline. How to proceed is the caller's decision.
+                peer.send(PeerMessage::UnableToSatisfyBatchRequest).await?;
+                debug!("Declined validated block request of height {block_height}");
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Return the blocks with their proofs. None if any of these is not stored.
+    async fn blocks_with_proofs(
         state: &GlobalState,
         block_digests: Vec<Digest>,
-        with_proofs: bool,
     ) -> Result<Option<Vec<Block>>> {
         let mut blocks = Vec::with_capacity(block_digests.len());
         for block_digest in block_digests {
             let archival_state = state.chain.archival_state();
-            let block = if with_proofs {
-                archival_state.get_block_with_proof(block_digest).await?
-            } else {
-                archival_state.get_block_without_proof(block_digest).await?
-            };
-            let Some(block) = block else {
+            let Some(block) = archival_state.get_block_with_proof(block_digest).await? else {
                 return Ok(None);
             };
             blocks.push(block);
@@ -2314,12 +2240,157 @@ impl PeerLoopHandler {
 
                 Ok(KEEP_CONNECTION_ALIVE)
             }
-            PeerMessage::BlockRequestBatch(request) => {
-                self.answer_batch_request(request, true, peer).await?;
-                Ok(KEEP_CONNECTION_ALIVE)
-            }
-            PeerMessage::BlockKernelRequestBatch(request) => {
-                self.answer_batch_request(request, false, peer).await?;
+            PeerMessage::BlockRequestBatch(BlockRequestBatch {
+                known_blocks,
+                max_response_len,
+                anchor,
+            }) => {
+                // Charged as a full batch; the count is fixed before the lock
+                // is taken.
+                if !self
+                    .may_serve_blocks(STANDARD_BLOCK_BATCH_SIZE as u32)
+                    .await?
+                {
+                    return Ok(KEEP_CONNECTION_ALIVE);
+                }
+
+                debug!(
+                    "Received BlockRequestBatch from peer {}, max_response_len: {max_response_len}",
+                    self.peer_id
+                );
+
+                if known_blocks.len() > MAX_NUM_DIGESTS_IN_BATCH_REQUEST {
+                    self.punish(NegativePeerSanction::BatchBlocksRequestTooManyDigests)
+                        .await?;
+
+                    return Ok(KEEP_CONNECTION_ALIVE);
+                }
+
+                // The last block in the list of the peer's known block is the
+                // earliest block, block with lowest height, the peer has
+                // requested. If it does not belong to canonical chain, none of
+                // the later will. So we can do an early abort in that case.
+                let least_preferred = match known_blocks.last() {
+                    Some(least_preferred) => *least_preferred,
+                    None => {
+                        self.punish(NegativePeerSanction::BatchBlocksRequestEmpty)
+                            .await?;
+
+                        return Ok(KEEP_CONNECTION_ALIVE);
+                    }
+                };
+
+                let state = self.global_state_lock.lock_guard().await;
+                let block_mmr_num_leafs = state.chain.tip().header().height.next().into();
+                let luca_is_known = state
+                    .chain
+                    .archival_state()
+                    .block_belongs_to_canonical_chain(least_preferred)
+                    .await;
+                if !luca_is_known || anchor.num_leafs() > block_mmr_num_leafs {
+                    drop(state);
+                    self.punish(NegativePeerSanction::BatchBlocksUnknownRequest)
+                        .await?;
+                    peer.send(PeerMessage::UnableToSatisfyBatchRequest).await?;
+
+                    return Ok(KEEP_CONNECTION_ALIVE);
+                }
+
+                // Happy case: At least *one* of the blocks referenced by peer
+                // is known to us.
+                let first_block_in_response = {
+                    let mut first_block_in_response: Option<BlockHeight> = None;
+                    for block_digest in known_blocks {
+                        if state
+                            .chain
+                            .archival_state()
+                            .block_belongs_to_canonical_chain(block_digest)
+                            .await
+                        {
+                            let height = state
+                                .chain
+                                .archival_state()
+                                .get_block_header(block_digest)
+                                .await
+                                .unwrap()
+                                .height;
+                            first_block_in_response = Some(height);
+                            debug!(
+                                "Found block in canonical chain for batch response: {}",
+                                block_digest
+                            );
+                            break;
+                        }
+                    }
+
+                    first_block_in_response
+                        .expect("existence of LUCA should have been established already.")
+                };
+
+                debug!(
+                    "Peer's most preferred block has height {first_block_in_response}.\
+                 Now building response from that height."
+                );
+
+                // Get the relevant blocks, at most batch-size many, descending from the
+                // peer's (alleged) most canonical block. Don't exceed `max_response_len`
+                // or `STANDARD_BLOCK_BATCH_SIZE` number of blocks in response.
+                let max_response_len = cmp::min(
+                    max_response_len,
+                    self.global_state_lock.cli().sync_mode_threshold,
+                );
+                let max_response_len = cmp::max(max_response_len, MINIMUM_BLOCK_BATCH_SIZE);
+                let max_response_len = cmp::min(max_response_len, STANDARD_BLOCK_BATCH_SIZE);
+
+                let mut digests_of_returned_blocks = Vec::with_capacity(max_response_len);
+                let response_start_height: u64 = first_block_in_response.into();
+                let mut i: u64 = 1;
+                while digests_of_returned_blocks.len() < max_response_len {
+                    let block_height = response_start_height + i;
+                    match state
+                        .chain
+                        .archival_state()
+                        .archival_block_mmr
+                        .ammr()
+                        .try_get_leaf(block_height)
+                        .await
+                    {
+                        Some(digest) => {
+                            digests_of_returned_blocks.push(digest);
+                        }
+                        None => break,
+                    }
+                    i += 1;
+                }
+
+                let returned_blocks =
+                    Self::blocks_with_proofs(&state, digests_of_returned_blocks).await?;
+                let Some(returned_blocks) = returned_blocks else {
+                    drop(state);
+                    debug!("Declined batch request; proof of a block is not stored");
+                    peer.send(PeerMessage::UnableToSatisfyBatchRequest).await?;
+                    return Ok(KEEP_CONNECTION_ALIVE);
+                };
+
+                let authenticated_response =
+                    Self::anchor_authenticated_block_response(&state, returned_blocks, &anchor)
+                        .await;
+
+                // issue 457. do not hold lock across a peer.send(), nor self.punish()
+                drop(state);
+
+                let Some(response) = authenticated_response else {
+                    warn!("Unable to satisfy batch-block request");
+                    self.punish(NegativePeerSanction::BatchBlocksUnknownRequest)
+                        .await?;
+                    return Ok(KEEP_CONNECTION_ALIVE);
+                };
+
+                debug!("Returning {} blocks in batch response", response.len());
+
+                let response = PeerMessage::BlockResponseBatch(response);
+                peer.send(response).await?;
+
                 Ok(KEEP_CONNECTION_ALIVE)
             }
             PeerMessage::BlockKernelRequestByHash(block_digest) => {
@@ -2331,7 +2402,7 @@ impl PeerLoopHandler {
                     .await?;
                 Ok(KEEP_CONNECTION_ALIVE)
             }
-            PeerMessage::BlockKernelResponseBatch(_) => {
+            PeerMessage::ValidatedBlockKernel(_) => {
                 warn!("Got blocks without proofs that were not requested");
                 self.punish(NegativePeerSanction::UnwantedMessage).await?;
                 Ok(KEEP_CONNECTION_ALIVE)
@@ -2433,96 +2504,14 @@ impl PeerLoopHandler {
             }
             PeerMessage::ValidatedBlockRequestByHeight(request) => {
                 log_slow_scope!(fn_name!() + "::PeerMessage::ValidatedBlockRequestByHeight");
-
-                if !self.may_serve_blocks(1).await? {
-                    return Ok(KEEP_CONNECTION_ALIVE);
-                }
-
-                let ValidatedBlockRequestByHeight {
-                    height: block_height,
-                    anchor,
-                } = request;
-                debug!("Got ValidatedBlockRequestByHeight of height {block_height}");
-
-                if block_height.is_genesis() {
-                    self.punish(NegativePeerSanction::RequestForGenesisBlock)
-                        .await?;
-                    return Ok(KEEP_CONNECTION_ALIVE);
-                }
-
-                let state = self.global_state_lock.lock_guard().await;
-                let canonical_block_digest = state
-                    .chain
-                    .archival_state()
-                    .archival_block_mmr
-                    .ammr()
-                    .try_get_leaf(block_height.into())
-                    .await;
-                let Some(block_digest) = canonical_block_digest else {
-                    let sync_mode_active = state.net.sync_anchor.is_some();
-                    drop(state);
-
-                    // If this node is itself syncing, the requested block
-                    // might be managed by the sync loop. The requester's
-                    // anchor travels along, so that the sync loop can serve
-                    // the block with its stored authentication path where
-                    // that path suits the anchor, and decline otherwise.
-                    if sync_mode_active {
-                        let _ = self
-                            .to_main_tx
-                            .send(PeerTaskToMain::PeerWantsSyncBlock(
-                                self.peer_id,
-                                block_height,
-                                Some(anchor),
-                            ))
-                            .await;
-
-                        return Ok(KEEP_CONNECTION_ALIVE);
-                    }
-
-                    warn!(
-                        "Got validated block request by height ({block_height}) for unknown block."
-                    );
-                    self.punish(NegativePeerSanction::BlockRequestUnknownHeight)
-                        .await?;
-
-                    return Ok(KEEP_CONNECTION_ALIVE);
-                };
-
-                let block = state
-                    .chain
-                    .archival_state()
-                    .get_block_with_proof(block_digest)
+                self.answer_validated_block_request(request, true, peer)
                     .await?;
-                let authenticated_response = match block {
-                    Some(block) => {
-                        Self::anchor_authenticated_block_response(&state, vec![block], &anchor)
-                            .await
-                    }
-                    None => None,
-                };
-
-                // issue 457. do not hold lock across a peer.send(), nor self.punish()
-                drop(state);
-
-                match authenticated_response {
-                    Some(mut response) => {
-                        let authenticated_block =
-                            response.pop().expect("response has exactly one block");
-                        peer.send(PeerMessage::ValidatedBlock(Box::new(authenticated_block)))
-                            .await?;
-                        debug!("Sent validated block of height {block_height}");
-                    }
-                    None => {
-                        // No authentication path relative to the requester's
-                        // anchor can be produced, or the block's proof is not
-                        // stored, so decline. How to proceed
-                        // is the caller's decision.
-                        peer.send(PeerMessage::UnableToSatisfyBatchRequest).await?;
-                        debug!("Declined validated block request of height {block_height}");
-                    }
-                }
-
+                Ok(KEEP_CONNECTION_ALIVE)
+            }
+            PeerMessage::ValidatedBlockKernelRequestByHeight(request) => {
+                log_slow_scope!(fn_name!() + "::PeerMessage::ValidatedBlockKernelRequestByHeight");
+                self.answer_validated_block_request(request, false, peer)
+                    .await?;
                 Ok(KEEP_CONNECTION_ALIVE)
             }
             PeerMessage::ValidatedBlock(authenticated_block) => {
@@ -10901,22 +10890,27 @@ mod tests {
                     actions.push(Action::Read(PeerMessage::BlockKernelRequestByHash(hash)));
                 }
 
-                let response = {
+                let authenticated = {
                     let state = setup.peer_loop_handler.global_state_lock.lock_guard().await;
-                    let requested = blocks[1..11].to_vec();
-                    PeerLoopHandler::anchor_authenticated_block_response(&state, requested, &anchor)
-                        .await
-                        .unwrap()
+                    PeerLoopHandler::anchor_authenticated_block_response(
+                        &state,
+                        blocks.clone(),
+                        &anchor,
+                    )
+                    .await
+                    .unwrap()
                 };
-                actions.extend([
-                    Action::Read(PeerMessage::BlockKernelRequestBatch(BlockRequestBatch {
-                        known_blocks: vec![blocks[0].hash()],
-                        max_response_len: 10,
+                for (block, response) in blocks.iter().zip(authenticated) {
+                    let request = ValidatedBlockRequestByHeight {
+                        height: block.header().height,
                         anchor: anchor.clone(),
-                    })),
-                    Action::Write(PeerMessage::BlockKernelResponseBatch(response)),
-                    Action::Read(PeerMessage::Bye),
-                ]);
+                    };
+                    actions.extend([
+                        Action::Read(PeerMessage::ValidatedBlockKernelRequestByHeight(request)),
+                        Action::Write(PeerMessage::ValidatedBlockKernel(Box::new(response))),
+                    ]);
+                }
+                actions.push(Action::Read(PeerMessage::Bye));
                 setup
                     .peer_loop_handler
                     .run(
@@ -10935,13 +10929,13 @@ mod tests {
             let network = Network::Testnet(42);
             let blocks = valid_blocks(&Block::genesis(network), 1).await;
             let block = &blocks[0];
-            let batch_request = PeerMessage::BlockKernelRequestBatch(BlockRequestBatch {
-                known_blocks: vec![Block::genesis(network).hash()],
-                max_response_len: 10,
-                anchor: block.body().block_mmr_accumulator.clone(),
-            });
-            let single_request = PeerMessage::BlockKernelRequestByHash(block.hash());
-            for refused in [single_request.clone(), batch_request] {
+            let request_by_height =
+                PeerMessage::ValidatedBlockKernelRequestByHeight(ValidatedBlockRequestByHeight {
+                    height: block.header().height,
+                    anchor: block.body().block_mmr_accumulator.clone(),
+                });
+            let request_by_hash = PeerMessage::BlockKernelRequestByHash(block.hash());
+            for refused in [request_by_hash.clone(), request_by_height] {
                 let cli = cli_args::Args {
                     max_blocks_served_per_minute: 1,
                     ..cli_args::Args::default_with_network(network)
@@ -10953,7 +10947,7 @@ mod tests {
 
                 let kernel = Box::new(block.clone().try_into().unwrap());
                 let mock = Mock::new(vec![
-                    Action::Read(single_request.clone()),
+                    Action::Read(request_by_hash.clone()),
                     Action::Write(PeerMessage::BlockKernel(kernel)),
                     Action::Read(refused),
                     Action::Read(PeerMessage::Bye),
