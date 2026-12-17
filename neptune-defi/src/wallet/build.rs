@@ -9,9 +9,14 @@
 //! from the node, which restores them from its archival mutator set, and the
 //! witness is validated before it is returned.
 //!
+//! A transaction built retires between 6 and 7 hours after its timestamp: no
+//! later block can confirm it, so the sender learns for certain that a
+//! payment failed.
+//!
 //! A transaction built reserves its inputs in the wallet's state, so that the
-//! next one spends others, until a block spends one of them or the caller
-//! releases the reservation of a transaction it will not submit.
+//! next one spends others, until a block spends one of them, the transaction
+//! retires, or the caller releases the reservation of a transaction it will
+//! not submit.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -63,6 +68,24 @@ const NPT_TYPE_SCRIPTS: usize = 2;
 /// The most inputs of an NPT transaction whose proof collection an upgrader
 /// raises at `neptune-core`'s default settings.
 pub const MAX_NPT_INPUTS: usize = MAX_NUM_PROOFS - BASE_PROOFS - NPT_TYPE_SCRIPTS;
+
+/// How long after its timestamp a transaction retires at the earliest.
+///
+/// A node at `neptune-core`'s settings admits a transaction only if it retires
+/// at least 4 hours and 5 minutes later, and composes with it only if it
+/// retires at least 2 hours and 5 minutes later. So 6 hours leave 1 hour and 55
+/// minutes to prove, raise and relay the transaction, and 3 hours and 55
+/// minutes to compose with it.
+const MIN_LIFETIME: Timestamp = Timestamp::hours(6);
+
+/// When a transaction with timestamp `timestamp` retires: at the first full
+/// hour no less than [`MIN_LIFETIME`] after it. The hour is full so that the
+/// announcement does not show when the transaction was built.
+fn retirement(timestamp: Timestamp) -> Timestamp {
+    let hour = Timestamp::hours(1).to_millis();
+    let earliest = (timestamp + MIN_LIFETIME).to_millis();
+    Timestamp::millis(earliest.div_ceil(hour) * hour)
+}
 
 /// `neptune-core`'s default `--gobbling-fraction`.
 const GOBBLING_FRACTION: f64 = 0.6;
@@ -423,7 +446,8 @@ enum Unlock {
 }
 
 /// A primitive witness spending `inputs` to `outputs`, with fee `fee` and the
-/// rest to the account's change key, at `timestamp`; validated.
+/// rest to the account's change key, at `timestamp`, and retiring at
+/// [`retirement`] of it; validated.
 #[allow(clippy::too_many_arguments)]
 async fn build(
     scanner: &Scanner,
@@ -532,7 +556,8 @@ async fn build(
     .with_announcements(
         lustrations
             .into_iter()
-            .chain(announcements.into_iter().flatten()),
+            .chain(announcements.into_iter().flatten())
+            .chain([Announcement::retirement(retirement(timestamp))]),
     );
 
     let mut witness = details.primitive_witness();
@@ -683,6 +708,20 @@ mod tests {
         // 34 inputs' of 0.017 NPT.
         assert!(default_fee(33) > min_relay_fee_per_input().scalar_mul(33));
         assert_eq!(min_relay_fee_per_input().scalar_mul(34), default_fee(34));
+    }
+
+    /// A transaction built at a full hour retires exactly 6 hours later, and
+    /// one built a millisecond after it or before the next retires 7 hours
+    /// after it.
+    #[test]
+    fn a_transaction_retires_at_a_full_hour() {
+        let full_hour = Timestamp::hours(500_000);
+        let tick = Timestamp::millis(1);
+        assert_eq!(full_hour + Timestamp::hours(6), retirement(full_hour));
+
+        let next = full_hour + Timestamp::hours(7);
+        assert_eq!(next, retirement(full_hour + tick));
+        assert_eq!(next, retirement(full_hour + Timestamp::hours(1) - tick));
     }
 
     /// A send takes the largest spendable UTXOs, as few as cover the amount

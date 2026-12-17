@@ -22,6 +22,7 @@ use aes_gcm::Nonce;
 use neptune_consensus::transaction::primitive_witness::PrimitiveWitness;
 use neptune_consensus::transaction::utxo::Utxo;
 use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
+use neptune_primitives::timestamp::Timestamp;
 use neptune_wallet::address::KeyType;
 use serde::Deserialize;
 use serde::Serialize;
@@ -74,10 +75,18 @@ impl WalletUtxo {
 ///
 /// A reservation clears when a block spends one of its inputs: the
 /// transaction was confirmed, or another spent an input and the transaction
-/// can no longer be.
+/// can no longer be. It also clears when the transaction retires, which is at
+/// the first block whose timestamp is at least `retirement`: a block's
+/// timestamp exceeds its parent's, and no block whose timestamp exceeds
+/// `retirement` may confirm the transaction, so no descendant of that block
+/// can.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reservation {
     pub inputs: Vec<AbsoluteIndexSet>,
+
+    /// When the transaction retires, if it does.
+    pub retirement: Option<Timestamp>,
+
     pub cleared_in: Option<BlockId>,
 }
 
@@ -117,12 +126,13 @@ impl WalletState {
 
     /// Reserve the inputs of `witness`, a transaction the wallet built.
     pub fn reserve(&mut self, witness: &PrimitiveWitness) {
-        self.reserve_inputs(inputs_of(witness));
+        self.reserve_inputs(inputs_of(witness), witness.kernel.earliest_retirement());
     }
 
-    fn reserve_inputs(&mut self, inputs: Vec<AbsoluteIndexSet>) {
+    fn reserve_inputs(&mut self, inputs: Vec<AbsoluteIndexSet>, retirement: Option<Timestamp>) {
         self.reservations.push(Reservation {
             inputs,
+            retirement,
             cleared_in: None,
         });
     }
@@ -182,8 +192,11 @@ impl ChainState for WalletState {
             }
         }
         for reservation in &mut self.reservations {
+            let retired = reservation
+                .retirement
+                .is_some_and(|retirement| retirement <= block.timestamp);
             if reservation.cleared_in.is_none()
-                && reservation.inputs.iter().any(|input| spent.contains(input))
+                && (retired || reservation.inputs.iter().any(|input| spent.contains(input)))
             {
                 reservation.cleared_in = Some(block.id);
             }
@@ -428,7 +441,7 @@ mod tests {
         state.apply(&created);
         let input = state.utxos()[0].absolute_index_set;
         let other = AbsoluteIndexSet::compute(rand::random(), rand::random(), rand::random(), 0);
-        state.reserve_inputs(vec![input, other]);
+        state.reserve_inputs(vec![input, other], None);
         assert_eq!(HashSet::from([input, other]), state.reserved());
 
         let spending = spending(&state);
@@ -448,6 +461,35 @@ mod tests {
 
         driver.state_mut().roll_back_to(created.id);
         assert_eq!(HashSet::from([input, other]), driver.state().reserved());
+    }
+
+    /// A reservation holds through a block a millisecond before its
+    /// transaction retires, clears at a block with exactly the retirement's
+    /// timestamp, though no block spent its inputs, and is in force again when
+    /// that block is rolled back.
+    #[test]
+    fn a_reservation_clears_when_its_transaction_retires() {
+        let mut state = state();
+        let created = creating();
+        state.apply(&created);
+        let input = state.utxos()[0].absolute_index_set;
+        let retirement = created.timestamp + Timestamp::hours(6);
+        state.reserve_inputs(vec![input], Some(retirement));
+
+        let mut before = block(2, 10, vec![], vec![]);
+        before.timestamp = retirement - Timestamp::millis(1);
+        state.apply(&before);
+        assert_eq!(HashSet::from([input]), state.reserved());
+
+        let mut at = block(3, 10, vec![], vec![]);
+        at.timestamp = retirement;
+        state.apply(&at);
+        assert!(state.reserved().is_empty());
+        assert_eq!(Some(at.id), state.reservations()[0].cleared_in);
+        assert_eq!(None, state.utxos()[0].spent_in);
+
+        state.roll_back_to(before.id);
+        assert_eq!(HashSet::from([input]), state.reserved());
     }
 
     fn scanner() -> Scanner {
