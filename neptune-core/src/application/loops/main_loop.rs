@@ -46,6 +46,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio::time;
+use tokio::time::Instant;
 use tokio::time::MissedTickBehavior;
 use tracing::debug;
 use tracing::error;
@@ -85,6 +86,9 @@ const MEMPOOL_PRUNE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const MP_RESYNC_INTERVAL: Duration = Duration::from_secs(59);
 const PROOF_UPGRADE_INTERVAL: Duration = Duration::from_secs(10);
 const EXPECTED_UTXOS_PRUNE_INTERVAL: Duration = Duration::from_secs(19 * 60);
+
+/// How long to wait for the proof of a block that is to be set as tip.
+const TIP_PROOF_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) const MAX_NUM_DIGESTS_IN_BATCH_REQUEST: usize = 200;
 const TX_UPDATER_CHANNEL_CAPACITY: usize = 1;
@@ -160,6 +164,9 @@ struct MutableMainLoopState {
 
     proof_fetcher: ProofFetcher,
 
+    /// The block to set as tip if its proof arrives before the deadline.
+    awaited_tip: Option<(Digest, Instant)>,
+
     /// A join-handle to a task fetching missing block proofs.
     fetch_missing_proofs_task: Option<JoinHandle<()>>,
 
@@ -180,6 +187,7 @@ impl MutableMainLoopState {
             task_handles,
             proof_upgrader_task: None,
             proof_fetcher,
+            awaited_tip: None,
             fetch_missing_proofs_task: None,
             update_mempool_txs_handle: None,
             update_mempool_receiver: dummy_receiver,
@@ -896,6 +904,13 @@ impl MainLoopHandler {
                 }
             }
             PeerTaskToMain::BlockWithProof(block) => {
+                let is_awaited_tip = main_loop_state.awaited_tip.is_some_and(|(hash, deadline)| {
+                    hash == block.hash() && Instant::now() < deadline
+                });
+                if is_awaited_tip {
+                    main_loop_state.awaited_tip = None;
+                    self.set_tip(*block.clone()).await;
+                }
                 main_loop_state.proof_fetcher.receive(*block).await;
             }
             PeerTaskToMain::NewPeer(peer_id) => {
@@ -1296,6 +1311,23 @@ impl MainLoopHandler {
             .await
         }));
         main_loop_state.update_mempool_receiver = update_receiver;
+    }
+
+    /// Set the tip to a block as requested by the user.
+    async fn set_tip(&mut self, block: Block) {
+        let digest = block.hash();
+        info!("setting tip to {digest:x}");
+        let block_notify = self.global_state_lock.cli().block_notify.clone();
+        let result = self
+            .global_state_lock
+            .lock_guard_mut()
+            .await
+            .set_new_tip(block)
+            .await;
+        match result {
+            Ok(_) => Self::spawn_block_notify_command(&block_notify, digest),
+            Err(e) => error!("Failed to set tip to {digest:x}: {e}"),
+        }
     }
 
     fn proof_fetcher(&self) -> ProofFetcher {
@@ -1739,33 +1771,34 @@ impl MainLoopHandler {
                 Ok(false)
             }
             RPCServerToMain::SetTipToStoredBlock(digest) => {
-                info!("setting tip to {digest:x}");
+                main_loop_state.awaited_tip = None;
 
                 // The tip's proof is needed to serve the tip and to build on it.
-                let block = self
-                    .global_state_lock
-                    .lock_guard()
-                    .await
-                    .chain
-                    .archival_state()
-                    .get_block_with_proof(digest)
-                    .await;
-                if !matches!(block, Ok(Some(_))) {
-                    error!("Cannot set tip to {digest:x}: the block or its proof is not stored.");
-                    return Ok(false);
-                }
-
-                let block_notify = self.global_state_lock.cli().block_notify.clone();
-                let res = self
-                    .global_state_lock()
-                    .lock_guard_mut()
-                    .await
-                    .set_tip_to_stored_block(digest)
-                    .await;
-                match res {
-                    Ok(_) => Self::spawn_block_notify_command(&block_notify, digest),
-                    Err(e) => error!("Failed to set tip to {digest:x}: {e}"),
+                let (block, is_stored) = {
+                    let state = self.global_state_lock.lock_guard().await;
+                    let archival_state = state.chain.archival_state();
+                    (
+                        archival_state.get_block_with_proof(digest).await,
+                        archival_state.block_is_stored(digest).await,
+                    )
                 };
+                match block {
+                    Ok(Some(block)) => self.set_tip(block).await,
+                    Ok(None) if is_stored => {
+                        info!("Fetching the proof of block {digest:x} to set it as tip");
+                        let deadline = Instant::now() + TIP_PROOF_TIMEOUT;
+                        main_loop_state.awaited_tip = Some((digest, deadline));
+                        let fetcher = main_loop_state.proof_fetcher.clone();
+                        tokio::task::spawn(async move {
+                            let fetched = tokio::time::timeout_at(deadline, fetcher.fetch(digest));
+                            if !matches!(fetched.await, Ok(Some(_))) {
+                                error!("Cannot set tip to {digest:x}: no peer sent its proof.");
+                            }
+                        });
+                    }
+                    Ok(None) => error!("Cannot set tip to {digest:x}: the block is not stored."),
+                    Err(e) => error!("Cannot set tip to {digest:x}: {e}"),
+                }
 
                 Ok(false)
             }
@@ -3195,6 +3228,61 @@ mod tests {
                     block_hash,
                 } => (target_peer, block_hash),
                 other => panic!("unexpected message: {other}"),
+            }
+        }
+
+        /// Tell the node to set its tip to this block.
+        async fn set_tip(setup: &mut TestSetup, state: &mut MutableMainLoopState, hash: Digest) {
+            setup
+                .main_loop_handler
+                .handle_rpc_server_message(RPCServerToMain::SetTipToStoredBlock(hash), state)
+                .await
+                .unwrap();
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn tip_is_set_once_its_proof_arrives() {
+            let (mut setup, blocks) = node_lacking_proofs(1, false).await;
+            let state = setup.main_loop_handler.global_state_lock.clone();
+            let mut main_loop_state = setup.main_loop_handler.mutable();
+            let answer = |i: usize| PeerTaskToMain::BlockWithProof(Box::new(blocks[i].clone()));
+
+            // An unknown block is not requested, and other blocks don't become
+            // the tip.
+            set_tip(&mut setup, &mut main_loop_state, Digest::default()).await;
+            assert!(setup.main_to_peer_rx.is_empty());
+            set_tip(&mut setup, &mut main_loop_state, blocks[0].hash()).await;
+            let (_, requested) = next_request(&mut setup.main_to_peer_rx).await;
+            assert_eq!(blocks[0].hash(), requested);
+            for (i, new_tip) in [(1, 2), (0, 0)] {
+                setup
+                    .main_loop_handler
+                    .handle_peer_task_message(answer(i), &mut main_loop_state)
+                    .await
+                    .unwrap();
+                let tip = state.lock_guard().await.chain.tip().clone();
+                assert_eq!(blocks[new_tip].hash(), tip.hash());
+                assert_eq!(i == new_tip, tip.has_proof());
+            }
+
+            // The proof is of no use after the deadline, or if the user chose
+            // another tip.
+            let genesis_hash = Block::genesis(Network::Main).hash();
+            for is_expired in [true, false] {
+                set_tip(&mut setup, &mut main_loop_state, blocks[1].hash()).await;
+                if is_expired {
+                    main_loop_state.awaited_tip.as_mut().unwrap().1 = Instant::now();
+                } else {
+                    set_tip(&mut setup, &mut main_loop_state, genesis_hash).await;
+                }
+                let tip_hash = state.lock_guard().await.chain.tip_hash();
+                assert_ne!(blocks[1].hash(), tip_hash);
+                setup
+                    .main_loop_handler
+                    .handle_peer_task_message(answer(1), &mut main_loop_state)
+                    .await
+                    .unwrap();
+                assert_eq!(tip_hash, state.lock_guard().await.chain.tip_hash());
             }
         }
 

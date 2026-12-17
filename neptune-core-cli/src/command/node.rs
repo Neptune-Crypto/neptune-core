@@ -18,7 +18,7 @@ pub(crate) enum NodeCommand {
     Unfreeze,
 
     /// Set the tip of the blockchain state to a stored block, identified by its
-    /// hash.
+    /// hash. If the block's proof is not stored, it is fetched from a peer.
     ///
     /// Note: this command does not freeze the state, meaning that after its
     /// invocation it will automatically synchronize to a new canonical block

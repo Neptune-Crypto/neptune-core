@@ -2126,7 +2126,7 @@ pub trait RPC {
 
     /// Set the tip of the blockchain state to a given block, identified by its
     /// hash. The block must be stored, but it does not need to live on the
-    /// canonical chain.
+    /// canonical chain. If its proof is not stored, it is fetched from a peer.
     async fn set_tip(token: auth::Token, indicated_tip: Digest) -> RpcResult<()>;
 
     /// Start fetching the proofs of all canonical blocks that are stored

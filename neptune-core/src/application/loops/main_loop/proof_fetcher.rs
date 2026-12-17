@@ -81,7 +81,7 @@ impl ProofFetcher {
 
     /// Ask one peer after the other for the block with its proof. Returns
     /// `None` if no peer sends it.
-    async fn fetch(&self, block_hash: Digest) -> Option<Block> {
+    pub(super) async fn fetch(&self, block_hash: Digest) -> Option<Block> {
         let (sender, mut receiver) = oneshot::channel();
         self.awaited.lock().await.insert(block_hash, sender);
         for target_peer in self.peers() {
