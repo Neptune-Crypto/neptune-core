@@ -1,4 +1,5 @@
 pub(crate) mod network_event_handler;
+mod proof_fetcher;
 pub mod proof_upgrader;
 
 use std::collections::HashMap;
@@ -31,6 +32,7 @@ use neptune_p2p::peer::link_tx_notification::LinkTxNotification;
 use neptune_p2p::peer::peer_info::PeerInfo;
 use neptune_p2p::peer::transaction_notification::TransactionNotification;
 use neptune_primitives::timestamp::Timestamp;
+use proof_fetcher::ProofFetcher;
 use proof_upgrader::get_upgrade_task_from_mempool;
 use proof_upgrader::UpgradeJob;
 use tasm_lib::prelude::Digest;
@@ -156,6 +158,11 @@ struct MutableMainLoopState {
     /// A join-handle to a task performing transaction-proof upgrades.
     proof_upgrader_task: Option<JoinHandle<()>>,
 
+    proof_fetcher: ProofFetcher,
+
+    /// A join-handle to a task fetching missing block proofs.
+    fetch_missing_proofs_task: Option<JoinHandle<()>>,
+
     /// A join-handle to a task running the update of the mempool transactions.
     update_mempool_txs_handle: Option<JoinHandle<()>>,
 
@@ -165,13 +172,15 @@ struct MutableMainLoopState {
 }
 
 impl MutableMainLoopState {
-    fn new(task_handles: Vec<JoinHandle<()>>) -> Self {
+    fn new(task_handles: Vec<JoinHandle<()>>, proof_fetcher: ProofFetcher) -> Self {
         let (_dummy_sender, dummy_receiver) =
             mpsc::channel::<Vec<MempoolUpdateJobResult>>(TX_UPDATER_CHANNEL_CAPACITY);
         Self {
             maybe_sync_loop: None,
             task_handles,
             proof_upgrader_task: None,
+            proof_fetcher,
+            fetch_missing_proofs_task: None,
             update_mempool_txs_handle: None,
             update_mempool_receiver: dummy_receiver,
         }
@@ -886,6 +895,9 @@ impl MainLoopHandler {
                     }
                 }
             }
+            PeerTaskToMain::BlockWithProof(block) => {
+                main_loop_state.proof_fetcher.receive(*block).await;
+            }
             PeerTaskToMain::NewPeer(peer_id) => {
                 if let Some(sync_loop) = &main_loop_state.maybe_sync_loop {
                     let is_fallback = self.global_state_lock.cli().store_block_proofs
@@ -1286,13 +1298,20 @@ impl MainLoopHandler {
         main_loop_state.update_mempool_receiver = update_receiver;
     }
 
+    fn proof_fetcher(&self) -> ProofFetcher {
+        ProofFetcher::new(
+            self.global_state_lock.clone(),
+            self.main_to_peer_broadcast_tx.clone(),
+        )
+    }
+
     pub async fn run(&mut self) -> Result<i32> {
         info!("Starting main loop");
 
         let task_handles = std::mem::take(&mut self.task_handles);
 
         // Handle incoming connections, messages from peer tasks, and messages from the mining task
-        let mut main_loop_state = MutableMainLoopState::new(task_handles);
+        let mut main_loop_state = MutableMainLoopState::new(task_handles, self.proof_fetcher());
 
         // Set up various timers.
         //
@@ -1747,6 +1766,21 @@ impl MainLoopHandler {
                     Ok(_) => Self::spawn_block_notify_command(&block_notify, digest),
                     Err(e) => error!("Failed to set tip to {digest:x}: {e}"),
                 };
+
+                Ok(false)
+            }
+            RPCServerToMain::FetchMissingProofs => {
+                let is_running = main_loop_state
+                    .fetch_missing_proofs_task
+                    .as_ref()
+                    .is_some_and(|task| !task.is_finished());
+                if is_running {
+                    info!("Already fetching missing block proofs");
+                } else {
+                    let fetcher = main_loop_state.proof_fetcher.clone();
+                    main_loop_state.fetch_missing_proofs_task =
+                        Some(tokio::task::spawn(fetcher.fetch_missing_proofs()));
+                }
 
                 Ok(false)
             }
@@ -2419,6 +2453,7 @@ mod tests {
     use crate::application::config::cli_args;
     use crate::tests::shared::blocks::block_with_outputs;
     use crate::tests::shared::blocks::invalid_empty_block1_with_guesser_fraction;
+    use crate::tests::shared::globalstate::get_dummy_handshake_data_for_genesis;
     use crate::tests::shared::globalstate::get_dummy_peer_incoming;
     use crate::tests::shared::globalstate::get_test_genesis_setup;
     use crate::tests::shared_tokio_runtime;
@@ -2426,7 +2461,8 @@ mod tests {
 
     impl MainLoopHandler {
         fn mutable(&mut self) -> MutableMainLoopState {
-            MutableMainLoopState::new(std::mem::take(&mut self.task_handles))
+            let task_handles = std::mem::take(&mut self.task_handles);
+            MutableMainLoopState::new(task_handles, self.proof_fetcher())
         }
     }
 
@@ -3107,6 +3143,127 @@ mod tests {
 
         drop(main_loop_handler);
         drop(main_to_miner_rx);
+    }
+
+    mod fetching_proofs {
+        use std::time::SystemTime;
+
+        use libp2p::PeerId;
+        use neptune_consensus::block::test_helpers::invalid_empty_blocks_with_proof_size;
+        use neptune_consensus::block::BlockProof;
+        use neptune_p2p::peer::peer_info::PeerConnectionInfo;
+
+        use super::*;
+
+        /// A node with three blocks stored without their proofs, and those
+        /// blocks with their proofs.
+        async fn node_lacking_proofs(
+            num_peers: u8,
+            store_block_proofs: bool,
+        ) -> (TestSetup, Vec<Block>) {
+            let network = Network::Main;
+            let cli = cli_args::Args {
+                store_block_proofs,
+                ..cli_args::Args::default_with_network(network)
+            };
+            let setup = setup(num_peers, 0, cli).await;
+            let genesis = Block::genesis(network);
+            let blocks = invalid_empty_blocks_with_proof_size(&genesis, 3, network, 100);
+            let mut state = setup.main_loop_handler.global_state_lock.clone();
+            let mut state = state.lock_guard_mut().await;
+            for block in &blocks {
+                let without_proof = Block::new(
+                    *block.header(),
+                    block.body().clone(),
+                    block.appendix().clone(),
+                    BlockProof::OnlyHash(block.proof.hash()),
+                );
+                state.set_new_tip(without_proof).await.unwrap();
+            }
+
+            (setup, blocks)
+        }
+
+        /// The next request for a block with its proof.
+        async fn next_request(
+            main_to_peer_rx: &mut broadcast::Receiver<MainToPeerTask>,
+        ) -> (PeerId, Digest) {
+            let request = tokio::time::timeout(Duration::from_secs(60), main_to_peer_rx.recv());
+            match request.await.unwrap().unwrap() {
+                MainToPeerTask::RequestBlockWithProof {
+                    target_peer,
+                    block_hash,
+                } => (target_peer, block_hash),
+                other => panic!("unexpected message: {other}"),
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn missing_proofs_are_fetched_and_stored() {
+            let (mut setup, blocks) = node_lacking_proofs(2, true).await;
+            let handler = &mut setup.main_loop_handler;
+            let mut state = handler.global_state_lock.clone();
+            let tip_hash = blocks[2].hash();
+
+            // A peer that does not store proofs must not be asked.
+            let address = SocketAddr::from_str("255.254.253.7:8080").unwrap();
+            let mut handshake = get_dummy_handshake_data_for_genesis(Network::Main);
+            handshake.extra_data = HandshakeData::extra_data(true, None, false);
+            let connection = PeerConnectionInfo::new(None, libp2p::Multiaddr::empty(), true);
+            let info = PeerInfo::new(connection, &handshake, SystemTime::now(), 100);
+            let other_peer = pseudorandom_peer_id(&address);
+            state.peers().insert(other_peer, info);
+
+            // The first block is not missing its proof, the last one is sent by
+            // neither peer.
+            state
+                .lock_guard_mut()
+                .await
+                .store_block_not_tip(blocks[0].clone())
+                .await
+                .unwrap();
+
+            let mut main_loop_state = handler.mutable();
+            for _ in 0..2 {
+                handler
+                    .handle_rpc_server_message(
+                        RPCServerToMain::FetchMissingProofs,
+                        &mut main_loop_state,
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            let mut asked_for_tip = vec![];
+            for _ in 0..3 {
+                let (peer, hash) = next_request(&mut setup.main_to_peer_rx).await;
+                if hash == tip_hash {
+                    asked_for_tip.push(peer);
+                } else {
+                    assert_eq!(blocks[1].hash(), hash);
+                    let answer = PeerTaskToMain::BlockWithProof(Box::new(blocks[1].clone()));
+                    handler
+                        .handle_peer_task_message(answer, &mut main_loop_state)
+                        .await
+                        .unwrap();
+                }
+            }
+            assert!(asked_for_tip.iter().all_unique());
+            assert_eq!(2, asked_for_tip.len());
+            assert!(!asked_for_tip.contains(&other_peer));
+
+            let task = main_loop_state.fetch_missing_proofs_task.take().unwrap();
+            task.await.unwrap();
+            assert!(setup.main_to_peer_rx.is_empty());
+
+            let state = state.lock_guard().await;
+            let archival_state = state.chain.archival_state();
+            for (block, is_missing) in blocks.iter().zip([false, false, true]) {
+                let lacks_proof = archival_state.lacks_block_proof(block.hash()).await;
+                assert_eq!(is_missing, lacks_proof.unwrap());
+            }
+            assert_eq!(tip_hash, state.chain.tip_hash());
+        }
     }
 
     mod peer_messages {

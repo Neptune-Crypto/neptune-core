@@ -107,6 +107,7 @@ pub(crate) enum RPCServerToMain {
     PauseMiner,
     RestartMiner,
     SetTipToStoredBlock(Digest),
+    FetchMissingProofs,
 
     // Used by JSON-RPC
     BroadcastThirdPartyTx(Box<Transaction>),

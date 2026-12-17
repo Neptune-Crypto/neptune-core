@@ -25,6 +25,12 @@ pub(crate) enum MainToPeerTask {
         height: BlockHeight,
     },
 
+    /// Ask one peer for a block that is stored without its proof.
+    RequestBlockWithProof {
+        target_peer: PeerId,
+        block_hash: Digest,
+    },
+
     /// Ask one peer for its archival mutator set as of a block.
     RequestArchivalMutatorSet {
         target_peer: PeerId,
@@ -78,6 +84,7 @@ impl MainToPeerTask {
         match self {
             MainToPeerTask::Block(_) => "block",
             MainToPeerTask::RequestBlockByHeight { .. } => "req block by height",
+            MainToPeerTask::RequestBlockWithProof { .. } => "req block with proof",
             MainToPeerTask::RequestArchivalMutatorSet { .. } => "req archival mutator set",
             MainToPeerTask::PeerSynchronizationTimeout(_) => "peer sync timeout",
             MainToPeerTask::TransactionNotification(_) => "transaction notification",
@@ -100,6 +107,7 @@ impl MainToPeerTask {
             MainToPeerTask::Block(_) => true,
             MainToPeerTask::BlockProposalNotification(_) => true,
             MainToPeerTask::RequestBlockByHeight { .. } => true,
+            MainToPeerTask::RequestBlockWithProof { .. } => false,
             MainToPeerTask::RequestArchivalMutatorSet { .. } => true,
             MainToPeerTask::PeerSynchronizationTimeout(_) => true,
             MainToPeerTask::TransactionNotification(_) => true,
@@ -139,6 +147,9 @@ pub(crate) enum PeerTaskToMain {
     /// one. The peer task *must* have validated the authentication path if one
     /// is set.
     NewSyncBlock(Box<Block>, PeerId, Option<MmrMembershipProof>),
+
+    /// The answer to [`MainToPeerTask::RequestBlockWithProof`].
+    BlockWithProof(Box<Block>),
     NewPeer(PeerId),
     DroppedPeer(PeerId),
     SyncCoverage(SynchronizationBitMask, PeerId),
@@ -181,6 +192,7 @@ impl PeerTaskToMain {
             PeerTaskToMain::BlockProposal(_) => "block proposal",
             PeerTaskToMain::NewSyncTarget(_block) => "new sync target",
             PeerTaskToMain::NewSyncBlock(..) => "new sync block",
+            PeerTaskToMain::BlockWithProof(_) => "block with proof",
             PeerTaskToMain::NewPeer { .. } => "new peer",
             PeerTaskToMain::DroppedPeer(_) => "dropped peer",
             PeerTaskToMain::SyncCoverage(_, _) => "sync coverage",

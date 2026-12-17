@@ -3700,6 +3700,9 @@ impl GlobalState {
                         which was already known. Block height: {block_height}.",
                         block_file_path.to_string_lossy()
                     );
+
+                    // This copy may have the proof.
+                    self.store_block_not_tip(block).await?;
                     continue;
                 }
 
@@ -7176,6 +7179,7 @@ mod tests {
     mod import_blocks_from_directory {
 
         use neptune_consensus::block::test_helpers::invalid_empty_blocks_with_proof_size;
+        use neptune_consensus::block::BlockProof;
 
         use super::*;
 
@@ -7336,6 +7340,79 @@ mod tests {
                         new.get_block_kernel(hash).await.unwrap().as_ref()
                     );
                     assert_eq!(vec![hash], new.block_height_to_block_digests(height).await);
+                }
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn proof_can_be_added_to_a_stored_block() {
+            let network = Network::Main;
+            let genesis = Block::genesis(network);
+            let blocks = invalid_empty_blocks_with_proof_size(&genesis, 3, network, 100);
+            let without_proof = |block: &Block| {
+                Block::new(
+                    *block.header(),
+                    block.body().clone(),
+                    block.appendix().clone(),
+                    BlockProof::OnlyHash(block.proof.hash()),
+                )
+            };
+            let hash = blocks[1].hash();
+            let height = blocks[1].header().height;
+            for store_block_proofs in [false, true] {
+                let new_node = || async {
+                    let cli = cli_args::Args {
+                        store_block_proofs,
+                        ..cli_args::Args::default_with_network(network)
+                    };
+                    mock_genesis_global_state(0, WalletEntropy::devnet_wallet(), cli).await
+                };
+                let mut node = new_node().await;
+                let mut node = node.lock_guard_mut().await;
+                for block in &blocks {
+                    node.set_new_tip(without_proof(block)).await.unwrap();
+                }
+                let original = node.chain.archival_state();
+                assert!(original.lacks_block_proof(hash).await.unwrap());
+
+                // The proof is added once, and only if proofs are to be stored.
+                let block_file = original.block_dir_path().join("blk0.dat");
+                let file_size = || std::fs::metadata(&block_file).unwrap().len();
+                let original_size = file_size();
+                node.store_block_not_tip(blocks[1].clone()).await.unwrap();
+                let new_size = file_size();
+                assert_eq!(store_block_proofs, new_size > original_size);
+                for block in [blocks[1].clone(), without_proof(&blocks[1])] {
+                    node.store_block_not_tip(block).await.unwrap();
+                    assert_eq!(new_size, file_size());
+                }
+
+                // The proof is also found if the databases are rebuilt.
+                let mut rebuilt = new_node().await;
+                let mut rebuilt = rebuilt.lock_guard_mut().await;
+                let block_dir = node.chain.archival_state().block_dir_path();
+                let num_imported = rebuilt
+                    .import_blocks_from_directory(&block_dir, 0, false, None)
+                    .await
+                    .unwrap();
+                assert_eq!(blocks.len(), num_imported);
+
+                for state in [&node, &rebuilt] {
+                    let archive = state.chain.archival_state();
+                    archive.assert_consistent(&blocks[2]).await;
+                    assert_eq!(
+                        !store_block_proofs,
+                        archive.lacks_block_proof(hash).await.unwrap()
+                    );
+                    assert_eq!(
+                        store_block_proofs.then(|| blocks[1].clone()),
+                        archive.get_block_with_proof(hash).await.unwrap()
+                    );
+                    assert!(archive.lacks_block_proof(blocks[0].hash()).await.unwrap());
+                    assert_eq!(
+                        vec![hash],
+                        archive.block_height_to_block_digests(height).await
+                    );
                 }
             }
         }

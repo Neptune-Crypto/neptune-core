@@ -10,6 +10,7 @@ pub mod transfer_link_tx;
 pub mod transfer_sync_bit_mask;
 pub mod transfer_transaction;
 
+use std::collections::HashSet;
 use std::fmt::Display;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -874,6 +875,9 @@ pub struct MutablePeerState {
     /// requested.
     pub parent_requested: Option<Timestamp>,
 
+    /// The hashes of the blocks whose proofs were requested from this peer.
+    pub proofs_requested: HashSet<Digest>,
+
     /// Set when an archival mutator set is being downloaded from this peer.
     pub archival_mutator_set_download: Option<ArchivalMutatorSetDownload>,
 
@@ -888,6 +892,7 @@ impl MutablePeerState {
             highest_shared_block_height: block_height,
             fork_reconciliation_blocks: vec![],
             parent_requested: None,
+            proofs_requested: HashSet::new(),
             archival_mutator_set_download: None,
             tip_requested: None,
         }

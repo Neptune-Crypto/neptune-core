@@ -1227,6 +1227,16 @@ impl PeerLoopHandler {
         Ok(Some(new_block_height))
     }
 
+    /// Whether the message is a block whose proof was requested from this peer.
+    fn is_requested_proof(message: &PeerMessage, peer_state: &MutablePeerState) -> bool {
+        let PeerMessage::Block(block) = message else {
+            return false;
+        };
+        !peer_state.proofs_requested.is_empty()
+            && Block::try_from(*block.clone())
+                .is_ok_and(|block| peer_state.proofs_requested.contains(&block.hash()))
+    }
+
     /// Whether this peer has not sent the last requested parent in time.
     fn parent_is_overdue(&self, peer_state: &MutablePeerState) -> bool {
         const PARENT_RESPONSE_TIMEOUT: Timestamp = Timestamp::seconds(60);
@@ -2274,6 +2284,13 @@ impl PeerLoopHandler {
                         return Ok(KEEP_CONNECTION_ALIVE);
                     }
                 };
+
+                if peer_state_info.proofs_requested.remove(&block.hash()) {
+                    self.to_main_tx
+                        .send(PeerTaskToMain::BlockWithProof(block))
+                        .await?;
+                    return Ok(KEEP_CONNECTION_ALIVE);
+                }
 
                 // If sync mode is active, incoming blocks are destined for the
                 // sync loop.
@@ -3366,6 +3383,17 @@ impl PeerLoopHandler {
                 }
                 Ok(KEEP_CONNECTION_ALIVE)
             }
+            MainToPeerTask::RequestBlockWithProof {
+                target_peer,
+                block_hash,
+            } => {
+                if target_peer == self.peer_id {
+                    peer_state_info.proofs_requested.insert(block_hash);
+                    peer.send(PeerMessage::BlockRequestByHash(block_hash))
+                        .await?;
+                }
+                Ok(KEEP_CONNECTION_ALIVE)
+            }
             MainToPeerTask::RequestArchivalMutatorSet {
                 target_peer,
                 block_hash,
@@ -3704,7 +3732,10 @@ impl PeerLoopHandler {
                         );
                         continue;
                     }
-                    if frozen && peer_message.ignore_on_freeze() {
+                    if frozen
+                        && peer_message.ignore_on_freeze()
+                        && !Self::is_requested_proof(&peer_message, peer_state_info)
+                    {
                         debug!("Ignoring message because state updates have been paused.");
                         continue;
                     }
@@ -10958,6 +10989,61 @@ mod tests {
             }
 
             (to_main, latest_punishment(&setup.peer_loop_handler))
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn block_requested_with_its_proof_is_passed_on_to_the_main_loop() {
+            let blocks = valid_blocks(&Block::genesis(NETWORK), 3).await;
+            let hash = blocks[1].hash();
+            for (syncing, frozen) in itertools::iproduct!([false, true], [false, true]) {
+                let cli = cli_args::Args::default_with_network(NETWORK);
+                let mut setup = setup_with_newer_peer(cli).await;
+                if syncing {
+                    start_syncing(&mut setup, &blocks).await;
+                }
+                setup
+                    .peer_loop_handler
+                    .global_state_lock
+                    .lock_guard_mut()
+                    .await
+                    .net
+                    .freeze = frozen;
+
+                // Only the addressed peer is asked.
+                let own_id = setup.peer_loop_handler.peer_id;
+                for (target_peer, requests) in [
+                    (PeerId::random(), vec![]),
+                    (
+                        own_id,
+                        vec![Action::Write(PeerMessage::BlockRequestByHash(hash))],
+                    ),
+                ] {
+                    setup
+                        .peer_loop_handler
+                        .handle_main_task_message(
+                            MainToPeerTask::RequestBlockWithProof {
+                                target_peer,
+                                block_hash: hash,
+                            },
+                            &mut Mock::new(requests),
+                            &mut setup.peer_state,
+                        )
+                        .await
+                        .unwrap();
+                }
+
+                let message =
+                    |block: &Block| PeerMessage::Block(Box::new(block.clone().try_into().unwrap()));
+                let (other, _) = receive(&mut setup, message(&blocks[0])).await;
+                assert!(!matches!(other, Some(PeerTaskToMain::BlockWithProof(_))));
+
+                let passed_on = PeerTaskToMain::BlockWithProof(Box::new(blocks[1].clone()));
+                assert_eq!(
+                    (Some(passed_on), None),
+                    receive(&mut setup, message(&blocks[1])).await
+                );
+                assert!(setup.peer_state.proofs_requested.is_empty());
+            }
         }
 
         #[apply(shared_tokio_runtime)]

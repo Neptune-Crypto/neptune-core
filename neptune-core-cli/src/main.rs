@@ -1222,6 +1222,12 @@ async fn main() -> Result<()> {
                 }
             };
         }
+        Command::Node(NodeCommand::FetchProofsForHistoricalBlocks) => {
+            client
+                .fetch_proofs_for_historical_blocks(ctx, token)
+                .await??;
+            println!("message delivered; fetching proofs in the background.");
+        }
 
         Command::Wallet(WalletCommand::PruneAbandonedMonitoredUtxos) => {
             let prunt_res_count = client.prune_abandoned_monitored_utxos(ctx, token).await??;

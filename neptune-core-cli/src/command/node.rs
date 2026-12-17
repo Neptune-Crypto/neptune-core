@@ -28,4 +28,10 @@ pub(crate) enum NodeCommand {
         #[arg(value_parser = HexDigest::from_str)]
         digest: HexDigest,
     },
+
+    /// Fetch the proofs of all blocks that are stored without their proof.
+    ///
+    /// Runs in the background, and can be repeated if not all proofs were
+    /// found. Requires a node started with `--store-block-proofs`.
+    FetchProofsForHistoricalBlocks,
 }

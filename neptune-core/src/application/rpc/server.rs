@@ -2129,6 +2129,10 @@ pub trait RPC {
     /// canonical chain.
     async fn set_tip(token: auth::Token, indicated_tip: Digest) -> RpcResult<()>;
 
+    /// Start fetching the proofs of all canonical blocks that are stored
+    /// without them. The node must be set to store block proofs.
+    async fn fetch_proofs_for_historical_blocks(token: auth::Token) -> RpcResult<()>;
+
     /// Gracious shutdown.
     ///
     /// ```no_run
@@ -3968,6 +3972,29 @@ impl RPC for NeptuneRPCServer {
         Ok(())
     }
 
+    // Documented in trait. Do not add doc-comment.
+    async fn fetch_proofs_for_historical_blocks(
+        self,
+        _context: tarpc::context::Context,
+        token: auth::Token,
+    ) -> RpcResult<()> {
+        log_slow_scope!(fn_name!());
+        token.auth(&self.valid_tokens)?;
+
+        if !self.state.cli().store_block_proofs {
+            return Err(RpcError::Failed(
+                "the node was not started with --store-block-proofs".to_string(),
+            ));
+        }
+
+        self.rpc_server_to_main_tx
+            .send(RPCServerToMain::FetchMissingProofs)
+            .await
+            .map_err(|e| RpcError::Failed(format!("could not send message to main loop: {e}")))?;
+
+        Ok(())
+    }
+
     // documented in trait. do not add doc-comment.
     async fn list_own_coins(
         self,
@@ -5106,9 +5133,25 @@ mod tests {
             .clone()
             .prune_abandoned_monitored_utxos(ctx, token)
             .await;
+        let _ = rpc_server
+            .clone()
+            .fetch_proofs_for_historical_blocks(ctx, token)
+            .await;
         let _ = rpc_server.shutdown(ctx, token).await;
 
         Ok(())
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn proofs_are_only_fetched_if_they_are_to_be_stored() {
+        let cli = cli_args::Args::default_with_network(Network::Main);
+        assert!(!cli.store_block_proofs);
+        let rpc_server = test_rpc_server(WalletEntropy::devnet_wallet(), 0, cli).await;
+        let token = cookie_token(&rpc_server).await;
+        let response = rpc_server
+            .fetch_proofs_for_historical_blocks(context::current(), token)
+            .await;
+        assert!(matches!(response, Err(RpcError::Failed(_))));
     }
 
     #[apply(shared_tokio_runtime)]

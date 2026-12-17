@@ -637,8 +637,9 @@ impl ArchivalState {
     /// This function only stores the block to a file. It does not modify any
     /// database. It does, however, read from the block index database.
     ///
-    /// The caller should verify that the block is not already stored, otherwise
-    /// the block will be stored twice which will lead to inconsistencies.
+    /// The caller should verify that the block is not already stored, unless it
+    /// was stored without its proof. In that case, the returned pairs refer to
+    /// the new copy.
     async fn store_block(
         self: &mut ArchivalState,
         new_block: &Block,
@@ -775,7 +776,9 @@ impl ArchivalState {
         block_index_entries.push((block_record_key, block_record_value));
 
         block_index_entries.push((BlockIndexKey::LastFile, BlockIndexValue::LastFile(last_rec)));
-        blocks_at_same_height.push(new_block.hash());
+        if !blocks_at_same_height.contains(&new_block.hash()) {
+            blocks_at_same_height.push(new_block.hash());
+        }
         block_index_entries.push((
             height_record_key,
             BlockIndexValue::Height(blocks_at_same_height),
@@ -790,7 +793,11 @@ impl ArchivalState {
         is_canonical_tip: bool,
     ) -> Result<()> {
         let block_is_new = self.get_block_header(block.hash()).await.is_none();
-        let mut block_index_entries = if block_is_new {
+        let adds_proof = !block_is_new
+            && self.store_block_proofs
+            && block.has_proof()
+            && self.lacks_block_proof(block.hash()).await?;
+        let mut block_index_entries = if block_is_new || adds_proof {
             self.store_block(block).await?
         } else {
             debug!(
@@ -875,7 +882,9 @@ impl ArchivalState {
     /// tip.
     ///
     /// If block was already written to database, then this is a nop as the old
-    /// database entries and block stored on disk are considered valid.
+    /// database entries and block stored on disk are considered valid. The
+    /// exception is a block that was stored without its proof: if this node
+    /// stores proofs, it is stored again.
     pub async fn write_block_not_tip(&mut self, block: &Block) -> Result<()> {
         self.write_block_internal(block, false).await
     }
@@ -1739,6 +1748,20 @@ impl ArchivalState {
         let block = self.get_block_from_block_record(record).await?;
 
         Ok(Some(block))
+    }
+
+    /// Whether the block was written to the block files without its proof.
+    pub async fn lacks_block_proof(&self, block_digest: Digest) -> Result<bool> {
+        let Some(record) = self.get_block_record(block_digest).await else {
+            return Ok(false);
+        };
+
+        // Compare lengths, to avoid reading the proof.
+        let stored_length = record.file_location.block_length as u64;
+        let kernel: BlockKernel = self.read_stored(record).await?;
+        let no_proof = BlockProof::OnlyHash(Digest::default());
+
+        Ok(stored_length == bincode::serialized_size(&(kernel, no_proof))?)
     }
 
     /// Return the kernel of the block as identified by its digest.
