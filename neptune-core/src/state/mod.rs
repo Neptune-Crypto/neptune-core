@@ -1279,31 +1279,30 @@ impl GlobalState {
 
             info!("Block {block_height} was guessed by us, and not registered by the wallet.");
 
-            // Load entire block from disk since we need some data that we have
+            // Load block from disk since we need some data that we have
             // no other way to get.
             let block = self
                 .chain
                 .archival_state()
-                .get_block(block_hash)
+                .get_block_kernel(block_hash)
                 .await
                 .unwrap()
                 .expect("Block in archival MMR must be present on disk");
 
             let sender_randomness = block_hash;
             for (guesser_utxo, (_addition_record, aocl_index)) in block
-                .kernel
                 .guesser_fee_utxos()
                 .expect("Stored block must have guesser UTXOs")
                 .into_iter()
                 .zip_eq(guesser_rewards)
             {
-                let mutxo = MonitoredUtxo::new(
+                let mutxo = MonitoredUtxo::new_from_block_info(
                     guesser_utxo.clone(),
                     num_mps_per_mutxo,
                     aocl_index,
                     sender_randomness,
                     receiver_preimage,
-                    &block,
+                    (block_hash, block.header.timestamp, block.header.height),
                 );
                 self.wallet_state.wallet_db.insert_mutxo(mutxo).await;
 
@@ -1514,7 +1513,7 @@ impl GlobalState {
         let block = self
             .chain
             .archival_state()
-            .get_block(block_hash)
+            .get_block_kernel(block_hash)
             .await
             .unwrap()
             .expect("Block in archival MMR must be present on disk");
@@ -1529,7 +1528,7 @@ impl GlobalState {
             keys.values().collect()
         };
         self.wallet_state
-            .rescan_block_for_announced_incoming(&block, keys)
+            .rescan_block_for_announced_incoming(&block, block_hash, keys)
             .await
             .unwrap();
 
@@ -2257,20 +2256,26 @@ impl GlobalState {
         let mined_in_block = self
             .chain
             .archival_state()
-            .find_canonical_block_with_output(addition_record, max_search_depth)
+            .find_canonical_block_hash_with_output(addition_record, max_search_depth)
             .await;
         let maybe_prepared_mutxo = match mined_in_block {
-            Some(block) => {
+            Some(block_hash) => {
+                let block = self
+                    .chain
+                    .archival_state()
+                    .get_block_kernel(block_hash)
+                    .await?
+                    .expect("Block reported to contain addition record must exist");
                 let aocl_leaf_index = {
                     // Find matching AOCL leaf index that must be in this block
                     let last_aocl_index_in_block = block
-                        .mutator_set_accumulator_after()
+                        .mutator_set_accumulator_after(block_hash)
                         .expect("Block from state must have mutator set after")
                         .aocl
                         .num_leafs()
                         - 1;
                     let num_outputs_in_block: u64 = block
-                        .all_addition_records()
+                        .all_addition_records(block_hash)
                         .expect("Block from state must have addition records")
                         .len()
                         .try_into()
@@ -2288,13 +2293,13 @@ impl GlobalState {
                     haystack
                 };
 
-                let mut monitored_utxo = MonitoredUtxo::new(
+                let mut monitored_utxo = MonitoredUtxo::new_from_block_info(
                     incoming_utxo.utxo.clone(),
                     self.cli().number_of_mps_per_utxo,
                     aocl_leaf_index,
                     incoming_utxo.sender_randomness,
                     incoming_utxo.receiver_preimage,
-                    &block,
+                    (block_hash, block.header.timestamp, block.header.height),
                 );
 
                 let item = Tip5::hash(&incoming_utxo.utxo);
@@ -2320,7 +2325,7 @@ impl GlobalState {
                 if !msa.verify(item, &msmp) {
                     warn!("Claimed UTXO was already spent. Marking it as such.");
 
-                    if let Some(spending_block) = self
+                    if let Some((spending_block_hash, spending_block)) = self
                         .chain
                         .archival_state()
                         .find_canonical_block_with_input(
@@ -2329,15 +2334,14 @@ impl GlobalState {
                         )
                         .await
                     {
-                        let block_hash = spending_block.hash();
-                        let block_height = spending_block.header().height;
+                        let block_height = spending_block.header.height;
                         warn!(
-                            "Claimed UTXO was spent in block {block_hash:x}; which has height {block_height}",
+                            "Claimed UTXO was spent in block {spending_block_hash:x}; which has height {block_height}",
                         );
                         monitored_utxo.mark_as_spent(Some((
-                            spending_block.hash(),
-                            spending_block.header().timestamp,
-                            spending_block.header().height,
+                            spending_block_hash,
+                            spending_block.header.timestamp,
+                            block_height,
                         )));
                     } else {
                         error!(
@@ -2770,25 +2774,26 @@ impl GlobalState {
                 let revert_block = self
                     .chain
                     .archival_state()
-                    .get_block(revert_block_hash)
+                    .get_block_kernel(revert_block_hash)
                     .await?
                     .unwrap();
+                let parent_hash = revert_block.header.prev_block_digest;
                 let revert_block_parent = self
                     .chain
                     .archival_state()
-                    .get_block(revert_block.kernel.header.prev_block_digest)
+                    .get_block_kernel(parent_hash)
                     .await?
                     .expect("All blocks that are reverted must have a parent, since genesis block can never be reverted.");
                 let previous_mutator_set = revert_block_parent
-                    .mutator_set_accumulator_after()
+                    .mutator_set_accumulator_after(parent_hash)
                     .expect("block from state must have mutator set after")
                     .clone();
 
-                debug!("MUTXO confirmed at height {confirming_block_height}, reverting for height {} on abandoned chain", revert_block.kernel.header.height);
+                debug!("MUTXO confirmed at height {confirming_block_height}, reverting for height {} on abandoned chain", revert_block.header.height);
 
                 // revert removals
                 for removal_record in revert_block
-                    .mutator_set_update(self.cli().network)
+                    .mutator_set_update(revert_block_hash, self.cli().network)
                     .expect("Stored block must have mutator set update")
                     .removals
                     .iter()
@@ -2829,17 +2834,18 @@ impl GlobalState {
                 let apply_block = self
                     .chain
                     .archival_state()
-                    .get_block(apply_block_hash)
+                    .get_block_kernel(apply_block_hash)
                     .await?
                     .unwrap();
+                let predecessor_hash = apply_block.header.prev_block_digest;
                 let predecessor_block = self
                     .chain
                     .archival_state()
-                    .get_block(apply_block.kernel.header.prev_block_digest)
+                    .get_block_kernel(predecessor_hash)
                     .await?;
                 let mut block_msa = match &predecessor_block {
                     Some(block) => block
-                        .mutator_set_accumulator_after()
+                        .mutator_set_accumulator_after(predecessor_hash)
                         .expect("block from archival state must have mutator set after")
                         .clone(),
                     None => MutatorSetAccumulator::default(),
@@ -2848,7 +2854,7 @@ impl GlobalState {
                     additions,
                     mut removals,
                 } = apply_block
-                    .mutator_set_update(self.cli().network)
+                    .mutator_set_update(apply_block_hash, self.cli().network)
                     .expect("block from archival state must have mutator set update");
 
                 // apply additions
@@ -2885,7 +2891,10 @@ impl GlobalState {
 
                 assert_eq!(
                     block_msa.hash(),
-                    apply_block.mutator_set_accumulator_after().unwrap().hash()
+                    apply_block
+                        .mutator_set_accumulator_after(apply_block_hash)
+                        .unwrap()
+                        .hash()
                 );
             }
 
@@ -3096,21 +3105,21 @@ impl GlobalState {
             .await?;
 
         debug!("Getting parent MSA.");
-        let parent_ms_accumulator =
-            if new_tip.header().prev_block_digest == self.chain.light_state().tip().hash() {
-                // Avoid loading parent block from disk if we don't have to.
-                Some(self.chain.light_state().tip_mutator_set_after())
-            } else {
-                self.chain
-                    .archival_state()
-                    .get_tip_parent()
-                    .await
-                    .map(|parent| {
-                        parent
-                            .mutator_set_accumulator_after()
-                            .expect("block from archival state must have mutator set after")
-                    })
-            };
+        let parent_hash = new_tip.header().prev_block_digest;
+        let parent_ms_accumulator = if parent_hash == self.chain.light_state().tip().hash() {
+            // Avoid loading parent block from disk if we don't have to.
+            Some(self.chain.light_state().tip_mutator_set_after())
+        } else {
+            self.chain
+                .archival_state()
+                .get_block_kernel(parent_hash)
+                .await?
+                .map(|parent| {
+                    parent
+                        .mutator_set_accumulator_after(parent_hash)
+                        .expect("block from archival state must have mutator set after")
+                })
+        };
 
         let previous_height = self.chain.light_state().tip().header().height;
 
@@ -3584,7 +3593,8 @@ impl GlobalState {
         );
         let block_file_paths = ArchivalState::read_block_file_names_from_directory(directory)?;
         let mut num_stored_blocks = 0;
-        let mut predecessor = self.chain.tip().clone();
+        let mut predecessor = self.chain.tip().kernel.clone();
+        let mut predecessor_hash = self.chain.tip_hash();
         let network = self.cli.network;
         let canon_threshold = ConsensusRuleSet::latest_checkpoint(network);
 
@@ -3600,13 +3610,13 @@ impl GlobalState {
 
                     // Ensure we have the right predecessor, in case block data
                     // contains reorganizations.
-                    let predecessor = if prev_block_digest == predecessor.hash() {
+                    let predecessor = if prev_block_digest == predecessor_hash {
                         predecessor.clone()
                     } else {
                         match self
                             .chain
                             .archival_state()
-                            .get_block(prev_block_digest)
+                            .get_block_kernel(prev_block_digest)
                             .await?
                         {
                             Some(pred) => pred,
@@ -3617,7 +3627,12 @@ impl GlobalState {
                     };
 
                     let validity = block
-                        .validate(&predecessor, Timestamp::now(), network)
+                        .validate_against_parent_kernel(
+                            &predecessor,
+                            prev_block_digest,
+                            Timestamp::now(),
+                            network,
+                        )
                         .await;
 
                     if let Err(error) = validity {
@@ -3636,7 +3651,7 @@ impl GlobalState {
                         );
                     }
                     ensure!(
-                        block.has_proof_of_work(network, predecessor.header()),
+                        block.has_proof_of_work(network, &predecessor.header),
                         "Attempted to process a block from {} \
                         which does not have required PoW amount. \
                         Block height: {block_height}.",
@@ -3658,10 +3673,11 @@ impl GlobalState {
                     continue;
                 }
 
-                self.set_new_tip_internal(block.clone()).await.unwrap();
+                predecessor = block.kernel.clone();
+                predecessor_hash = block.hash();
+                self.set_new_tip_internal(block).await.unwrap();
                 info!("Updated state with block of height {block_height}.");
                 num_stored_blocks += 1;
-                predecessor = block;
 
                 if flush_period != 0 && num_stored_blocks % flush_period == 0 {
                     self.flush_databases().await?;

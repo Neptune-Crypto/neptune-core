@@ -20,6 +20,7 @@ use neptune_archive::archival_state::ArchivalState;
 use neptune_consensus::block::block_header::BlockHeader;
 use neptune_consensus::block::block_header::BlockHeaderWithBlockHashWitness;
 use neptune_consensus::block::block_header::HeaderToBlockHashWitness;
+use neptune_consensus::block::block_kernel::BlockKernel;
 use neptune_consensus::block::Block;
 use neptune_consensus::chaintx::link_tx::LinkTx;
 use neptune_consensus::consensus_rule_set::ConsensusRuleSet;
@@ -783,7 +784,8 @@ impl PeerLoopHandler {
     async fn handle_blocks(
         &mut self,
         received_blocks: Vec<Block>,
-        parent_of_first_block: Block,
+        parent_of_first_block: BlockKernel,
+        parent_hash: Digest,
     ) -> Result<Option<BlockHeight>> {
         debug!(
             "attempting to validate {} {}",
@@ -798,20 +800,21 @@ impl PeerLoopHandler {
         let now = self.now();
         debug!("validating with respect to current timestamp {now}");
         let mut previous_block = &parent_of_first_block;
+        let mut previous_hash = parent_hash;
 
         for new_block in &received_blocks {
             let new_block_has_proof_of_work =
-                new_block.has_proof_of_work(network, previous_block.header());
+                new_block.has_proof_of_work(network, &previous_block.header);
             debug!("new block has proof of work? {new_block_has_proof_of_work}");
             if !new_block_has_proof_of_work {
                 warn!(
                     "Received invalid proof-of-work for block of height {} from peer with IP {}",
                     new_block.kernel.header.height, self.peer_id
                 );
-                warn!("Difficulty is {}.", previous_block.kernel.header.difficulty);
+                warn!("Difficulty is {}.", previous_block.header.difficulty);
                 warn!(
                     "Proof of work should be {:x} (or more) but was {:x}.",
-                    previous_block.kernel.header.difficulty.target(),
+                    previous_block.header.difficulty.target(),
                     new_block.hash()
                 );
                 self.punish(NegativePeerSanction::InvalidBlock((
@@ -823,11 +826,12 @@ impl PeerLoopHandler {
                 return Ok(None);
             }
 
-            let new_block_is_valid = new_block.is_valid(previous_block, now, network).await;
-            debug!("new block is valid? {new_block_is_valid}");
-            if !new_block_is_valid {
+            let validity = new_block
+                .validate_against_parent_kernel(previous_block, previous_hash, now, network)
+                .await;
+            if let Err(error) = validity {
                 warn!(
-                    "Received invalid block of height {} from peer with IP {}",
+                    "Received invalid block of height {} from peer with IP {}: {error}",
                     new_block.kernel.header.height, self.peer_id
                 );
                 self.punish(NegativePeerSanction::InvalidBlock((
@@ -844,7 +848,8 @@ impl PeerLoopHandler {
                 new_block.kernel.header.timestamp.standard_format()
             );
 
-            previous_block = new_block;
+            previous_block = &new_block.kernel;
+            previous_hash = new_block.hash();
         }
 
         // Every received block is valid, so whoever served them delivered what
@@ -1061,7 +1066,7 @@ impl PeerLoopHandler {
             .await
             .chain
             .archival_state()
-            .get_block(parent_digest)
+            .get_block_kernel(parent_digest)
             .await?;
         debug!(
             "Completed parent block fetching from DB: {}",
@@ -1101,7 +1106,10 @@ impl PeerLoopHandler {
         let fork_reconciliation_event = !peer_state.fork_reconciliation_blocks.is_empty();
         peer_state.fork_reconciliation_blocks.clear();
 
-        let Some(new_block_height) = self.handle_blocks(new_blocks, parent_block).await? else {
+        let Some(new_block_height) = self
+            .handle_blocks(new_blocks, parent_block, parent_digest)
+            .await?
+        else {
             // Handling blocks was unsuccessful. Function `handle_blocks` takes
             // care of punishment. Nothing left to do here but return and keep
             // the connection open.
@@ -2230,29 +2238,26 @@ impl PeerLoopHandler {
                 // only valid for archival nodes.
                 let (first_block, _) = &authenticated_blocks[0];
                 let first_blocks_parent_digest: Digest = first_block.header.prev_block_digest;
-                let most_canonical_own_block_match: Option<Block> = self
+                let most_canonical_own_block_match = self
                     .global_state_lock
                     .lock_guard()
                     .await
                     .chain
                     .archival_state()
-                    .get_block(first_blocks_parent_digest)
+                    .get_block_kernel(first_blocks_parent_digest)
                     .await
                     .expect("Block lookup must succeed");
-                let most_canonical_own_block_match: Block = match most_canonical_own_block_match {
-                    Some(block) => block,
-                    None => {
-                        warn!("Got batch response with invalid start block");
-                        self.punish(NegativePeerSanction::BatchBlocksInvalidStartHeight)
-                            .await?;
-                        return Ok(KEEP_CONNECTION_ALIVE);
-                    }
+                let Some(most_canonical_own_block_match) = most_canonical_own_block_match else {
+                    warn!("Got batch response with invalid start block");
+                    self.punish(NegativePeerSanction::BatchBlocksInvalidStartHeight)
+                        .await?;
+                    return Ok(KEEP_CONNECTION_ALIVE);
                 };
 
                 // Convert all blocks to Block objects
                 debug!(
                     "Found own block of height {} to match received batch",
-                    most_canonical_own_block_match.kernel.header.height
+                    most_canonical_own_block_match.header.height
                 );
                 let mut received_blocks = vec![];
                 for (t_block, membership_proof) in authenticated_blocks {
@@ -2279,8 +2284,12 @@ impl PeerLoopHandler {
                 }
 
                 // Get the latest block that we know of and handle all received blocks
-                self.handle_blocks(received_blocks, most_canonical_own_block_match)
-                    .await?;
+                self.handle_blocks(
+                    received_blocks,
+                    most_canonical_own_block_match,
+                    first_blocks_parent_digest,
+                )
+                .await?;
 
                 // Reward happens as part of `handle_blocks`.
 
@@ -4359,7 +4368,7 @@ mod tests {
 
             assert!(
                 peer_loop_handler
-                    .handle_blocks(vec![invalid_pow], genesis.clone())
+                    .handle_blocks(vec![invalid_pow], genesis.kernel.clone(), genesis.hash())
                     .await
                     .unwrap()
                     .is_none(),
@@ -4369,7 +4378,7 @@ mod tests {
             assert_eq!(
                 BlockHeight::genesis().next(),
                 peer_loop_handler
-                    .handle_blocks(vec![valid_pow], genesis.clone())
+                    .handle_blocks(vec![valid_pow], genesis.kernel.clone(), genesis.hash())
                     .await
                     .unwrap()
                     .unwrap(),

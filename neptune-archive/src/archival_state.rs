@@ -47,6 +47,7 @@ use neptune_primitives::data_directory::DataDirectory;
 use neptune_primitives::network::Network;
 use num_traits::CheckedSub;
 use num_traits::Zero;
+use serde::de::DeserializeOwned;
 use tasm_lib::prelude::Tip5;
 use tasm_lib::triton_vm::prelude::BFieldElement;
 use tasm_lib::triton_vm::proof::Claim;
@@ -993,15 +994,15 @@ impl ArchivalState {
                     .index_block(new_block)
                     .await;
             } else {
-                let missing = self
-                    .get_block(missing)
+                let missing_kernel = self
+                    .get_block_kernel(missing)
                     .await
                     .expect("Fetching block must succeed")
                     .expect("missing block must exist before processed by UTXO index");
                 self.utxo_index
                     .as_mut()
                     .unwrap()
-                    .index_block(&missing)
+                    .index_block_kernel(&missing_kernel, missing)
                     .await;
             }
         }
@@ -1017,6 +1018,15 @@ impl ArchivalState {
         &self,
         block_record: BlockRecord,
     ) -> Result<Block> {
+        self.read_stored(block_record).await
+    }
+
+    /// Read what starts where the block record points to: either the block, or
+    /// only its kernel, as that is what a stored block begins with.
+    async fn read_stored<T: DeserializeOwned + Send + 'static>(
+        &self,
+        block_record: BlockRecord,
+    ) -> Result<T> {
         let block_file_path: PathBuf = self
             .data_dir
             .block_file_path(block_record.file_location.file_index);
@@ -1246,32 +1256,6 @@ impl ArchivalState {
         Ok(block_infos)
     }
 
-    /// Returns the 1st block containing this addition record. Returns
-    /// `None` if no canonical block with this output is known.
-    ///
-    /// searches max `max_search_depth` from tip for a matching transaction
-    /// output. Unless the node maintain a UTXO index in which case all blocks
-    /// are searched and this parameter is ignored.
-    ///
-    /// If `max_search_depth` is set to `None`, then all blocks are searched
-    /// until a match is found. A `max_search_depth` of `Some(0)` will only
-    /// consider the tip.
-    pub async fn find_canonical_block_with_output(
-        &self,
-        output: AdditionRecord,
-        max_search_depth: Option<u64>,
-    ) -> Option<Block> {
-        let block_hash = self
-            .find_canonical_block_hash_with_output(output, max_search_depth)
-            .await?;
-        Some(
-            self.get_block(block_hash)
-                .await
-                .expect("Database reading of block must succeed")
-                .expect("Block reported to contain addition record must exist"),
-        )
-    }
-
     /// Returns the 1st block hash containing this addition record. Returns
     /// `None` if no canonical block with this output is known.
     ///
@@ -1284,7 +1268,7 @@ impl ArchivalState {
     /// consider the tip.
     ///
     /// Never loads blocks from disk, so performance should be good.
-    pub(crate) async fn find_canonical_block_hash_with_output(
+    pub async fn find_canonical_block_hash_with_output(
         &self,
         output: AdditionRecord,
         max_search_depth: Option<u64>,
@@ -1326,8 +1310,8 @@ impl ArchivalState {
         None
     }
 
-    /// Returns the block containing this input. Returns `None` if no canonical
-    /// block with this input is known.
+    /// Returns the hash and the kernel of the block containing this input.
+    /// Returns `None` if no canonical block with this input is known.
     ///
     /// searches max `max_search_depth` from tip for a matching transaction
     /// input.
@@ -1339,7 +1323,7 @@ impl ArchivalState {
         &self,
         input: AbsoluteIndexSet,
         max_search_depth: Option<u64>,
-    ) -> Option<Block> {
+    ) -> Option<(Digest, BlockKernel)> {
         let block_heights = match &self.utxo_index {
             Some(utxo_index) => {
                 let heights = utxo_index
@@ -1364,18 +1348,24 @@ impl ArchivalState {
         };
 
         for block_height in block_heights {
+            let block_hash = self
+                .archival_block_mmr
+                .ammr()
+                .get_leaf_async(block_height)
+                .await;
             let block = self
-                .canonical_block_by_height(block_height.into())
+                .get_block_kernel(block_hash)
                 .await
+                .expect("Block loading must work")
                 .expect("Canonical block with in-range height must exist");
             if block
-                .body()
+                .body
                 .transaction_kernel
                 .inputs
                 .iter()
                 .any(|rr| rr.absolute_indices == input)
             {
-                return Some(block);
+                return Some((block_hash, block));
             }
         }
 
@@ -1570,33 +1560,20 @@ impl ArchivalState {
         }
     }
 
-    /// Return the header of tip, without loading a whole block from disk.
-    pub(crate) async fn tip_header(&self) -> BlockHeader {
-        let tip_digest = self
-            .block_index_db
+    /// Return the hash of the tip, without loading a block from disk.
+    async fn tip_digest(&self) -> Digest {
+        self.block_index_db
             .get(BlockIndexKey::BlockTipDigest)
             .await
             .unwrap_or_else(|| BlockIndexValue::BlockTipDigest(self.genesis_block().hash()))
-            .as_tip_digest();
-
-        self.get_block_header(tip_digest)
-            .await
-            .expect("Header must be known for tip.")
+            .as_tip_digest()
     }
 
-    /// Return parent of tip block. Returns `None` iff tip is genesis block.
-    pub async fn get_tip_parent(&self) -> Option<Block> {
-        let tip_header = self.tip_header().await;
-        if tip_header.height.is_genesis() {
-            return None;
-        }
-
-        let parent = self
-            .get_block(tip_header.prev_block_digest)
+    /// Return the header of tip, without loading a whole block from disk.
+    pub(crate) async fn tip_header(&self) -> BlockHeader {
+        self.get_block_header(self.tip_digest().await)
             .await
-            .expect("Fetching indicated block must succeed");
-
-        Some(parent.expect("Indicated block must exist"))
+            .expect("Header must be known for tip.")
     }
 
     /// Whether the block identified by digest is stored, or is the genesis
@@ -1677,6 +1654,21 @@ impl ArchivalState {
         Ok(Some(block))
     }
 
+    /// Return the kernel of the block as identified by its digest.
+    ///
+    /// Return:
+    ///  - `Ok(Some(kernel))` in case of success.
+    ///  - `Ok(None)` if the block does not live in archival state.
+    ///  - `Err(_)` if there was a problem reading from archival state.
+    pub async fn get_block_kernel(&self, block_digest: Digest) -> Result<Option<BlockKernel>> {
+        let Some(record) = self.get_block_record(block_digest).await else {
+            return Ok((self.genesis_block.hash() == block_digest)
+                .then(|| self.genesis_block.kernel.clone()));
+        };
+
+        Ok(Some(self.read_stored(record).await?))
+    }
+
     /// Return the (block kernel, proof leaf) as identified by block hash.
     ///
     /// The proof leaf is the MAST hash leaf of the proof that is used to
@@ -1702,15 +1694,12 @@ impl ArchivalState {
             return Ok(maybe_genesis_block);
         };
 
-        // Fetch block from disk
-        let block = self.get_block_from_block_record(record).await?;
+        // Fetch kernel from disk
+        let kernel = self.read_stored(record).await?;
 
         // Perf: avoid recalculating the proof leaf. Just read it from the
         // block record.
-        Ok(Some((
-            block.kernel.clone(),
-            Some(record.block_hash_witness.proof_leaf()),
-        )))
+        Ok(Some((kernel, Some(record.block_hash_witness.proof_leaf()))))
     }
 
     /// Return the canonical block with the given height. None if no height of
@@ -1931,21 +1920,17 @@ impl ArchivalState {
         // map) will be set to `None` because AOCL leaf indices are only defined
         // for confirmed outputs.
         else {
-            let block = self
-                .get_block_from_block_record(block_record)
-                .await
+            let block: BlockKernel = self.read_stored(block_record).await.unwrap_or_else(|e| {
+                panic!("could not read block from database: {e}");
+            });
+            let addition_records = block
+                .all_addition_records(block_digest)
                 .unwrap_or_else(|e| {
-                    panic!("could not read block from database: {e}");
-                });
-            let transaction_addition_records = block.body().transaction_kernel.outputs.clone();
-            let guesser_addition_records =
-                block.guesser_fee_addition_records().unwrap_or_else(|e| {
                     panic!("stored block is invalid: {e}");
                 });
             Some(
-                transaction_addition_records
+                addition_records
                     .into_iter()
-                    .chain(guesser_addition_records)
                     .map(|ar| (ar, None))
                     .collect::<HashMap<_, _>>(),
             )
@@ -2035,18 +2020,23 @@ impl ArchivalState {
     /// # Warning
     ///
     /// This can be a very expensive function to run if it's called with a high
-    /// max search depth, as it loads all the blocks in the search path into
-    /// memory. A max search depth of 0 means that only the tip is checked.
+    /// max search depth, as it loads the kernels of all the blocks in the
+    /// search path into memory. A max search depth of 0 means that only the tip
+    /// is checked.
     pub async fn ancestor_mutator_set(
         &self,
         mutator_set_hash: Digest,
         max_search_depth: usize,
     ) -> Option<MutatorSetAccumulator> {
         let mut search_depth = 0;
-        let mut haystack = self.get_tip().await;
+        let mut block_hash = self.tip_digest().await;
         loop {
+            let haystack = self
+                .get_block_kernel(block_hash)
+                .await
+                .expect("Must succeed in reading block")?;
             let haystack_msa = haystack
-                .mutator_set_accumulator_after()
+                .mutator_set_accumulator_after(block_hash)
                 .expect("Block from state must have mutator set after");
             if haystack_msa.hash() == mutator_set_hash {
                 return Some(haystack_msa);
@@ -2056,10 +2046,7 @@ impl ArchivalState {
             if search_depth > max_search_depth {
                 return None;
             }
-            haystack = self
-                .get_block(haystack.header().prev_block_digest)
-                .await
-                .expect("Must succeed in reading block")?;
+            block_hash = haystack.header.prev_block_digest;
         }
     }
 
@@ -2201,25 +2188,25 @@ impl ArchivalState {
         for digest in backwards {
             // Roll back mutator set
             let rollback_block = self
-                .get_block(digest)
+                .get_block_kernel(digest)
                 .await
                 .expect("Fetching block must succeed")
                 .unwrap();
 
             debug!(
                 "Updating mutator set: rolling back block with height {}",
-                rollback_block.header().height
+                rollback_block.header.height
             );
 
             // Roll back all removal records contained in block
             self.archival_mutator_set
                 .ams_mut()
-                .revert_batch_remove(&rollback_block.kernel.removal_index_sets())
+                .revert_batch_remove(&rollback_block.removal_index_sets())
                 .await;
 
             // Roll back all addition records contained in block
             let additions = rollback_block
-                .all_addition_records()
+                .all_addition_records(digest)
                 .expect("Block from state must have addition records");
             for addition_record in additions.iter().rev() {
                 assert!(
@@ -2241,45 +2228,41 @@ impl ArchivalState {
             let apply_forward_block = if digest == new_block.hash() {
                 // Avoid reading from disk if block to be applied is the block
                 // with which this function is invoked.
-                new_block.to_owned()
+                new_block.kernel.clone()
             } else {
-                self.get_block(digest)
+                self.get_block_kernel(digest)
                     .await
                     .expect("Fetching block must succeed")
                     .unwrap()
             };
             debug!(
                 "Updating mutator set: adding block with height {}.  Mined: {}",
-                apply_forward_block.header().height,
-                apply_forward_block
-                    .kernel
-                    .header
-                    .timestamp
-                    .standard_format()
+                apply_forward_block.header.height,
+                apply_forward_block.header.timestamp.standard_format()
             );
 
             // Apply removals, with a defense-in-depth sanity check
             if let Err(double_spend) = self
                 .archival_mutator_set
                 .ams_mut()
-                .batch_remove(&apply_forward_block.kernel.removal_index_sets())
+                .batch_remove(&apply_forward_block.removal_index_sets())
                 .await
             {
                 // Set right sync label on failure.
                 self.archival_mutator_set
-                    .set_sync_label(apply_forward_block.header().prev_block_digest)
+                    .set_sync_label(apply_forward_block.header.prev_block_digest)
                     .await;
                 self.archival_mutator_set.persist().await;
                 bail!(
                     "Block {:x} at height {} spends an input twice: {double_spend:?}",
-                    apply_forward_block.hash(),
-                    apply_forward_block.header().height
+                    digest,
+                    apply_forward_block.header.height
                 );
             }
 
             // Add items, thus adding the output UTXOs to the mutator set
             let additions = apply_forward_block
-                .all_addition_records()
+                .all_addition_records(digest)
                 .expect("Block from state must have addition records");
             for addition_record in &additions {
                 self.archival_mutator_set
@@ -2334,7 +2317,7 @@ impl ArchivalState {
         let claims_pool = INITIAL_BLOCK_SUBSIDY
             .scalar_mul(u32::try_from(NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT).unwrap());
 
-        let block_height = self.get_tip().await.header().height;
+        let block_height = self.tip_header().await.height;
         let mined_liquid = Block::mined_immediately_liquid_supply(block_height);
         let mined_released = Block::mined_timelocked_and_released_supply(block_height);
 
@@ -2435,7 +2418,7 @@ impl ArchivalState {
                     canonical_block_digest = candidate_block_digest;
                 }
             }
-            let Ok(Some(block)) = self.get_block(canonical_block_digest).await else {
+            let Ok(Some(block)) = self.get_block_kernel(canonical_block_digest).await else {
                 debug!(
                     "Burn {}/{} could not be validated because no block with \
                     digest {canonical_block_digest:x} was found.",
@@ -2445,7 +2428,7 @@ impl ArchivalState {
             };
 
             // Get output.
-            let Some(&output) = block.body().transaction_kernel.outputs.get(output_index) else {
+            let Some(&output) = block.body.transaction_kernel.outputs.get(output_index) else {
                 debug!(
                     "Burn {}/{} could not be validated because referenced \
                     block does not contain any outputs with the given index \
@@ -2470,13 +2453,13 @@ impl ArchivalState {
                 );
                 authentic_burns.push(utxo);
             } else if block
-                .body()
+                .body
                 .transaction_kernel
                 .outputs
                 .contains(&addition_record)
             {
                 let correct_index = block
-                    .body()
+                    .body
                     .transaction_kernel
                     .outputs
                     .iter()
@@ -2633,6 +2616,21 @@ impl ArchivalState {
 /// Test-support consistency checks for [`ArchivalState`].
 #[cfg(any(test, feature = "test-helpers"))]
 impl ArchivalState {
+    /// Return parent of tip block. Returns `None` iff tip is genesis block.
+    pub async fn get_tip_parent(&self) -> Option<Block> {
+        let tip_header = self.tip_header().await;
+        if tip_header.height.is_genesis() {
+            return None;
+        }
+
+        let parent = self
+            .get_block(tip_header.prev_block_digest)
+            .await
+            .expect("Fetching indicated block must succeed");
+
+        Some(parent.expect("Indicated block must exist"))
+    }
+
     pub(crate) async fn is_consistent(&self, expected_tip: &Block) -> bool {
         let expected_tip_digest = expected_tip.hash();
 
@@ -3126,6 +3124,35 @@ mod tests {
 
     #[traced_test]
     #[apply(shared_tokio_runtime)]
+    async fn kernel_of_every_stored_block_can_be_read() {
+        let network = Network::Main;
+        let mut archive = make_test_archival_state(network, false).await;
+        let genesis = Block::genesis(network);
+        let block_1 = invalid_empty_block_with_proof_size(&genesis, network, 62);
+        let block_2 = invalid_empty_block_with_proof_size(&block_1, network, 5);
+        archive.set_new_tip(&block_1).await.unwrap();
+        assert!(
+            archive
+                .get_block_kernel(block_2.hash())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        archive.set_new_tip(&block_2).await.unwrap();
+
+        for block in [genesis, block_1, block_2] {
+            let block_hash = block.hash();
+            let kernel = archive.get_block_kernel(block_hash).await.unwrap().unwrap();
+            assert_eq!(block.kernel, kernel);
+            assert_eq!(
+                block.mutator_set_accumulator_after().unwrap(),
+                kernel.mutator_set_accumulator_after(block_hash).unwrap()
+            );
+        }
+    }
+
+    #[traced_test]
+    #[apply(shared_tokio_runtime)]
     async fn archival_state_init_test() -> Result<()> {
         // Verify that archival mutator set is populated with outputs from genesis block
         let network = Network::RegTest;
@@ -3321,10 +3348,10 @@ mod tests {
 
             for ar in &addition_records {
                 let found_block = archival_state
-                    .find_canonical_block_with_output(*ar, None)
+                    .find_canonical_block_hash_with_output(*ar, None)
                     .await
                     .unwrap();
-                assert_eq!(genesis_block.hash(), found_block.hash());
+                assert_eq!(genesis_block.hash(), found_block);
             }
         }
     }
@@ -3340,10 +3367,10 @@ mod tests {
 
         for ar in &genesis_outputs {
             let found_block = archival_state
-                .find_canonical_block_with_output(*ar, Some(0))
+                .find_canonical_block_hash_with_output(*ar, Some(0))
                 .await
                 .unwrap();
-            assert_eq!(genesis.hash(), found_block.hash());
+            assert_eq!(genesis.hash(), found_block);
         }
 
         let block1 = invalid_empty_block(&Block::genesis(network), network);
@@ -3352,7 +3379,7 @@ mod tests {
         for ar in &genesis_outputs {
             assert!(
                 archival_state
-                    .find_canonical_block_with_output(*ar, Some(0))
+                    .find_canonical_block_hash_with_output(*ar, Some(0))
                     .await
                     .is_none(),
                 "No match when block is buried to deep and UTXO index is not maintained"
@@ -3363,20 +3390,18 @@ mod tests {
             assert_eq!(
                 genesis.hash(),
                 archival_state
-                    .find_canonical_block_with_output(*ar, Some(1))
+                    .find_canonical_block_hash_with_output(*ar, Some(1))
                     .await
-                    .unwrap()
-                    .hash(),
+                    .unwrap(),
                 "Must match when search depth is set high enough"
             );
 
             assert_eq!(
                 genesis.hash(),
                 archival_state
-                    .find_canonical_block_with_output(*ar, Some(100))
+                    .find_canonical_block_hash_with_output(*ar, Some(100))
                     .await
-                    .unwrap()
-                    .hash(),
+                    .unwrap(),
                 "Must match when search depth exceeds tip height"
             );
         }
@@ -5623,7 +5648,7 @@ mod tests {
                 for ar in &addition_records {
                     prop_assert!(
                         archival_state
-                            .find_canonical_block_with_output(*ar, None)
+                            .find_canonical_block_hash_with_output(*ar, None)
                             .await
                             .is_none()
                     );
@@ -5639,10 +5664,10 @@ mod tests {
 
                 for ar in &addition_records {
                     let found_block = archival_state
-                        .find_canonical_block_with_output(*ar, None)
+                        .find_canonical_block_hash_with_output(*ar, None)
                         .await
                         .unwrap();
-                    prop_assert_eq!(block1.hash(), found_block.hash());
+                    prop_assert_eq!(block1.hash(), found_block);
                 }
             }
         }
@@ -5698,11 +5723,11 @@ mod tests {
                 archival_state.set_new_tip(&block1a).await.unwrap();
 
                 for input in block1a_inputs.clone() {
-                    let found_block = archival_state
+                    let (found_block, _) = archival_state
                         .find_canonical_block_with_input(input, None)
                         .await
                         .unwrap();
-                    assert_eq!(block1a.hash(), found_block.hash());
+                    assert_eq!(block1a.hash(), found_block);
                 }
 
                 // Ensure we only report on canonical blocks
@@ -5730,11 +5755,11 @@ mod tests {
                     } else {
                         assert!(res_search_depth_0.is_none());
                     }
-                    let found_block = archival_state
+                    let (found_block, _) = archival_state
                         .find_canonical_block_with_input(input, Some(1))
                         .await
                         .unwrap();
-                    assert_eq!(block1a.hash(), found_block.hash());
+                    assert_eq!(block1a.hash(), found_block);
                 }
             }
         }

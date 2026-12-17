@@ -70,6 +70,7 @@ use crate::block::block_body::BlockBodyField;
 use crate::block::block_body::NUM_GUESSER_FEE_OUTPUTS;
 use crate::block::block_header::BlockHeader;
 use crate::block::block_header::BlockPow;
+use crate::block::block_kernel::BlockKernel;
 use crate::block::block_validation_error::BlockValidationRule;
 use crate::block::pow::LustrationStatus;
 use crate::block::pow::PowValidationError;
@@ -326,20 +327,21 @@ impl ParentBlockInfo {
     /// Describe this block the way that the output of the `PredecessorIsValid`
     /// program execution describes its parent.
     pub fn of_block(
-        prev_block: &Block,
+        prev_block: &BlockKernel,
+        prev_block_hash: Digest,
         work_since_activation: ProofOfWork,
         activation_parent_hash: Digest,
     ) -> Self {
-        let header = prev_block.header();
+        let header = prev_block.header;
         // The mutator set the next block's transaction is built on. A
         // previous block whose fee is negative is rejected regardless, so
         // any value serves for it.
         let mutator_set_after_prev_block = prev_block
-            .mutator_set_accumulator_after()
+            .mutator_set_accumulator_after(prev_block_hash)
             .map(|mutator_set| mutator_set.hash())
             .unwrap_or_default();
         Self {
-            hash: prev_block.hash(),
+            hash: prev_block_hash,
             lustration_status: header.pow.lustration_status().ok(),
             timestamp: header.timestamp,
             cumulative_proof_of_work: header.cumulative_proof_of_work,
@@ -542,12 +544,13 @@ impl PredecessorIsValid {
     /// run prior to activation.
     pub fn parent_block_info(
         &self,
-        prev_block: &Block,
+        prev_block: &BlockKernel,
+        prev_block_hash: Digest,
         current_epochs: &EpochTable,
         genesis_digest: Digest,
     ) -> ParentBlockInfo {
-        let own_claim = if prev_block.header().height < current_epochs.activation_height()
-            || prev_block.hash() == genesis_digest
+        let own_claim = if prev_block.header.height < current_epochs.activation_height()
+            || prev_block_hash == genesis_digest
         {
             None
         } else {
@@ -558,8 +561,8 @@ impl PredecessorIsValid {
                     Self::is_own_claim_about(
                         self.hash(),
                         claim,
-                        prev_block.body().mast_hash(),
-                        prev_block.header().height,
+                        prev_block.body.mast_hash(),
+                        prev_block.header.height,
                         genesis_digest,
                         current_epochs,
                     )
@@ -567,11 +570,16 @@ impl PredecessorIsValid {
                 .and_then(|claim| Self::parse_output(&claim.output))
         };
         let work_since_activation = own_claim
-            .map_or_default(|parent| parent.work_since_activation + prev_block.header().difficulty);
+            .map_or_default(|parent| parent.work_since_activation + prev_block.header.difficulty);
         let activation_parent_hash =
-            own_claim.map_or_else(|| prev_block.hash(), |parent| parent.activation_parent_hash);
+            own_claim.map_or(prev_block_hash, |parent| parent.activation_parent_hash);
 
-        ParentBlockInfo::of_block(prev_block, work_since_activation, activation_parent_hash)
+        ParentBlockInfo::of_block(
+            prev_block,
+            prev_block_hash,
+            work_since_activation,
+            activation_parent_hash,
+        )
     }
 
     /// Returns true if the claim is about this program, with the specified
@@ -668,7 +676,12 @@ impl PredecessorIsValid {
             epochs,
         );
         let output = self
-            .parent_block_info(prev_block, epochs, genesis_digest)
+            .parent_block_info(
+                &prev_block.kernel,
+                prev_block.hash(),
+                epochs,
+                genesis_digest,
+            )
             .encode();
 
         Claim::new(self.hash())

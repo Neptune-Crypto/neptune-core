@@ -679,12 +679,7 @@ impl Block {
     pub fn mutator_set_accumulator_after(
         &self,
     ) -> Result<MutatorSetAccumulator, BlockValidationError> {
-        let guesser_fee_addition_records = self.guesser_fee_addition_records()?;
-        let msa = self
-            .body()
-            .mutator_set_accumulator_after(guesser_fee_addition_records);
-
-        Ok(msa)
+        self.kernel.mutator_set_accumulator_after(self.hash())
     }
 
     #[inline]
@@ -915,21 +910,42 @@ impl Block {
         now: Timestamp,
         network: Network,
     ) -> Result<(), BlockValidationError> {
+        self.validate_against_parent_kernel(
+            &previous_block.kernel,
+            previous_block.hash(),
+            now,
+            network,
+        )
+        .await
+    }
+
+    /// Like [`Self::validate`], for a previous block whose proof is not known.
+    ///
+    /// The caller must ensure that `parent_hash` is the hash of the block that
+    /// the kernel belongs to.
+    pub async fn validate_against_parent_kernel(
+        &self,
+        parent: &BlockKernel,
+        parent_hash: Digest,
+        now: Timestamp,
+        network: Network,
+    ) -> Result<(), BlockValidationError> {
         // 0.a)
-        if previous_block.header().height.next() != self.header().height {
+        if parent.header.height.next() != self.header().height {
             return Err(BlockValidationError::BlockHeight);
         }
 
-        let parent_mutator_set = previous_block.mutator_set_accumulator_after()?;
+        let parent_mutator_set = parent.mutator_set_accumulator_after(parent_hash)?;
         let parent_info = PredecessorIsValid::new().parent_block_info(
-            previous_block,
+            parent,
+            parent_hash,
             &ConsensusRuleSet::epoch_table(network),
             Block::genesis_digest(network),
         );
         self.validate_except_proof(
             &parent_info,
             &parent_mutator_set,
-            Some(&previous_block.body().block_mmr_accumulator),
+            Some(&parent.body.block_mmr_accumulator),
             now,
             network,
         )?;
@@ -2125,7 +2141,8 @@ pub(crate) mod tests {
         ) -> Result<(), BlockValidationError> {
             let parent_mutator_set = previous_block.mutator_set_accumulator_after()?;
             let parent_info = PredecessorIsValid::new().parent_block_info(
-                previous_block,
+                &previous_block.kernel,
+                previous_block.hash(),
                 &ConsensusRuleSet::epoch_table(network),
                 Block::genesis_digest(network),
             );

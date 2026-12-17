@@ -63,7 +63,7 @@ async fn print_block_claims(min_height: u64, max_height: u64, network: Option<Ne
     let tip_height = tip.header().height.value();
     for block_height in min_height..=max_height {
         let block = match block_height {
-            0 => genesis.clone(),
+            0 => genesis.kernel.clone(),
             bh if (1..tip_height).contains(&bh) => {
                 let block_digest = archival_state
                     .archival_block_mmr
@@ -71,12 +71,12 @@ async fn print_block_claims(min_height: u64, max_height: u64, network: Option<Ne
                     .get_leaf_async(bh)
                     .await;
                 archival_state
-                    .get_block(block_digest)
+                    .get_block_kernel(block_digest)
                     .await
                     .expect("good archive")
                     .expect("block is known")
             }
-            bh if bh == tip_height => tip.clone(),
+            bh if bh == tip_height => tip.kernel.clone(),
             _ => break,
         };
 
@@ -85,7 +85,7 @@ async fn print_block_claims(min_height: u64, max_height: u64, network: Option<Ne
         }
 
         let consensus_rule_set = ConsensusRuleSet::infer_from(network, block_height.into());
-        let claim = BlockProgram::claim(block.body(), block.appendix(), consensus_rule_set);
+        let claim = BlockProgram::claim(&block.body, block.appendix(), consensus_rule_set);
         let claim_bytes = bincode::serialize(&claim).expect("can serialize claim");
         let claim_hex = claim_bytes.into_iter().map(|b| format!("{b:02x}")).join("");
         println!("{block_height} {claim_hex}",);

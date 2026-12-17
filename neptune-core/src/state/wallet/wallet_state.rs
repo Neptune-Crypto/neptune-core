@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use itertools::Itertools;
+use neptune_consensus::block::block_kernel::BlockKernel;
 use neptune_consensus::block::mutator_set_update::MutatorSetUpdate;
 use neptune_consensus::block::Block;
 use neptune_consensus::transaction::transaction_kernel::TransactionKernel;
@@ -1816,7 +1817,8 @@ impl WalletState {
     ///  - A vector of `IncomingUtxoRecoveryData` for all new incoming UTXOs.
     async fn process_outputs_no_maintain_mps(
         &mut self,
-        block: &Block,
+        block: &BlockKernel,
+        block_hash: Digest,
         incoming: &HashMap<AdditionRecord, IncomingUtxo>,
         mut aocl_leaf_count: u64,
         num_mps_per_utxo: usize,
@@ -1824,14 +1826,10 @@ impl WalletState {
         let mut recovery_data = vec![];
 
         let MutatorSetUpdate { additions, .. } = block
-            .mutator_set_update(self.configuration.network())
+            .mutator_set_update(block_hash, self.configuration.network())
             .expect("Block received as argument must have mutator set update");
 
-        let block_info = (
-            block.hash(),
-            block.header().timestamp,
-            block.header().height,
-        );
+        let block_info = (block_hash, block.header.timestamp, block.header.height);
 
         // Iterate twice for duplicate addition records; both should be
         // received properly.
@@ -1847,8 +1845,8 @@ impl WalletState {
                 info!(
                     "Received UTXO in block {:x}, height {}\nvalue = {}\n\
                     is guesser fee: {is_guesser_fee}\ntime-lock: {}\n\n",
-                    block.hash(),
-                    block.kernel.header.height,
+                    block_hash,
+                    block.header.height,
                     utxo.get_native_currency_amount(),
                     utxo.release_date()
                         .map(|t| t.standard_format())
@@ -1856,13 +1854,13 @@ impl WalletState {
                 );
 
                 let aocl_index = aocl_leaf_count;
-                let mutxo = MonitoredUtxo::new(
+                let mutxo = MonitoredUtxo::new_from_block_info(
                     utxo.clone(),
                     num_mps_per_utxo,
                     aocl_index,
                     sender_randomness,
                     receiver_preimage,
-                    block,
+                    block_info,
                 );
                 let strong_key = mutxo.strong_utxo_key();
 
@@ -2004,7 +2002,8 @@ impl WalletState {
         } else {
             let recovery_list = self
                 .process_outputs_no_maintain_mps(
-                    block,
+                    &block.kernel,
+                    block.hash(),
                     &incoming,
                     msa_state.aocl.num_leafs(),
                     self.configuration.num_mps_per_utxo,
@@ -2042,17 +2041,14 @@ impl WalletState {
     /// previously known to the wallet.
     pub(crate) async fn rescan_block_for_announced_incoming(
         &mut self,
-        block: &Block,
+        block: &BlockKernel,
+        block_hash: Digest,
         keys: HashSet<&SpendingKey>,
     ) -> Result<()> {
-        debug!(
-            "Re-scanning block {:x} for UTXOs bound to any own keys.",
-            block.hash(),
-        );
+        debug!("Re-scanning block {block_hash:x} for UTXOs bound to any own keys.");
 
-        let block_hash = block.hash();
-        let block_height = block.header().height;
-        let tx_kernel = block.body().transaction_kernel();
+        let block_height = block.header.height;
+        let tx_kernel = block.body.transaction_kernel();
 
         // Scan.
         let incoming_utxos = Self::scan_block_for_utxos_announced_to_given_keys(tx_kernel, keys);
@@ -2095,17 +2091,20 @@ impl WalletState {
         );
 
         // Update database
-        let aocl_num_leafs_before_this_block =
-            block.mutator_set_accumulator_after()?.aocl.num_leafs()
-                - u64::try_from(
-                    block
-                        .mutator_set_update(self.configuration.network())?
-                        .additions
-                        .len(),
-                )?;
+        let aocl_num_leafs_before_this_block = block
+            .mutator_set_accumulator_after(block_hash)?
+            .aocl
+            .num_leafs()
+            - u64::try_from(
+                block
+                    .mutator_set_update(block_hash, self.configuration.network())?
+                    .additions
+                    .len(),
+            )?;
         let recovery_list = self
             .process_outputs_no_maintain_mps(
                 block,
+                block_hash,
                 &incoming_hashmap,
                 aocl_num_leafs_before_this_block,
                 self.configuration.num_mps_per_utxo,

@@ -243,11 +243,11 @@ impl RpcApi for RpcServer {
             Some(digest) => state
                 .chain
                 .archival_state()
-                .get_block(digest)
+                .get_block_kernel(digest)
                 .await
                 .unwrap()
                 .as_ref()
-                .map(|b| (&b.kernel).into()),
+                .map(|b| b.into()),
             None => None,
         };
 
@@ -265,11 +265,10 @@ impl RpcApi for RpcServer {
             Some(digest) => state
                 .chain
                 .archival_state()
-                .get_block(digest)
+                .get_block_header(digest)
                 .await
-                .unwrap()
                 .as_ref()
-                .map(|b| b.header().into()),
+                .map(|header| header.into()),
             None => None,
         };
 
@@ -287,11 +286,11 @@ impl RpcApi for RpcServer {
             Some(digest) => state
                 .chain
                 .archival_state()
-                .get_block(digest)
+                .get_block_kernel(digest)
                 .await
                 .unwrap()
                 .as_ref()
-                .map(|b| b.body().into()),
+                .map(|b| (&b.body).into()),
             None => None,
         };
 
@@ -309,11 +308,11 @@ impl RpcApi for RpcServer {
             Some(digest) => state
                 .chain
                 .archival_state()
-                .get_block(digest)
+                .get_block_kernel(digest)
                 .await
                 .unwrap()
                 .as_ref()
-                .map(|b| b.body().transaction_kernel().into()),
+                .map(|b| b.body.transaction_kernel().into()),
             None => None,
         };
 
@@ -331,12 +330,12 @@ impl RpcApi for RpcServer {
             Some(digest) => state
                 .chain
                 .archival_state()
-                .get_block(digest)
+                .get_block_kernel(digest)
                 .await
                 .unwrap()
                 .as_ref()
                 .map(|b| {
-                    b.body()
+                    b.body
                         .transaction_kernel()
                         .announcements
                         .iter()
@@ -393,12 +392,13 @@ impl RpcApi for RpcServer {
         let block = state
             .chain
             .archival_state()
-            .find_canonical_block_with_output(request.addition_record.into(), allowed_search_depth)
+            .find_canonical_block_hash_with_output(
+                request.addition_record.into(),
+                allowed_search_depth,
+            )
             .await;
 
-        Ok(FindUtxoOriginResponse {
-            block: block.map(|block| block.hash()),
-        })
+        Ok(FindUtxoOriginResponse { block })
     }
 
     async fn utxo_origin_from_absolute_indices_call(

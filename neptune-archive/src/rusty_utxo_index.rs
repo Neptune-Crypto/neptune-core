@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use anyhow::Result;
 use itertools::Itertools;
 use neptune_consensus::block::Block;
+use neptune_consensus::block::block_kernel::BlockKernel;
 use neptune_database::NeptuneLevelDb;
 use neptune_database::WriteBatchAsync;
 use neptune_database::create_db_if_missing;
@@ -304,10 +305,14 @@ impl RustyUtxoIndex {
     /// the same block is indexed twice, apart from the [`Self::sync_label`]
     /// which always points to the latest blocks that was indexed.
     pub(crate) async fn index_block(&mut self, block: &Block) {
-        let hash = block.hash();
-        let height = block.header().height;
+        self.index_block_kernel(&block.kernel, block.hash()).await;
+    }
 
-        let tx_kernel = &block.body().transaction_kernel;
+    /// Like [`Self::index_block`], for a block whose proof is not known.
+    pub(crate) async fn index_block_kernel(&mut self, block: &BlockKernel, hash: Digest) {
+        let height = block.header.height;
+
+        let tx_kernel = &block.body.transaction_kernel;
 
         // Get flags for all announcements in block, removing duplicates
         let announcement_flags: HashSet<AnnouncementFlag> = tx_kernel
@@ -362,7 +367,7 @@ impl RustyUtxoIndex {
         // Loop over all addition records to maintain addition record to block
         // mapping.
         for addition_record in block
-            .all_addition_records()
+            .all_addition_records(hash)
             .expect("Block must have mutator set update")
         {
             let addition_record = UtxoIndexKey::BlocksByAdditionRecord(addition_record);

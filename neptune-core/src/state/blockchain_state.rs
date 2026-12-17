@@ -123,12 +123,12 @@ impl BlockchainState {
         }
 
         self.archival_state()
-            .get_block(block_hash)
+            .get_block_kernel(block_hash)
             .await
             .expect("Reading from archival state must work")
             .map(|block| {
                 block
-                    .mutator_set_accumulator_after()
+                    .mutator_set_accumulator_after(block_hash)
                     .expect("Stored block must have valid MS after")
             })
     }

@@ -2468,13 +2468,13 @@ impl RPC for NeptuneRPCServer {
         token.auth(&self.valid_tokens)?;
 
         let state = self.state.lock_guard().await;
-        let block = state
+        let block_hash = state
             .chain
             .archival_state()
-            .find_canonical_block_with_output(addition_record, max_search_depth)
+            .find_canonical_block_hash_with_output(addition_record, max_search_depth)
             .await;
 
-        Ok(block.map(|block| block.hash()))
+        Ok(block_hash)
     }
 
     // documented in trait. do not add doc-comment.
@@ -2555,13 +2555,12 @@ impl RPC for NeptuneRPCServer {
             return Ok(None);
         };
 
-        let block = state
+        let block_kernel = state
             .chain
             .archival_state()
-            .get_block(digest)
+            .get_block_kernel(digest)
             .await
             .expect("Program must be able to read archival state data.");
-        let block_kernel = block.map(|block| block.kernel.clone());
 
         Ok(block_kernel)
     }
@@ -2655,11 +2654,11 @@ impl RPC for NeptuneRPCServer {
             return Ok(None);
         };
         let archival_state = state.chain.archival_state();
-        let Some(block) = archival_state.get_block(digest).await.unwrap() else {
+        let Some(block) = archival_state.get_block_kernel(digest).await.unwrap() else {
             return Ok(None);
         };
 
-        Ok(Some(block.body().transaction_kernel.announcements.clone()))
+        Ok(Some(block.body.transaction_kernel.announcements.clone()))
     }
 
     // documented in trait. do not add doc-comment.

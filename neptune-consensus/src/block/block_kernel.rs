@@ -2,6 +2,7 @@ use get_size2::GetSize;
 use itertools::Itertools;
 use neptune_mutator_set::addition_record::AdditionRecord;
 use neptune_mutator_set::commit;
+use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
 use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
 use neptune_mutator_set::removal_record::removal_record_list::RemovalRecordList;
 use neptune_primitives::mast_hash::HasDiscriminant;
@@ -101,6 +102,19 @@ impl BlockKernel {
                 commit(item, sender_randomness, receiver_digest)
             })
             .collect_vec())
+    }
+
+    /// Return the mutator set as it looks after the application of this block,
+    /// guesser fee outputs included.
+    pub fn mutator_set_accumulator_after(
+        &self,
+        block_hash: Digest,
+    ) -> Result<MutatorSetAccumulator, BlockValidationError> {
+        let guesser_fee_addition_records = self.guesser_fee_addition_records(block_hash)?;
+
+        Ok(self
+            .body
+            .mutator_set_accumulator_after(guesser_fee_addition_records))
     }
 
     /// The index sets of the block's inputs.
