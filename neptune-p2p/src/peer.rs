@@ -870,6 +870,10 @@ pub struct MutablePeerState {
     pub highest_shared_block_height: BlockHeight,
     pub fork_reconciliation_blocks: Vec<Block>,
 
+    /// When the parent of the last of the fork reconciliation blocks was
+    /// requested.
+    pub parent_requested: Option<Timestamp>,
+
     /// Set when an archival mutator set is being downloaded from this peer.
     pub archival_mutator_set_download: Option<ArchivalMutatorSetDownload>,
 
@@ -883,6 +887,7 @@ impl MutablePeerState {
         Self {
             highest_shared_block_height: block_height,
             fork_reconciliation_blocks: vec![],
+            parent_requested: None,
             archival_mutator_set_download: None,
             tip_requested: None,
         }

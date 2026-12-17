@@ -1188,6 +1188,7 @@ impl PeerLoopHandler {
 
             peer.send(self.parent_request(parent_digest, parent_height))
                 .await?;
+            peer_state.parent_requested = Some(self.now());
 
             return Ok(None);
         };
@@ -1224,6 +1225,14 @@ impl PeerLoopHandler {
         }
 
         Ok(Some(new_block_height))
+    }
+
+    /// Whether this peer has not sent the last requested parent in time.
+    fn parent_is_overdue(&self, peer_state: &MutablePeerState) -> bool {
+        const PARENT_RESPONSE_TIMEOUT: Timestamp = Timestamp::seconds(60);
+        peer_state
+            .parent_requested
+            .is_some_and(|requested_at| self.now() - requested_at >= PARENT_RESPONSE_TIMEOUT)
     }
 
     /// Whether this node and this peer request blocks from each other without
@@ -1272,6 +1281,15 @@ impl PeerLoopHandler {
             }
         };
 
+        let is_syncing = self
+            .global_state_lock
+            .lock(|state| state.net.sync_anchor.is_some())
+            .await;
+        if is_syncing {
+            debug!("Ignoring block without proof, as sync mode was activated");
+            return Ok(());
+        }
+
         let requested = peer_state
             .fork_reconciliation_blocks
             .last()
@@ -1279,15 +1297,6 @@ impl PeerLoopHandler {
         if requested != Some(block.hash()) {
             warn!("Got a block without proof that was not requested");
             self.punish(NegativePeerSanction::UnwantedMessage).await?;
-            return Ok(());
-        }
-
-        let is_syncing = self
-            .global_state_lock
-            .lock(|state| state.net.sync_anchor.is_some())
-            .await;
-        if is_syncing {
-            debug!("Ignoring block without proof, as sync mode was activated");
             return Ok(());
         }
 
@@ -2003,6 +2012,13 @@ impl PeerLoopHandler {
                     "Got BlockNotification of height {}. Own height is {}",
                     block_notification.height, tip_header.height
                 );
+
+                // Drop blocks that wait for a parent which is not coming, or
+                // which the sync loop downloads. Otherwise, no new block would
+                // be requested.
+                if sync_anchor_height.is_some() || self.parent_is_overdue(peer_state_info) {
+                    peer_state_info.fork_reconciliation_blocks.clear();
+                }
 
                 // If we are syncing and:
                 if let Some(height) = sync_anchor_height {
@@ -10576,6 +10592,7 @@ mod tests {
         use super::block_proposals::genesis_setup;
         use super::block_proposals::TestSetup;
         use super::sync_challenges::valid_blocks;
+        use super::sync_target::announcement;
         use super::tip_search::latest_punishment;
         use super::*;
         use crate::tests::shared::blocks::fake_valid_block_proposal_successor_for_test;
@@ -10720,6 +10737,49 @@ mod tests {
         }
 
         #[apply(shared_tokio_runtime)]
+        async fn new_block_is_requested_once_the_missing_parent_is_overdue() {
+            let cli = cli_args::Args::default_with_network(NETWORK);
+            let mut setup = setup_with_newer_peer(cli).await;
+            setup.peer_loop_handler.inbound_connection = false;
+            let blocks = valid_blocks(&setup.genesis_block, 5).await;
+            let start = blocks[4].header().timestamp;
+            let new_block_request = PeerMessage::BlockRequestByHeight(blocks[4].header().height);
+            for (elapsed, actions, num_waiting) in [
+                (
+                    0,
+                    vec![read_block(&blocks[3]), request_kernel(&blocks[2])],
+                    1,
+                ),
+                (59, vec![announcement(&blocks[4])], 1),
+                (
+                    60,
+                    vec![
+                        announcement(&blocks[4]),
+                        Action::Write(new_block_request.clone()),
+                    ],
+                    0,
+                ),
+            ] {
+                setup.peer_loop_handler.mock_now = Some(start + Timestamp::seconds(elapsed));
+                let actions = [actions, vec![Action::Read(PeerMessage::Bye)]].concat();
+                setup
+                    .peer_loop_handler
+                    .run(
+                        Mock::new(actions),
+                        setup.peer_broadcast_tx.subscribe(),
+                        &mut setup.peer_state,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    num_waiting,
+                    setup.peer_state.fork_reconciliation_blocks.len()
+                );
+            }
+            assert_eq!(None, latest_punishment(&setup.peer_loop_handler));
+        }
+
+        #[apply(shared_tokio_runtime)]
         async fn proof_of_the_last_block_must_be_present() {
             let cli = cli_args::Args::default_with_network(NETWORK);
             let mut setup = setup_with_newer_peer(cli).await;
@@ -10825,6 +10885,7 @@ mod tests {
         use super::parents_without_proofs::setup_with_newer_peer;
         use super::parents_without_proofs::without_proof;
         use super::sync_challenges::valid_blocks;
+        use super::sync_target::announcement;
         use super::tip_search::latest_punishment;
         use super::*;
         use crate::state::networking_state::SyncAnchor;
@@ -10937,6 +10998,25 @@ mod tests {
                     .await
                     .unwrap();
             }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn blocks_waiting_for_their_parent_are_dropped_when_syncing() {
+            let cli = cli_args::Args::default_with_network(NETWORK);
+            let mut setup = setup_with_newer_peer(cli).await;
+            let blocks = valid_blocks(&setup.genesis_block, 3).await;
+            start_syncing(&mut setup, &blocks).await;
+            setup.peer_state.fork_reconciliation_blocks = vec![blocks[1].clone()];
+            let Action::Read(message) = announcement(&blocks[2]) else {
+                unreachable!()
+            };
+            assert_eq!((None, None), receive(&mut setup, message).await);
+            assert!(setup.peer_state.fork_reconciliation_blocks.is_empty());
+
+            // The requested parent may still arrive.
+            let parent = without_proof(&blocks[0]).try_into().unwrap();
+            let parent = PeerMessage::BlockKernel(Box::new(parent));
+            assert_eq!((None, None), receive(&mut setup, parent).await);
         }
 
         #[apply(shared_tokio_runtime)]
@@ -11334,7 +11414,7 @@ mod tests {
             setup
         }
 
-        fn announcement(block: &Block) -> Action<PeerMessage> {
+        pub(super) fn announcement(block: &Block) -> Action<PeerMessage> {
             Action::Read(PeerMessage::BlockNotificationWithPowWitness(Box::new(
                 BlockHeaderWithBlockHashWitness::new(
                     *block.header(),
