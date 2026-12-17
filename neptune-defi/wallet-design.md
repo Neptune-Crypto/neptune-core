@@ -1,8 +1,8 @@
 # The defi wallet, `neptune-defi-wallet`
 
-Status: steps 1 to 4 of the implementation plan (§8) are implemented, in
+Status: steps 1 to 6 of the implementation plan (§8) are implemented, in
 `neptune-wallet`, `neptune-defi/src/chain.rs` and `neptune-defi/src/wallet/`.
-Last updated: 2026-12-06.
+Last updated: 2026-12-17.
 
 ---
 
@@ -663,10 +663,30 @@ signing key at its index on the kernel's MAST hash. The kernel does not
 depend on the lock scripts' witnesses, so the wallet builds it with any
 signature standing in and then signs it.
 
+Every transaction the wallet builds *retires*: it carries an announcement of a
+timestamp `t`, and a block whose timestamp exceeds `t` is invalid if it
+contains the transaction. Consensus enforces this from hardfork delta on. The
+wallet sets `t` to the first full hour no less than 6 hours after the
+transaction's timestamp. A block's timestamp exceeds its parent's, so once a
+block's timestamp is at least `t`, no descendant of it can confirm the
+transaction. The clock passing `t` is not enough, since a block's timestamp may
+lie before the time at which it was found.
+
+Nodes, by policy, admit a transaction only if it retires at least 4 hours and 5
+minutes later, merge it only if at least 5 hours and 35 minutes later, and
+compose with it only if at least 2 hours and 5 minutes later, since a block
+inherits the earliest retirement of the transactions merged into it. So 6 hours
+leave 1 hour and 55 minutes for proving, raising and relaying, and 3 hours and
+55 minutes for composing; a lifetime of 1 hour would be refused. The
+announcement is public and `neptune-core`'s wallet sets none, so it shows that
+another wallet built the transaction. The hour is full so that it does not also
+show when.
+
 A transaction the wallet builds reserves its inputs, so that the next one
 spends others; two transactions spending one UTXO conflict, and only one is
-confirmed. A reservation clears when a block spends one of its inputs, comes
-back when that block is rolled back, and is saved with the state. The caller
+confirmed. A reservation clears when a block spends one of its inputs or when
+the transaction retires, at the first block whose timestamp is at least `t`. It
+comes back when that block is rolled back, and is saved with the state. The caller
 releases the reservation of a transaction it will not submit. The change of
 an unconfirmed transaction has no leaf yet, so it is not spendable until the
 transaction is confirmed; when the wallet refuses a send for want of funds, it
@@ -702,15 +722,19 @@ Everything after submission is `neptune-core`'s.
 - **Merging.** After raising, the upgrader looks for a merge partner in the
   mempool, as for every transaction it upgrades.
 
-The wallet checks, at every block, whether its unconfirmed transactions are
-still in the mempool, with `mempool_getTransactionsByAbsoluteIndexSets`. It
-resubmits one whose inputs are unspent if it left the mempool unconfirmed,
-because it expired, was evicted or never reached it, or if it is 100 blocks
-behind the tip. It cannot update the primitive witness to the tip, since
-`PrimitiveWitness::update_with_new_ms_data` refuses type scripts it does not
-know, such as vNPT's. So it builds the transaction again: it restores the
-inputs' membership proofs (§3.3), generates a primitive witness as in §5.1,
-proves a new proof collection and submits it.
+The wallet submits a transaction once and never builds it again by itself. A
+transaction that left the mempool, because it was evicted or never reached it,
+may still be held by another node, so it counts as unconfirmed until it is
+confirmed or retires (§5.1). When it retires, the wallet reports that it was not
+confirmed, with the number of blocks since: only a reorganization past the
+block at which it retired could still confirm it. The user then decides whether
+to send again. A transaction that the node refuses on submission, for instance
+because proving it took so long that it retires too soon, was never sent, so the
+wallet releases its reservation and reports the refusal.
+
+A transaction retires before the mempool's age limit of 10 hours, and, at the
+target block interval of 588 seconds, some 43 blocks after it was built at the
+latest, before the upgrader's limit of 100.
 
 ### 5.3 What it can do
 
@@ -838,16 +862,18 @@ Each phase ends with its tests passing and is committed separately.
    primitive witness; change goes to a viewing-address key; selection takes the
    largest UTXOs up to the input cap and refuses an amount beyond them;
    a second transaction spends none of the first's reserved inputs, and
-   does once the first's reservation is released or cleared by a block;
+   does once the first's reservation is released or cleared by a block; a
+   transaction retires at a full hour, 6 to 7 hours after its timestamp, and its
+   reservation clears at a block with that timestamp and not one before it;
    `consolidate` merges the smallest UTXOs into one; the default fee passes both
    thresholds at 1 input and at the most inputs a raisable proof collection
    allows, and `--fee` overrides it.
 7. **Proving and submitting.** The proof collection, `wallet_submitTransaction`,
-   and rebuilding and resubmitting a transaction that left the mempool
-   unconfirmed or fell 100 blocks behind. Tests, on RegTest with
-   `--tx-proof-upgrading`: two NPT sends are confirmed, the second after a block
-   arrived before its upgrade, without a resubmission; a transaction that
-   expired from the mempool is resubmitted and confirmed.
+   and reporting a transaction confirmed, retired or refused. Tests, on RegTest
+   with `--tx-proof-upgrading`: two NPT sends are confirmed, the second after a
+   block arrived before its upgrade; a transaction never confirmed is reported
+   retired, and its inputs are spendable again; a transaction the node refuses
+   releases its reservation.
 8. **Daemon and client.** The `neptune-defi-wallet` binary on the driver, its
    JSON-RPC interface and cookie, and `neptune-defi-wallet-cli`. Tests: every
    method end to end on RegTest through the command line; a request without

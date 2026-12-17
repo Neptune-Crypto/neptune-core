@@ -286,6 +286,7 @@ fn output_locks(witness: &PrimitiveWitness) -> Vec<Digest> {
 /// of their inputs, the change going to its first viewing-address key. The
 /// consolidation built after the send spends none of the send's reserved
 /// inputs, and releasing the send's reservation makes them spendable again.
+/// Both retire 6 to 7 hours after their timestamps, at a full hour.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_18_word_wallet_builds_valid_sends_and_consolidations() {
     let (client, mut state) = start_node().await;
@@ -331,6 +332,12 @@ async fn an_18_word_wallet_builds_valid_sends_and_consolidations() {
         default_fee(consolidated.input_utxos.utxos.len()),
         consolidated.kernel.fee
     );
+    for witness in [&sent, &consolidated] {
+        let retirement = witness.kernel.earliest_retirement().unwrap();
+        let lifetime = retirement - witness.kernel.timestamp;
+        assert!(Timestamp::hours(6) <= lifetime && lifetime < Timestamp::hours(7));
+        assert_eq!(0, retirement.to_millis() % Timestamp::hours(1).to_millis());
+    }
     let inputs = |witness: &PrimitiveWitness| -> HashSet<AbsoluteIndexSet> {
         witness
             .kernel
