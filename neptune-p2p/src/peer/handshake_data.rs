@@ -71,6 +71,15 @@ impl VersionString {
         semver::Version::parse(&self).is_ok_and(|version| version > semver::Version::new(0, 19, 3))
     }
 
+    /// Whether a peer of this version understands
+    /// [`PeerMessage::BlockKernelRequestByHash`](super::PeerMessage::BlockKernelRequestByHash)
+    /// and
+    /// [`PeerMessage::BlockKernelRequestBatch`](super::PeerMessage::BlockKernelRequestBatch).
+    /// True for every version above 0.21.0.
+    pub fn answers_block_kernel_requests(self) -> bool {
+        semver::Version::parse(&self).is_ok_and(|version| version > semver::Version::new(0, 21, 0))
+    }
+
     pub fn versions_are_compatible(own: Self, other: Self) -> bool {
         let own = semver::Version::parse(&own)
             .unwrap_or_else(|_| panic!("Must be able to parse own version string. Got: {own}"));
@@ -403,6 +412,16 @@ mod tests {
                 !VersionString::new_from_str(version)
                     .answers_block_proposal_notification_requests()
             );
+        }
+    }
+
+    #[test]
+    fn versions_above_0_21_0_answer_block_kernel_requests() {
+        for version in ["0.21.1", "0.22.0-alpha.1", "0.22.0", "1.0.0"] {
+            assert!(VersionString::new_from_str(version).answers_block_kernel_requests());
+        }
+        for version in ["0.21.0", "0.20.2", "0.21.0-rc.1", "potato", ""] {
+            assert!(!VersionString::new_from_str(version).answers_block_kernel_requests());
         }
     }
 

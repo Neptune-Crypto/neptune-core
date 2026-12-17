@@ -21,6 +21,7 @@ use neptune_consensus::block::block_header::BlockHeader;
 use neptune_consensus::block::block_header::BlockHeaderWithBlockHashWitness;
 use neptune_consensus::block::block_header::HeaderToBlockHashWitness;
 use neptune_consensus::block::block_kernel::BlockKernel;
+use neptune_consensus::block::block_validation_error::BlockValidationError;
 use neptune_consensus::block::Block;
 use neptune_consensus::chaintx::link_tx::LinkTx;
 use neptune_consensus::consensus_rule_set::ConsensusRuleSet;
@@ -47,6 +48,7 @@ use neptune_p2p::peer::peer_block_notifications::PeerBlockNotification;
 use neptune_p2p::peer::peer_info::PeerConnectionInfo;
 use neptune_p2p::peer::peer_info::PeerInfo;
 use neptune_p2p::peer::transfer_block::TransferBlock;
+use neptune_p2p::peer::transfer_block_kernel::TransferBlockKernel;
 use neptune_p2p::peer::transfer_link_tx::TransferLinkTx;
 use neptune_p2p::peer::BlockProposalRequest;
 use neptune_p2p::peer::BlockRequestBatch;
@@ -63,6 +65,7 @@ use neptune_p2p::peer::TransferConnectionStatus;
 use neptune_p2p::peer::ValidatedBlockRequestByHeight;
 use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::mast_hash::MastHash;
+use neptune_primitives::network::Network;
 use neptune_primitives::timestamp::Timestamp;
 use tasm_lib::triton_vm::prelude::Digest;
 use tasm_lib::twenty_first::prelude::Mmr;
@@ -750,11 +753,41 @@ impl PeerLoopHandler {
         }
     }
 
+    /// Validate a block against its parent. If `is_ancestor`, the block's proof
+    /// may be missing. The caller must then ensure that a descendant is valid,
+    /// as its proof shows that the proofs of its ancestors are valid, down to
+    /// the activation of chain proofs.
+    async fn validate_received_block(
+        block: &Block,
+        parent: &BlockKernel,
+        parent_hash: Digest,
+        is_ancestor: bool,
+        now: Timestamp,
+        network: Network,
+    ) -> Result<(), BlockValidationError> {
+        let validity = block
+            .validate_against_parent_kernel(parent, parent_hash, now, network)
+            .await;
+
+        // The proof is checked last, so nothing else is wrong.
+        let only_lacks_proof =
+            !block.has_proof() && validity == Err(BlockValidationError::ProofQuality);
+        let activation = ConsensusRuleSet::epsilon_activation_block_height(network);
+        if only_lacks_proof && is_ancestor && block.header().height >= activation {
+            return Ok(());
+        }
+
+        validity
+    }
+
     /// Handle validation and send all blocks to the main task if they're all
     /// valid. Use with a list of blocks or a single block. When the
     /// `received_blocks` is a list, the parent of the `i+1`th block in the
     /// list is the `i`th block. The parent of element zero in this list is
     /// `parent_of_first_block`.
+    ///
+    /// All blocks but the last may lack their proofs, if they are covered by the
+    /// chain proof of the last.
     ///
     /// # Return Value
     ///  - `Err` when the connection should be closed;
@@ -796,7 +829,7 @@ impl PeerLoopHandler {
         let mut previous_block = &parent_of_first_block;
         let mut previous_hash = parent_hash;
 
-        for new_block in &received_blocks {
+        for (i, new_block) in received_blocks.iter().enumerate() {
             let new_block_has_proof_of_work =
                 new_block.has_proof_of_work(network, &previous_block.header);
             debug!("new block has proof of work? {new_block_has_proof_of_work}");
@@ -820,9 +853,17 @@ impl PeerLoopHandler {
                 return Ok(None);
             }
 
-            let validity = new_block
-                .validate_against_parent_kernel(previous_block, previous_hash, now, network)
-                .await;
+            // Only require last block in chain to have block proof
+            let is_ancestor = i + 1 < received_blocks.len();
+            let validity = Self::validate_received_block(
+                new_block,
+                previous_block,
+                previous_hash,
+                is_ancestor,
+                now,
+                network,
+            )
+            .await;
             if let Err(error) = validity {
                 warn!(
                     "Received invalid block of height {} from peer with IP {}: {error}",
@@ -1002,13 +1043,20 @@ impl PeerLoopHandler {
                 return Ok(None);
             }
 
-            let valid = successor
-                .is_valid(received_block.as_ref(), self.now(), network)
-                .await;
-            if !valid {
+            let is_ancestor = peer_state.fork_reconciliation_blocks.len() > 1;
+            let validity = Self::validate_received_block(
+                successor,
+                &received_block.kernel,
+                received_block.hash(),
+                is_ancestor,
+                self.now(),
+                network,
+            )
+            .await;
+            if let Err(error) = validity {
                 let (height, hash) = (successor.header().height, successor.hash());
                 warn!(
-                        "Fork reconciliation failed after receiving {} blocks: successor of received block is invalid",
+                        "Fork reconciliation failed after receiving {} blocks: successor of received block is invalid: {error}",
                         peer_state.fork_reconciliation_blocks.len() + 1
                     );
                 self.punish(NegativePeerSanction::InvalidBlock((height, hash)))
@@ -1083,7 +1131,7 @@ impl PeerLoopHandler {
                 parent_height
             );
 
-            peer.send(PeerMessage::BlockRequestByHash(parent_digest))
+            peer.send(self.parent_request(parent_digest, parent_height))
                 .await?;
 
             return Ok(None);
@@ -1121,6 +1169,71 @@ impl PeerLoopHandler {
         }
 
         Ok(Some(new_block_height))
+    }
+
+    /// The request for the parent of a block received from this peer. Asks for
+    /// the parent's proof only if it is needed or to be stored.
+    fn parent_request(&self, parent_hash: Digest, parent_height: BlockHeight) -> PeerMessage {
+        let cli = self.global_state_lock.cli();
+        let peer = &self.peer_handshake_data;
+        let is_covered_by_chain_proof =
+            parent_height >= ConsensusRuleSet::epsilon_activation_block_height(cli.network);
+        let store_proof = cli.store_block_proofs && peer.stores_block_proofs();
+        if is_covered_by_chain_proof && !store_proof && peer.version.answers_block_kernel_requests()
+        {
+            PeerMessage::BlockKernelRequestByHash(parent_hash)
+        } else {
+            PeerMessage::BlockRequestByHash(parent_hash)
+        }
+    }
+
+    /// Handle a block that this peer sent without its proof. Only the requested
+    /// parent of the block last received is accepted.
+    async fn receive_block_kernel<S>(
+        &mut self,
+        block: TransferBlockKernel,
+        peer: &mut S,
+        peer_state: &mut MutablePeerState,
+    ) -> Result<()>
+    where
+        S: Sink<PeerMessage> + TryStream<Ok = PeerMessage> + Unpin,
+        <S as Sink<PeerMessage>>::Error: std::error::Error + Sync + Send + 'static,
+        <S as TryStream>::Error: std::error::Error,
+    {
+        let block = match Block::try_from(block) {
+            Ok(block) => Box::new(block),
+            Err(e) => {
+                warn!("Peer sent invalid block: {e:?}");
+                self.punish(NegativePeerSanction::InvalidTransferBlock)
+                    .await?;
+                return Ok(());
+            }
+        };
+
+        let requested = peer_state
+            .fork_reconciliation_blocks
+            .last()
+            .map(|successor| successor.header().prev_block_digest);
+        if requested != Some(block.hash()) {
+            warn!("Got a block without proof that was not requested");
+            self.punish(NegativePeerSanction::UnwantedMessage).await?;
+            return Ok(());
+        }
+
+        let is_syncing = self
+            .global_state_lock
+            .lock(|state| state.net.sync_anchor.is_some())
+            .await;
+        if is_syncing {
+            debug!("Ignoring block without proof, as sync mode was activated");
+            return Ok(());
+        }
+
+        if let Some(new_block_height) = self.try_ensure_path(block, peer, peer_state).await? {
+            peer_state.highest_shared_block_height = new_block_height;
+        }
+
+        Ok(())
     }
 
     /// Respond to a sync challenge issued by this peer.
@@ -2213,7 +2326,12 @@ impl PeerLoopHandler {
                 self.answer_block_kernel_request(block_digest, peer).await?;
                 Ok(KEEP_CONNECTION_ALIVE)
             }
-            PeerMessage::BlockKernel(_) | PeerMessage::BlockKernelResponseBatch(_) => {
+            PeerMessage::BlockKernel(block) => {
+                self.receive_block_kernel(*block, peer, peer_state_info)
+                    .await?;
+                Ok(KEEP_CONNECTION_ALIVE)
+            }
+            PeerMessage::BlockKernelResponseBatch(_) => {
                 warn!("Got blocks without proofs that were not requested");
                 self.punish(NegativePeerSanction::UnwantedMessage).await?;
                 Ok(KEEP_CONNECTION_ALIVE)
@@ -3762,7 +3880,6 @@ mod tests {
     use neptune_p2p::peer::peer_info::pseudorandom_peer_id;
     use neptune_p2p::peer::transaction_notification::TransactionNotification;
     use neptune_p2p::peer::Sanction;
-    use neptune_primitives::network::Network;
     use neptune_wallet::wallet_entropy::WalletEntropy;
     use rand::rngs::StdRng;
     use rand::RngExt;
@@ -10426,6 +10543,253 @@ mod tests {
                 .iter()
                 .tuple_windows()
                 .all(|(child, parent)| child.is_successor_of(parent)));
+        }
+    }
+
+    /// Tests of how missing parents are fetched from peers that can send them
+    /// without their proofs.
+    mod parents_without_proofs {
+        use itertools::Itertools;
+        use neptune_p2p::peer::handshake_data::VersionString;
+
+        use super::block_proposals::genesis_setup;
+        use super::block_proposals::TestSetup;
+        use super::sync_challenges::valid_blocks;
+        use super::tip_search::latest_punishment;
+        use super::*;
+        use crate::tests::shared::blocks::fake_valid_block_proposal_successor_for_test;
+
+        const NETWORK: Network = Network::Testnet(42);
+
+        /// A node whose peer answers requests for blocks without proofs.
+        async fn setup_with_newer_peer(cli: cli_args::Args) -> TestSetup {
+            let mut setup = genesis_setup(cli).await;
+            setup.peer_loop_handler.peer_handshake_data.version =
+                VersionString::new_from_str("0.21.1");
+            setup
+        }
+
+        fn without_proof(block: &Block) -> Block {
+            let transfer: TransferBlockKernel = block.clone().try_into().unwrap();
+            transfer.try_into().unwrap()
+        }
+
+        fn read_block(block: &Block) -> Action<PeerMessage> {
+            let block = Box::new(block.try_into().unwrap());
+            Action::Read(PeerMessage::Block(block))
+        }
+
+        fn read_kernel(block: &Block) -> Action<PeerMessage> {
+            let kernel = Box::new(block.clone().try_into().unwrap());
+            Action::Read(PeerMessage::BlockKernel(kernel))
+        }
+
+        fn request_kernel(block: &Block) -> Action<PeerMessage> {
+            Action::Write(PeerMessage::BlockKernelRequestByHash(block.hash()))
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn node_catches_up_through_parents_without_proofs() {
+            let cli = cli_args::Args::default_with_network(NETWORK);
+            let mut setup = setup_with_newer_peer(cli).await;
+            let blocks = valid_blocks(&setup.genesis_block, 4).await;
+            let [block_1, block_2, block_3, block_4] = blocks.as_slice() else {
+                unreachable!()
+            };
+            let mut state = setup.peer_loop_handler.global_state_lock.clone();
+            state.set_new_tip(block_1.clone()).await.unwrap();
+            setup.peer_loop_handler.mock_now = Some(block_4.header().timestamp);
+
+            let mock = Mock::new(vec![
+                read_block(block_4),
+                request_kernel(block_3),
+                read_kernel(block_3),
+                request_kernel(block_2),
+                read_kernel(block_2),
+                Action::Read(PeerMessage::Bye),
+            ]);
+            setup
+                .peer_loop_handler
+                .run(mock, setup.from_main_rx, &mut setup.peer_state)
+                .await
+                .unwrap();
+            assert_eq!(None, latest_punishment(&setup.peer_loop_handler));
+
+            let Some(PeerTaskToMain::NewBlocks(received)) = setup.to_main_rx.recv().await else {
+                panic!("main loop must be sent the new blocks");
+            };
+            assert_eq!(
+                blocks[1..].iter().map(|b| b.hash()).collect_vec(),
+                received.iter().map(|b| b.hash()).collect_vec()
+            );
+            assert_eq!(
+                vec![false, false, true],
+                received.iter().map(|b| b.has_proof()).collect_vec()
+            );
+
+            for block in received {
+                state.set_new_tip(block).await.unwrap();
+            }
+            let state = state.lock_guard().await;
+            assert_eq!(block_4.hash(), state.chain.tip_hash());
+            let archival_state = state.chain.archival_state();
+            archival_state.assert_consistent(block_4).await;
+            assert_eq!(block_4.proof, archival_state.get_tip().await.proof);
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn proofs_of_parents_are_requested_only_if_needed_or_stored() {
+            let hash = Digest::default();
+            let kernel_request = PeerMessage::BlockKernelRequestByHash(hash);
+            let block_request = PeerMessage::BlockRequestByHash(hash);
+            for (network, store, version, peer_stores) in itertools::iproduct!(
+                [Network::Main, NETWORK],
+                [false, true],
+                ["0.21.0", "0.21.1"],
+                [false, true]
+            ) {
+                let cli = cli_args::Args {
+                    store_block_proofs: store,
+                    ..cli_args::Args::default_with_network(network)
+                };
+                let mut handler = genesis_setup(cli).await.peer_loop_handler;
+                handler.peer_handshake_data.version = VersionString::new_from_str(version);
+                handler.peer_handshake_data.extra_data =
+                    HandshakeData::extra_data(true, None, peer_stores);
+
+                let activation = ConsensusRuleSet::epsilon_activation_block_height(network);
+                let expected = if version == "0.21.0" || (store && peer_stores) {
+                    &block_request
+                } else {
+                    &kernel_request
+                };
+                assert_eq!(*expected, handler.parent_request(hash, activation));
+                assert_eq!(*expected, handler.parent_request(hash, activation.next()));
+
+                let before_activation = activation.previous().unwrap();
+                assert_eq!(
+                    block_request,
+                    handler.parent_request(hash, before_activation)
+                );
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn only_the_requested_parent_is_accepted() {
+            let cli = cli_args::Args::default_with_network(NETWORK);
+            let mut setup = setup_with_newer_peer(cli).await;
+            let blocks = valid_blocks(&setup.genesis_block, 4).await;
+            setup.peer_loop_handler.mock_now = Some(blocks[3].header().timestamp);
+            let mock = Mock::new(vec![
+                read_block(&blocks[3]),
+                request_kernel(&blocks[2]),
+                read_kernel(&blocks[1]),
+                Action::Read(PeerMessage::Bye),
+            ]);
+            setup
+                .peer_loop_handler
+                .run(mock, setup.from_main_rx, &mut setup.peer_state)
+                .await
+                .unwrap();
+            assert_eq!(
+                Some(NegativePeerSanction::UnwantedMessage),
+                latest_punishment(&setup.peer_loop_handler)
+            );
+            assert!(setup.to_main_rx.try_recv().is_err());
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn proof_of_the_last_block_must_be_present() {
+            let cli = cli_args::Args::default_with_network(NETWORK);
+            let mut setup = setup_with_newer_peer(cli).await;
+            let genesis = setup.genesis_block;
+            let blocks = valid_blocks(&genesis, 2).await;
+            let handler = &mut setup.peer_loop_handler;
+            handler.mock_now = Some(blocks[1].header().timestamp);
+
+            let first = without_proof(&blocks[0]);
+            for (last, expected) in [
+                (without_proof(&blocks[1]), None),
+                (blocks[1].clone(), Some(blocks[1].header().height)),
+            ] {
+                let received = vec![first.clone(), last];
+                let height = handler
+                    .handle_blocks(received, genesis.kernel.clone(), genesis.hash())
+                    .await
+                    .unwrap();
+                assert_eq!(expected, height);
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn parents_without_proofs_are_validated_in_all_other_respects() {
+            let cli = cli_args::Args::default_with_network(NETWORK);
+            let mut setup = setup_with_newer_peer(cli).await;
+            let genesis = setup.genesis_block;
+            let valid = valid_blocks(&genesis, 1).await.remove(0);
+
+            // Same timestamp as the parent.
+            let mut header = *valid.header();
+            header.timestamp = genesis.header().timestamp;
+            let mut invalid = Block::new(
+                header,
+                valid.body().clone(),
+                valid.appendix().clone(),
+                valid.proof.clone(),
+            );
+            let rules = ConsensusRuleSet::infer_from(NETWORK, header.height);
+            invalid.satisfy_pow(genesis.header().difficulty, rules);
+
+            let handler = &mut setup.peer_loop_handler;
+            for (parent, is_valid) in [(valid, true), (invalid, false)] {
+                let child = valid_blocks(&parent, 1).await.remove(0);
+                handler.mock_now = Some(child.header().timestamp);
+                let received = vec![without_proof(&parent), child];
+                let height = handler
+                    .handle_blocks(received, genesis.kernel.clone(), genesis.hash())
+                    .await
+                    .unwrap();
+                assert_eq!(is_valid, height.is_some());
+            }
+            assert!(matches!(
+                latest_punishment(handler),
+                Some(NegativePeerSanction::InvalidBlock(_))
+            ));
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn proof_may_be_missing_only_from_ancestors_since_activation() {
+            for network in [Network::Main, NETWORK] {
+                let genesis = Block::genesis(network);
+                let now = genesis.header().timestamp + Timestamp::hours(1);
+                let seed = StdRng::seed_from_u64(5559101).random();
+                let valid_block =
+                    fake_valid_block_proposal_successor_for_test(&genesis, now, seed, network)
+                        .await;
+                let is_active = network == NETWORK;
+                for (block, is_ancestor, is_valid) in [
+                    (valid_block.clone(), false, true),
+                    (valid_block.clone(), true, true),
+                    (without_proof(&valid_block), false, false),
+                    (without_proof(&valid_block), true, is_active),
+                ] {
+                    let validity = PeerLoopHandler::validate_received_block(
+                        &block,
+                        &genesis.kernel,
+                        genesis.hash(),
+                        is_ancestor,
+                        now,
+                        network,
+                    )
+                    .await;
+                    let expected = if is_valid {
+                        Ok(())
+                    } else {
+                        Err(BlockValidationError::ProofQuality)
+                    };
+                    assert_eq!(expected, validity, "{network} {is_ancestor}");
+                }
+            }
         }
     }
 
