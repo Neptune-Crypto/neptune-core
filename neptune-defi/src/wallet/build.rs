@@ -41,11 +41,13 @@ use neptune_wallet::transaction_output::TxOutput;
 use neptune_wallet::unlocked_utxo::UnlockedUtxo;
 use neptune_wallet::utxo_notification::UtxoNotificationMethod;
 use neptune_wallet::utxo_notification::UtxoNotificationPayload;
+use num_traits::CheckedAdd;
 use num_traits::CheckedSub;
 use num_traits::Zero;
 use tasm_lib::prelude::Digest;
 
 use super::address::LockScriptHashAddress;
+use super::address::HRP_PREFIX;
 use super::keys::CoinTypeNode;
 use super::scan::ChangeKey;
 use super::scan::Scanner;
@@ -90,8 +92,15 @@ fn min_relay_fee_per_input() -> NativeCurrencyAmount {
     NativeCurrencyAmount::coins_from_str("0.0005").expect("a valid amount")
 }
 
-/// The least fee, for a transaction of `num_inputs` inputs, that an upgrader
-/// and a relaying node take at `neptune-core`'s default settings.
+/// The fee of a transaction of `num_inputs` inputs, unless the caller names
+/// one: the least for which an upgrader and a relaying node, at `neptune-core`'s
+/// default settings, take a proof collection.
+///
+/// The wallet submits single proofs. At those settings a single proof is
+/// relayed whatever its fee, and merged for less than this one; a composer
+/// prefers a higher fee per byte, and asks 0.2 NPT to add a transaction to a
+/// block it has already proven, so a transaction at this fee waits for a block
+/// composed afresh.
 ///
 /// An upgrader raises a proof collection if and only if its gobbling
 /// fraction of the fee, computed in `f64`, is at least its minimum gobbling
@@ -128,6 +137,18 @@ pub enum Recipient {
 }
 
 impl Recipient {
+    /// The recipient whose address for `network` is encoded as `address`.
+    pub fn parse(address: &str, network: Network) -> Result<Self, String> {
+        if address.starts_with(HRP_PREFIX) {
+            return LockScriptHashAddress::from_bech32m(address, network)
+                .map(Self::LockScriptHash)
+                .map_err(|error| error.to_string());
+        }
+        ReceivingAddress::from_bech32m(address, network)
+            .map(Self::Address)
+            .map_err(|error| format!("{error:#}"))
+    }
+
     /// The recipient's address, encoded for `network`.
     fn encode(&self, network: Network) -> Result<String, BuildError> {
         match self {
@@ -180,6 +201,10 @@ pub enum BuildError {
 
     /// The transaction did not validate as a primitive witness.
     Invalid(String),
+
+    /// The payments or the fee asked for make no transaction, for the reason
+    /// given.
+    Unpayable(&'static str),
 }
 
 impl From<RpcError> for BuildError {
@@ -219,6 +244,7 @@ impl fmt::Display for BuildError {
             Self::Rpc(error) => write!(f, "cannot read the node: {error}"),
             Self::Node(message) => write!(f, "the node is inconsistent: {message}"),
             Self::Invalid(message) => write!(f, "the transaction is invalid: {message}"),
+            Self::Unpayable(reason) => f.write_str(reason),
         }
     }
 }
@@ -273,7 +299,10 @@ pub fn select(
     for (count, utxo) in spendable.iter().enumerate() {
         total += self::amount(utxo);
         let fee = fee.unwrap_or_else(|| default_fee(count + 1));
-        if total >= amount + fee {
+        if amount
+            .checked_add(&fee)
+            .is_some_and(|needed| total >= needed)
+        {
             spendable.truncate(count + 1);
             return Ok((spendable, fee));
         }
@@ -308,6 +337,34 @@ pub fn select_consolidation(
     Ok((spendable, fee))
 }
 
+/// The sum of `payments`, if there are any and each of them, and their sum, is
+/// an amount that can be paid.
+fn total(
+    payments: &[(Recipient, NativeCurrencyAmount)],
+) -> Result<NativeCurrencyAmount, BuildError> {
+    if payments.is_empty() {
+        return Err(BuildError::Unpayable("there is nothing to pay"));
+    }
+    if !payments.iter().all(|(_, amount)| amount.is_positive()) {
+        return Err(BuildError::Unpayable("a payment must be more than 0"));
+    }
+    payments
+        .iter()
+        .try_fold(NativeCurrencyAmount::zero(), |sum, (_, amount)| {
+            sum.checked_add(amount)
+        })
+        .ok_or(BuildError::Unpayable(
+            "the payments add up to more than there can be",
+        ))
+}
+
+fn check_fee(fee: Option<NativeCurrencyAmount>) -> Result<(), BuildError> {
+    if fee.is_some_and(|fee| fee.is_negative()) {
+        return Err(BuildError::Unpayable("the fee must not be negative"));
+    }
+    Ok(())
+}
+
 /// A send of `payments` from the account of `state`, its inputs chosen by
 /// [`select`], recorded in `state`, and signed by `signer` for an account of a 24-word
 /// phrase.
@@ -320,7 +377,8 @@ pub async fn send(
     network: Network,
 ) -> Result<PrimitiveWitness, BuildError> {
     let timestamp = Timestamp::now();
-    let total = payments.iter().map(|(_, amount)| *amount).sum();
+    let total = total(&payments)?;
+    check_fee(fee)?;
     let reserved = state.reserved();
     let selected = select(spendable(state.utxos(), &reserved, timestamp), total, fee);
     let (inputs, fee) = match selected {
@@ -372,6 +430,7 @@ pub async fn consolidate(
     network: Network,
 ) -> Result<PrimitiveWitness, BuildError> {
     let timestamp = Timestamp::now();
+    check_fee(fee)?;
     let reserved = state.reserved();
     let (inputs, fee) = select_consolidation(spendable(state.utxos(), &reserved, timestamp), fee)?;
 
@@ -663,6 +722,8 @@ mod tests {
     use neptune_primitives::block_height::BlockHeight;
     use tasm_lib::prelude::Tip5;
 
+    use neptune_wallet::address::generation_address::GenerationSpendingKey;
+
     use super::*;
     use crate::chain::BlockId;
 
@@ -701,6 +762,37 @@ mod tests {
 
     fn amounts(utxos: &[&WalletUtxo]) -> Vec<i128> {
         utxos.iter().map(|utxo| amount(utxo).to_nau()).collect()
+    }
+
+    /// A send pays at least one payment, each of more than 0, whose sum there
+    /// can be, at a fee that is not negative.
+    #[test]
+    fn payments_that_cannot_be_made_are_refused() {
+        let recipient = Recipient::Address(
+            GenerationSpendingKey::derive_from_seed(rand::random())
+                .to_address()
+                .into(),
+        );
+        let total = |naus: &[i128]| {
+            let payments: Vec<_> = naus
+                .iter()
+                .map(|nau| (recipient.clone(), NativeCurrencyAmount::from_nau(*nau)))
+                .collect();
+            total(&payments).ok().map(|total| total.to_nau())
+        };
+        let max = NativeCurrencyAmount::coins(42_000_000).to_nau();
+        assert_eq!(None, total(&[]));
+        assert_eq!(None, total(&[0]));
+        assert_eq!(None, total(&[2, -1]));
+        assert_eq!(None, total(&[max, 1]));
+        assert_eq!(None, total(&[i128::MAX, i128::MAX]));
+        assert_eq!(Some(1), total(&[1]));
+        assert_eq!(Some(max), total(&[max - 1, 1]));
+
+        let fee = |nau| check_fee(Some(NativeCurrencyAmount::from_nau(nau))).is_ok();
+        assert!(!fee(-1));
+        assert!(fee(0));
+        assert!(check_fee(None).is_ok());
     }
 
     /// The default fee passes the upgrader's and the relaying node's

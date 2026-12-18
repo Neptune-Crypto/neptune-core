@@ -5,7 +5,6 @@
 //! `neptune-core` run `neptune-defi notify`, which hands the running
 //! `neptune-defi` each notification.
 
-mod cookie;
 mod node;
 mod notify;
 mod plugins;
@@ -71,7 +70,7 @@ async fn run(user_args: Vec<String>) -> ExitCode {
         }
     };
 
-    let cookie = match cookie::write(&node_command.cookie_path) {
+    let cookie = match neptune_defi::cookie::write(&node_command.cookie_path) {
         Ok(cookie) => cookie,
         Err(error) => {
             eprintln!(

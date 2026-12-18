@@ -159,9 +159,10 @@ impl<S: ChainState> Driver<S> {
         &mut self.state
     }
 
-    /// The state, without the blocks applied to it.
-    pub fn into_state(self) -> S {
-        self.state
+    /// Forget the blocks applied, so that the next one may be any block. The
+    /// caller makes the state reflect no block first.
+    pub fn restart(&mut self) {
+        self.applied.clear();
     }
 
     /// The block applied last.
@@ -231,23 +232,36 @@ impl<S: ChainState> Driver<S> {
         birthday: BlockHeight,
         chain: &impl Chain,
     ) -> Result<(), DriverError> {
-        loop {
-            let from = self.tip().map_or(birthday, |tip| tip.height.next());
-            let to = BlockHeight::from(from.value() + CATCH_UP_BATCH - 1);
-            let blocks = chain.blocks(from, to).await?;
-            if blocks.is_empty() {
-                break;
-            }
-            for block in &blocks {
-                if self.tip().is_none_or(|tip| tip.hash == block.parent) {
-                    self.push(block);
-                } else {
-                    self.on_block(block.id.hash, chain).await?;
-                }
+        while self.catch_up_batch(birthday, chain).await? {}
+
+        Ok(())
+    }
+
+    /// Take one step of [`Driver::catch_up`], which applies at most one batch
+    /// of blocks, and return whether there may be more to apply. If there are
+    /// none, the state reflects the tip.
+    pub async fn catch_up_batch(
+        &mut self,
+        birthday: BlockHeight,
+        chain: &impl Chain,
+    ) -> Result<bool, DriverError> {
+        let from = self.tip().map_or(birthday, |tip| tip.height.next());
+        let to = BlockHeight::from(from.value() + CATCH_UP_BATCH - 1);
+        let blocks = chain.blocks(from, to).await?;
+        if blocks.is_empty() {
+            self.on_lagged(chain).await?;
+            return Ok(false);
+        }
+
+        for block in &blocks {
+            if self.tip().is_none_or(|tip| tip.hash == block.parent) {
+                self.push(block);
+            } else {
+                self.on_block(block.id.hash, chain).await?;
             }
         }
 
-        self.on_lagged(chain).await
+        Ok(true)
     }
 
     /// Follow a notice that notifications were missed, by following the tip.

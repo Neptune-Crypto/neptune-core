@@ -1,0 +1,725 @@
+//! The wallet's daemon and its command-line client, against a RegTest node and
+//! a stand-in for `neptune-defi` that welcomes the wallet and sends it the
+//! notifications the test chooses.
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::Output;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use neptune_cash::api::export::GlobalStateLock;
+use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
+use neptune_defi::chain::BlockId;
+use neptune_defi::cookie;
+use neptune_defi::driver::Driver;
+use neptune_defi::plugin;
+use neptune_defi::plugin::Kind;
+use neptune_defi::plugin::Notification;
+use neptune_defi::plugin::ToPlugin;
+use neptune_defi::plugin::Welcome;
+use neptune_defi::wallet::api;
+use neptune_defi::wallet::api::TransactionStatus;
+use neptune_defi::wallet::daemon::Job;
+use neptune_defi::wallet::daemon::Settings;
+use neptune_defi::wallet::daemon::Wallet;
+use neptune_defi::wallet::keys::SeedManager;
+use neptune_defi::wallet::scan::Scanner;
+use neptune_defi::wallet::state::WalletState;
+use neptune_primitives::block_height::BlockHeight;
+use neptune_primitives::data_directory::DataDirectory;
+use neptune_rpc_api::api::client::transport::Transport;
+use neptune_rpc_api::model::json::JsonError;
+use neptune_rpc_client::http::HttpClient;
+use neptune_wallet::address::generation_address::GenerationSpendingKey;
+use serde_json::json;
+use serde_json::Value;
+use tasm_lib::prelude::Digest;
+use tokio::io::AsyncBufReadExt;
+use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWriteExt;
+use tokio::io::BufReader;
+use tokio::net::TcpListener;
+use tokio::net::TcpStream;
+use tokio::process::Child;
+use tokio::process::Command;
+use tokio::sync::broadcast;
+use tokio::sync::mpsc;
+use tokio::sync::watch;
+
+use common::free_port;
+use common::mine_block;
+use common::start_node;
+use common::NETWORK;
+
+mod common;
+
+const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon \
+    abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
+    abandon abandon abandon abandon abandon art";
+
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// A RegTest node of four blocks, and the stand-in for `neptune-defi`.
+struct Setup {
+    state: GlobalStateLock,
+    data_directory: DataDirectory,
+    data_dir: PathBuf,
+    rpc: SocketAddr,
+    defi: SocketAddr,
+    notifications: broadcast::Sender<Notification>,
+}
+
+impl Setup {
+    async fn new() -> Self {
+        let (_, mut state) = start_node().await;
+        for _ in 0..4 {
+            mine_block(&mut state).await;
+        }
+        let (data_dir, rpc) = {
+            let guard = state.lock_guard().await;
+            let cli = guard.cli();
+            (cli.data_dir.clone().unwrap(), cli.listen_rpc.unwrap())
+        };
+        let data_directory = DataDirectory::get(Some(data_dir.clone()), NETWORK).unwrap();
+        cookie::write(&plugin::cookie_path(&data_directory)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let defi = listener.local_addr().unwrap();
+        let (notifications, _) = broadcast::channel(100);
+        tokio::spawn(serve_plugins(listener, rpc, notifications.clone()));
+        Self {
+            state,
+            data_directory,
+            data_dir,
+            rpc,
+            defi,
+            notifications,
+        }
+    }
+
+    /// Have the node mine a block that includes the transactions of its
+    /// mempool, and notify the wallet of it.
+    async fn mine_mempool(&self) {
+        self.state
+            .clone()
+            .api_mut()
+            .regtest_mut()
+            .mine_blocks_to_wallet(1, true)
+            .await
+            .unwrap();
+        self.notify().await;
+    }
+
+    async fn notify(&self) {
+        let id = self.state.lock_guard().await.chain.tip().hash();
+        let notification = Notification {
+            kind: Kind::Block,
+            id,
+        };
+        self.notifications.send(notification).unwrap();
+    }
+
+    async fn wait_for_mempool(&self, len: usize) {
+        eventually("the mempool fills", || async {
+            (self.state.lock_guard().await.mempool().len() == len).then_some(())
+        })
+        .await;
+    }
+
+    /// A scanner of the node's 18-word phrase.
+    fn scanner(&self) -> Scanner {
+        let directory = self.data_directory.wallet_directory_path();
+        Scanner::new(SeedManager::from_wallet_dat(&directory).unwrap(), 25, None)
+    }
+}
+
+/// Welcome every plugin, and send it the notifications.
+async fn serve_plugins(
+    listener: TcpListener,
+    rpc: SocketAddr,
+    notifications: broadcast::Sender<Notification>,
+) {
+    loop {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut notifications = notifications.subscribe();
+        tokio::spawn(async move {
+            let (read, mut write) = stream.into_split();
+            let mut hello = String::new();
+            BufReader::new(read).read_line(&mut hello).await.unwrap();
+            let mut message = ToPlugin::Welcome(Welcome {
+                protocol: plugin::PROTOCOL_VERSION,
+                rpc,
+            });
+            loop {
+                let line = serde_json::to_string(&message).unwrap() + "\n";
+                if write.write_all(line.as_bytes()).await.is_err() {
+                    return;
+                }
+                message = ToPlugin::Notification(notifications.recv().await.unwrap());
+            }
+        });
+    }
+}
+
+/// What `attempt` gives once it gives something.
+async fn eventually<T, F: Future<Output = Option<T>>>(
+    what: &str,
+    mut attempt: impl FnMut() -> F,
+) -> T {
+    let polling = async {
+        loop {
+            if let Some(result) = attempt().await {
+                return result;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(PATIENCE, polling)
+        .await
+        .unwrap_or_else(|_| panic!("in time, {what}"))
+}
+
+/// An address of someone else's.
+fn elsewhere() -> String {
+    GenerationSpendingKey::derive_from_seed(rand::random())
+        .to_address()
+        .to_bech32m(NETWORK)
+        .unwrap()
+}
+
+/// The programs, run as a user runs them.
+struct Programs<'a> {
+    setup: &'a Setup,
+    port: u16,
+}
+
+impl<'a> Programs<'a> {
+    async fn new(setup: &'a Setup) -> Self {
+        let port = free_port().await;
+        Self { setup, port }
+    }
+
+    fn command(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
+        command
+            .args(["--network", "regtest", "--data-dir"])
+            .arg(&self.setup.data_dir)
+            .arg(format!("--port={}", self.port))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        command
+    }
+
+    /// Start the wallet with `args`, and type `input`.
+    async fn spawn_wallet(&self, args: &[&str], input: &str) -> Child {
+        let mut child = self
+            .command(env!("CARGO_BIN_EXE_neptune-defi-wallet"))
+            .arg(format!("--plugin-address={}", self.setup.defi))
+            .args(args)
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.as_bytes()).await.unwrap();
+        child
+    }
+
+    /// Run the wallet until it exits by itself, and return whether it
+    /// succeeded and what it said.
+    async fn run_wallet(&self, args: &[&str], input: &str) -> (bool, String) {
+        let child = self.spawn_wallet(args, input).await;
+        let output = tokio::time::timeout(PATIENCE, child.wait_with_output())
+            .await
+            .expect("the wallet exits")
+            .unwrap();
+        result(output)
+    }
+
+    /// Start the wallet, and wait until it has caught up.
+    async fn start_wallet(&self, input: &str) -> Child {
+        let wallet = self.spawn_wallet(&[], input).await;
+        self.wait_until_caught_up().await;
+        wallet
+    }
+
+    async fn wait_until_caught_up(&self) {
+        let height = self
+            .setup
+            .state
+            .lock_guard()
+            .await
+            .chain
+            .tip()
+            .header()
+            .height;
+        eventually("the wallet catches up", || async {
+            let (_, status) = self.cli(&["status"]).await;
+            let is_at_tip = status.contains(&format!("wallet at:   {height}\n"));
+            (is_at_tip && status.contains("caught up:   yes")).then_some(())
+        })
+        .await;
+    }
+
+    async fn cli(&self, args: &[&str]) -> (bool, String) {
+        let output = self
+            .command(env!("CARGO_BIN_EXE_neptune-defi-wallet-cli"))
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        result(output)
+    }
+
+    /// The output of a command that succeeds.
+    async fn ok(&self, args: &[&str]) -> String {
+        let (success, output) = self.cli(args).await;
+        assert!(success, "{args:?}: {output}");
+        output
+    }
+
+    /// The error of a command that fails.
+    async fn refused(&self, args: &[&str]) -> String {
+        let (success, output) = self.cli(args).await;
+        assert!(!success, "{args:?}: {output}");
+        output
+    }
+
+    /// Wait until the history contains `text`.
+    async fn wait_for_history(&self, text: &str) {
+        eventually(text, || async {
+            self.ok(&["history"]).await.contains(text).then_some(())
+        })
+        .await;
+    }
+}
+
+fn result(output: Output) -> (bool, String) {
+    let text = [output.stdout, output.stderr].concat();
+    (output.status.success(), String::from_utf8(text).unwrap())
+}
+
+/// The value of the line `name: value` in `output`.
+fn field(output: &str, name: &str) -> String {
+    output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(&format!("{name}:")))
+        .unwrap_or_else(|| panic!("no {name} in {output}"))
+        .trim()
+        .to_owned()
+}
+
+/// Every method works through the command line, for the coins of the node's
+/// 18-word phrase: a payment to the wallet's own address is confirmed, after
+/// which the wallet hands out another address; so is a consolidation; and the
+/// transactions survive a rescan and a restart. Requests that make no sense are
+/// refused and reserve nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_method_works_through_the_command_line() {
+    let setup = Setup::new().await;
+    let user = Programs::new(&setup).await;
+    let wallet = user.start_wallet("").await;
+
+    let balance = user.ok(&["balance"]).await;
+    assert_ne!("0 NPT", field(&balance, "available"));
+    assert_ne!("0 NPT", field(&balance, "time-locked"));
+    assert_eq!("0 NPT", field(&balance, "unconfirmed"));
+
+    let address = user.ok(&["receive"]).await.trim().to_owned();
+    assert!(address.starts_with("nolga"), "{address}");
+    for (arguments, reason) in [
+        (vec!["nolga1nonsense", "1"], "invalid address"),
+        (vec![&address, "0"], "more than 0"),
+        (vec![&address, "1", "--fee=-1"], "must not be negative"),
+        (vec![&address, "41999999"], "at most"),
+        (vec![&address, "42000000"], "at most"),
+        (vec![&address, "42000001"], "too large"),
+        (vec![&address, "."], "not an amount"),
+        (vec!["--", &address, "-1"], "more than 0"),
+    ] {
+        let error = user.refused(&[&["send"], &arguments[..]].concat()).await;
+        assert!(error.contains(reason), "{arguments:?}: {error}");
+    }
+    assert_eq!(balance, user.ok(&["balance"]).await);
+
+    let sent = user.ok(&["send", &address, "1.5", "--fee", "0.25"]).await;
+    let sent_id = field(&sent, "id");
+    assert_eq!("0.25 NPT", field(&sent, "fee"));
+    user.wait_for_history("status: submitted").await;
+    assert_ne!("0 NPT", field(&user.ok(&["balance"]).await, "unconfirmed"));
+    let error = user.refused(&["cancel", &sent_id]).await;
+    assert!(error.contains("was submitted"), "{error}");
+    let unknown = Digest::default().to_hex();
+    let error = user.refused(&["cancel", &unknown]).await;
+    assert!(error.contains("no such transaction"), "{error}");
+
+    setup.wait_for_mempool(1).await;
+    setup.mine_mempool().await;
+    user.wait_for_history("status: confirmed in block 5").await;
+    let history = user.ok(&["history"]).await;
+    assert!(history.contains("block 5: 1.5 NPT\n"), "{history}");
+    assert!(history.contains(", change"), "{history}");
+    assert!(
+        history.contains(&format!("1.5 NPT to {address}")),
+        "{history}"
+    );
+    let beyond = user.ok(&["history", "1"]).await;
+    assert_eq!("Received:\nTransactions:\n", beyond);
+    assert_ne!(address, user.ok(&["receive"]).await.trim());
+
+    let consolidated = user.ok(&["consolidate"]).await;
+    assert_ne!(sent_id, field(&consolidated, "id"));
+    user.wait_for_history("status: submitted").await;
+    setup.wait_for_mempool(1).await;
+    setup.mine_mempool().await;
+    user.wait_for_history("status: confirmed in block 6").await;
+
+    let balance = user.ok(&["balance"]).await;
+    assert_eq!("0 NPT", field(&balance, "unconfirmed"));
+    let history = user.ok(&["history"]).await;
+    user.ok(&["rescan"]).await;
+    user.wait_until_caught_up().await;
+    assert_eq!(balance, user.ok(&["balance"]).await);
+    assert_eq!(history, user.ok(&["history"]).await);
+
+    // A second wallet would overwrite the state of the first.
+    let (success, error) = user.run_wallet(&[], "").await;
+    assert!(!success && error.contains("another wallet"), "{error}");
+    user.wait_until_caught_up().await;
+
+    drop(wallet);
+    let _wallet = eventually("the wallet restarts", || async {
+        let mut wallet = user.spawn_wallet(&[], "").await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        wallet.try_wait().unwrap().is_none().then_some(wallet)
+    })
+    .await;
+    user.wait_until_caught_up().await;
+    assert_eq!(balance, user.ok(&["balance"]).await);
+    assert_eq!(history, user.ok(&["history"]).await);
+}
+
+/// An imported 24-word phrase gives the wallet an account of its own, whose
+/// files open only with the passphrase. It is imported only if the passphrase
+/// is typed twice alike, and never over another one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_imported_phrase_is_opened_by_its_passphrase() {
+    let setup = Setup::new().await;
+    let user = Programs::new(&setup).await;
+    let import = ["--import-phrase"];
+
+    for (input, reason) in [
+        (format!("{PHRASE}\none\nother\n"), "passphrases differ"),
+        (format!("abandon {PHRASE}\n\n\n"), "24 words"),
+    ] {
+        let (success, error) = user.run_wallet(&import, &input).await;
+        assert!(!success && error.contains(reason), "{error}");
+    }
+    let typed = format!("{PHRASE}\nsecret\nsecret\n");
+    let (success, output) = user.run_wallet(&import, &typed).await;
+    assert!(success, "{output}");
+    let (success, error) = user.run_wallet(&import, &typed).await;
+    assert!(!success && error.contains("already"), "{error}");
+
+    let (success, error) = user.run_wallet(&[], "guess\n").await;
+    assert!(!success && error.contains("passphrase"), "{error}");
+
+    let _wallet = user.start_wallet("secret\n").await;
+    let address = user.ok(&["receive"]).await;
+    assert!(address.starts_with("nolsa"), "{address}");
+    assert_eq!("0 NPT", field(&user.ok(&["balance"]).await, "available"));
+    let error = user.refused(&["send", address.trim(), "1"]).await;
+    assert!(error.contains("at most 0"), "{error}");
+
+    let directory = api::wallet_directory(&setup.data_directory);
+    let state = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .find(|entry| entry.file_name().to_string_lossy().starts_with("state-"))
+        .unwrap();
+    let state = std::fs::read(state.path()).unwrap();
+    let is_readable = state.windows(5).any(|bytes| bytes == b"utxos");
+    assert!(!is_readable, "the state is not encrypted");
+}
+
+/// A wallet in this process, whose requests to the node pass a gate the test
+/// can close.
+struct InProcess {
+    wallet: Arc<Wallet<HttpClient>>,
+    jobs: Option<mpsc::UnboundedReceiver<Job>>,
+    client: HttpClient,
+    address: SocketAddr,
+    gate: watch::Sender<bool>,
+}
+
+impl InProcess {
+    async fn new(setup: &Setup, driver: Driver<WalletState>, state_path: PathBuf) -> Self {
+        let (gate, is_open) = watch::channel(true);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node = HttpClient::new(format!("http://{}", listener.local_addr().unwrap()));
+        tokio::spawn(forward(listener, setup.rpc, is_open));
+
+        let settings = Settings {
+            network: NETWORK,
+            birthday: BlockHeight::genesis(),
+            signer: None,
+            state_path,
+            state_key: None,
+        };
+        let (wallet, jobs) = Wallet::new(settings, node, driver);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = wallet.clone();
+        tokio::spawn(async move { server.serve(listener, "token").await });
+        Self {
+            wallet,
+            jobs: Some(jobs),
+            client: HttpClient::with_bearer_token(format!("http://{address}"), "token"),
+            address,
+            gate,
+        }
+    }
+
+    /// Follow the chain, and wait until the wallet has caught up.
+    async fn follow(&self, setup: &Setup) {
+        let cookie_path = plugin::cookie_path(&setup.data_directory);
+        let mut connection = plugin::connect(setup.defi, &cookie_path, "test", vec![Kind::Block])
+            .await
+            .unwrap();
+        let wallet = self.wallet.clone();
+        tokio::spawn(async move { wallet.follow(&mut connection).await });
+        eventually("the wallet catches up", || async {
+            let status: api::Status = self.ok("defi_status", json!([])).await;
+            status.is_synced.then_some(())
+        })
+        .await;
+    }
+
+    fn start_prover(&mut self) {
+        let wallet = self.wallet.clone();
+        let jobs = self.jobs.take().unwrap();
+        tokio::spawn(async move { wallet.prove_and_submit(jobs).await });
+    }
+
+    async fn ok<R: serde::de::DeserializeOwned>(&self, method: &str, params: Value) -> R {
+        let result = self.client.call(method, params).await.unwrap();
+        serde_json::from_value(result).unwrap()
+    }
+
+    async fn refused(&self, method: &str, params: Value) -> JsonError {
+        self.client.call(method, params).await.unwrap_err()
+    }
+
+    async fn send(&self) -> Digest {
+        let amount = NativeCurrencyAmount::coins(1).to_nau().to_string();
+        let payments = json!([{ "address": elsewhere(), "amount": amount }]);
+        let sent: api::Sent = self.ok("defi_send", json!([payments])).await;
+        sent.id
+    }
+
+    async fn balance(&self) -> api::Balance {
+        self.ok("defi_balance", json!([])).await
+    }
+
+    /// The transactions, newest first, with their states.
+    async fn transactions(&self) -> Vec<(Digest, TransactionStatus)> {
+        let history: api::History = self.ok("defi_history", json!([])).await;
+        history
+            .transactions
+            .into_iter()
+            .map(|transaction| (transaction.id, transaction.status))
+            .collect()
+    }
+
+    async fn wait_for(&self, expected: &[(Digest, TransactionStatus)]) {
+        eventually(&format!("{expected:?}"), || async {
+            (self.transactions().await == expected).then_some(())
+        })
+        .await;
+    }
+}
+
+/// Forward what arrives on `listener` to `node`, while the gate is open.
+async fn forward(listener: TcpListener, node: SocketAddr, is_open: watch::Receiver<bool>) {
+    loop {
+        let (client, _) = listener.accept().await.unwrap();
+        let mut is_open = is_open.clone();
+        tokio::spawn(async move {
+            let (mut from_client, mut to_client) = client.into_split();
+            let (mut from_node, mut to_node) = TcpStream::connect(node).await.unwrap().into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut from_node, &mut to_client).await });
+            let mut buffer = vec![0; 1 << 16];
+            while let Ok(length @ 1..) = from_client.read(&mut buffer).await {
+                if is_open.wait_for(|is_open| *is_open).await.is_err()
+                    || to_node.write_all(&buffer[..length]).await.is_err()
+                {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+/// A queued transaction and one that is being proven can be cancelled, which
+/// makes their inputs available again and sends neither; the transaction after
+/// them is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_can_be_cancelled_until_it_is_submitted() {
+    let setup = Setup::new().await;
+    let driver = Driver::new(WalletState::new(setup.scanner()), 10);
+    let state_path = setup.data_dir.join("state");
+    let mut wallet = InProcess::new(&setup, driver, state_path).await;
+    wallet.follow(&setup).await;
+    let balance = wallet.balance().await;
+
+    let queued = wallet.send().await;
+    let proving = wallet.send().await;
+    let kept = wallet.send().await;
+    wallet
+        .wait_for(&[kept, proving, queued].map(|id| (id, TransactionStatus::Queued)))
+        .await;
+    let _: Value = wallet.ok("defi_cancel", json!([queued])).await;
+
+    // The prover cannot reach the node, so it stays at its first transaction.
+    wallet.gate.send(false).unwrap();
+    wallet.start_prover();
+    wallet
+        .wait_for(&[
+            (kept, TransactionStatus::Queued),
+            (proving, TransactionStatus::Proving),
+        ])
+        .await;
+    let _: Value = wallet.ok("defi_cancel", json!([proving])).await;
+    wallet.wait_for(&[(kept, TransactionStatus::Proving)]).await;
+    let error = wallet.refused("defi_cancel", json!([proving])).await;
+    assert!(format!("{error:?}").contains("no such transaction"));
+
+    wallet.gate.send(true).unwrap();
+    wallet
+        .wait_for(&[(kept, TransactionStatus::Submitted)])
+        .await;
+    setup.wait_for_mempool(1).await;
+
+    let after = wallet.balance().await;
+    let sum = |balance: api::Balance| balance.available.0 + balance.unconfirmed.0;
+    assert_eq!(sum(balance), sum(after));
+    assert!(after.available.0 > NativeCurrencyAmount::coins(0));
+}
+
+/// A wallet that has not caught up builds no transaction. One whose state
+/// cannot be saved sends none, and reports why; the inputs are available again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_that_cannot_be_saved_is_reported_and_not_sent() {
+    let setup = Setup::new().await;
+    let driver = Driver::new(WalletState::new(setup.scanner()), 10);
+    let state_path = setup.data_dir.join("no such directory").join("state");
+    let mut wallet = InProcess::new(&setup, driver, state_path).await;
+    for (method, params) in [
+        (
+            "defi_send",
+            json!([[{ "address": elsewhere(), "amount": "1" }]]),
+        ),
+        ("defi_consolidate", json!([])),
+    ] {
+        let error = wallet.refused(method, params).await;
+        assert!(format!("{error:?}").contains("not caught up"), "{error:?}");
+    }
+
+    wallet.follow(&setup).await;
+    let balance = wallet.balance().await;
+    let id = wallet.send().await;
+    assert_ne!(balance, wallet.balance().await);
+    wallet.start_prover();
+    let status = eventually("the transaction fails", || async {
+        let (failed_id, status) = wallet.transactions().await.remove(0);
+        assert_eq!(id, failed_id);
+        matches!(status, TransactionStatus::Failed { .. }).then_some(status)
+    })
+    .await;
+    assert!(format!("{status:?}").contains("could not be saved"));
+    assert_eq!(balance, wallet.balance().await);
+    assert!(setup.state.lock_guard().await.mempool().is_empty());
+}
+
+/// After a reorganization deeper than the driver follows, the wallet scans the
+/// chain again and has the UTXOs of the new chain.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reorganization_too_deep_to_follow_is_scanned_again() {
+    let setup = Setup::new().await;
+    let abandoned = BlockId {
+        height: BlockHeight::from(2),
+        hash: rand::random(),
+    };
+    let driver = Driver::resume(WalletState::new(setup.scanner()), vec![abandoned], 1);
+    let reorganized = InProcess::new(&setup, driver, setup.data_dir.join("one")).await;
+    reorganized.follow(&setup).await;
+    let driver = Driver::new(WalletState::new(setup.scanner()), 10);
+    let fresh = InProcess::new(&setup, driver, setup.data_dir.join("two")).await;
+    fresh.follow(&setup).await;
+
+    assert!(fresh.balance().await.available.0 > NativeCurrencyAmount::coins(0));
+    let history = |wallet: &InProcess| {
+        let client = wallet.client.clone();
+        async move { client.call("defi_history", json!([])).await.unwrap() }
+    };
+    assert_eq!(history(&fresh).await, history(&reorganized).await);
+}
+
+/// A request without the cookie, or with another one, is refused without being
+/// carried out. Malformed requests are refused with JSON-RPC's error codes, a
+/// misspelt parameter among them, since ignoring one could cost money.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_without_the_cookie_and_malformed_ones_are_refused() {
+    let setup = Setup::new().await;
+    let driver = Driver::new(WalletState::new(setup.scanner()), 10);
+    let wallet = InProcess::new(&setup, driver, setup.data_dir.join("state")).await;
+    wallet.follow(&setup).await;
+
+    let url = format!("http://{}", wallet.address);
+    let payments = json!([{ "address": elsewhere(), "amount": "1" }]);
+    for client in [
+        HttpClient::new(url.clone()),
+        HttpClient::with_bearer_token(url.clone(), "other"),
+        HttpClient::with_bearer_token(url.clone(), ""),
+    ] {
+        let error = client.call("defi_send", json!([payments])).await;
+        assert!(
+            matches!(&error, Err(JsonError::HttpError { message }) if message.contains("401")),
+            "{error:?}"
+        );
+    }
+
+    for (method, params, code) in [
+        ("defi_steal", json!([]), -32601),
+        ("defi_status", json!([1]), -32602),
+        ("defi_send", json!([]), -32602),
+        ("defi_send", json!([payments, null, 1]), -32602),
+        (
+            "defi_send",
+            json!({ "payments": payments, "fees": "1" }),
+            -32602,
+        ),
+        (
+            "defi_send",
+            json!([[{ "address": elsewhere(), "amount": 1.5 }]]),
+            -32602,
+        ),
+        ("defi_send", json!([[]]), -32000),
+    ] {
+        let error = wallet.refused(method, params.clone()).await;
+        assert_eq!(code, error.code(), "{method} {params}: {error:?}");
+    }
+    assert!(wallet.transactions().await.is_empty());
+
+    // Parameters may be left out, or given by name.
+    let status: api::Status = wallet.ok("defi_status", Value::Null).await;
+    assert_eq!(Some(4), status.node_height);
+    let _: api::History = wallet.ok("defi_history", json!({ "page": 0 })).await;
+    let amount = "1000";
+    let named = json!({ "payments": [{ "address": elsewhere(), "amount": amount }] });
+    let _: api::Sent = wallet.ok("defi_send", named).await;
+    assert_eq!(1, wallet.transactions().await.len());
+}

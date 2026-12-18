@@ -15,6 +15,23 @@ use tokio::net::TcpListener;
 
 pub const NETWORK: Network = Network::RegTest;
 
+/// A port on which nothing listens.
+///
+/// It is below the ports that operating systems give to outgoing connections
+/// and to listeners that ask for any port. One of those could be taken by a
+/// test running in parallel before the caller listens on it.
+pub async fn free_port() -> u16 {
+    loop {
+        let port = rand::random_range(10_000..32_000);
+        if TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
+            .await
+            .is_ok()
+        {
+            return port;
+        }
+    }
+}
+
 /// A RegTest node with a fresh wallet, serving the JSON-RPC namespaces
 /// `neptune-defi` enables, with unrestricted access.
 #[allow(dead_code, reason = "not every test binary starts a default node")]
@@ -25,11 +42,6 @@ pub async fn start_node() -> (HttpClient, GlobalStateLock) {
 /// A node as [`start_node`] starts it, with the command-line flags `flags`
 /// as well.
 pub async fn start_node_with_flags(flags: &[&str]) -> (HttpClient, GlobalStateLock) {
-    async fn free_port() -> u16 {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        listener.local_addr().unwrap().port()
-    }
-
     let mut args = Args::parse_from(["neptune-core"].iter().chain(flags));
     args.network = NETWORK;
     args.peer_port = free_port().await;

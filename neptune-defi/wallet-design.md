@@ -1,8 +1,8 @@
 # The defi wallet, `neptune-defi-wallet`
 
-Status: steps 1 to 7 of the implementation plan (§8) are implemented, in
+Status: steps 1 to 8 of the implementation plan (§8) are implemented, in
 `neptune-wallet`, `neptune-defi/src/chain.rs` and `neptune-defi/src/wallet/`.
-Last updated: 2026-12-17.
+Last updated: 2026-12-18.
 
 ---
 
@@ -12,8 +12,8 @@ Last updated: 2026-12-17.
 plugin of `neptune-defi`. It holds Neptune's native currency, NPT, and the
 coins of smart contracts written for `neptune-defi`, such as vaulted NPT (vNPT)
 or any other defi token. It follows the chain through `neptune-defi` as every
-plugin does, builds its own transactions, proves them as far as a proof
-collection, and submits them to `neptune-core` over JSON-RPC.
+plugin does, builds its own transactions, proves them with a single proof, and
+submits them to `neptune-core` over JSON-RPC.
 
 It reads `neptune-core` through namespaces that a node does not expose to the
 internet: the archival namespace, and the unrestricted limits of
@@ -473,8 +473,10 @@ makes it spendable without a rescan.
 
 The wallet persists its UTXOs, the highest index at which a UTXO
 has been found, its unconfirmed transactions, and the block it has applied, in
-its own directory under `neptune-defi`'s data directory, per network. It
-finds `wallet.dat` in `neptune-core`'s data directory for the same network
+its own directory, `defi-wallet` in `neptune-core`'s data directory for the
+network, which only the user may enter. One daemon at a time uses the directory,
+which a lock on a file in it ensures. The wallet finds `wallet.dat` in
+`neptune-core`'s data directory for the same network
 (`DataDirectory::wallet_directory_path`). UTXOs and indices are kept per
 account and key type, an 18-word phrase having one account, so that adding
 accounts (§2.2) needs no migration.
@@ -514,7 +516,10 @@ The phrase, the passphrase, the BIP-39 seed, every BIP-32 node, the stored
 one included, the signing keys and the viewing entropy are zeroized when
 dropped, as `WalletEntropy`'s secret is.
 
-Each account's state is kept in a *state file*, readable only by the user. It
+Each account's state is kept in a *state file*, readable only by the user. The
+file's name ends in a hash of the account's entropy, under a flag that no key
+type has, so an account never reads another one's state, such as after
+`wallet.dat` was replaced, and the name cannot be linked to a UTXO. The file
 shows the account's balance and which transactions spend its UTXOs, and for
 an 18-word phrase it holds the receiver preimages that unlock guesser-fee
 UTXOs, so it is encrypted whenever the key file is. It is, byte for byte:
@@ -638,10 +643,19 @@ The fee is the `--fee` given to the command or, by default,
 `max(0.01 / 0.6, n · 0.0005)` NPT for `n` inputs, the least fee that an
 upgrader would raise and a node would relay as a proof collection at
 `neptune-core`'s defaults. The first term is rounded up to a whole nau and then
-raised past the loss of an `f64` multiplication by 0.6, about 2^-50 of it. The
-wallet submits single proofs, which need no upgrader, so this default is kept
-only until a fee for them is chosen (§9). The fee is paid from the inputs, so it
+raised past the loss of an `f64` multiplication by 0.6, about 2^-50 of it. Up to
+the cap of 10 inputs the first term is the larger one, so the default is about
+0.0167 NPT whatever the number of inputs. The fee is paid from the inputs, so it
 enters input selection.
+
+The wallet submits single proofs, which need no upgrader, and which at
+`neptune-core`'s defaults are relayed whatever their fee and merged for less
+than the default. The fee decides two things. A composer takes transactions in
+the order of their fee per byte, by default one per block, so the others wait to
+be merged. And a composer that adds a transaction to a block it has already
+proven asks 0.2 NPT, so one at the default fee waits for a block composed
+afresh. No fee makes a node of someone else's update the transaction to a new
+tip, except a composer for its own block; the user's own node does it (§5.2).
 
 A transaction takes at most 10 inputs. The wallet proves its transactions
 itself (§5.2), and the memory that proving takes grows with the number of
@@ -798,21 +812,55 @@ directory that only the user can read, as plugins authenticate to
 `neptune-defi`. Graphical wallets are its clients, as they are `neptune-core`'s
 today; `neptune-defi-wallet-cli` is one more.
 
-The methods are `balance`, `receive`, `send`, `consolidate`, `history`,
-`importRandomness` and `rescan`, and those through which contracts plug in (§4).
-`send` and `consolidate` take an optional fee, which overrides the default fee
-(§5.1). Depositing into a vault and withdrawing from one are `neptune-sofun`'s
+The methods are in the namespace `defi`, and contracts will plug in through more
+(§4). An amount is a string that counts nau, as in `neptune-core`'s interface.
+
+| Method | Takes | Returns |
+|---|---|---|
+| `defi_status` | | the network, the block applied last, the node's height, and whether the wallet has caught up |
+| `defi_balance` | | what is available, what is time-locked, and what unconfirmed transactions hold |
+| `defi_receive` | | an address to receive a payment |
+| `defi_send` | payments, each an address and an amount, and optionally a fee | the transaction's id, its fee and when it retires |
+| `defi_consolidate` | optionally a fee | as `defi_send` |
+| `defi_cancel` | an id | |
+| `defi_history` | optionally a page, of 100 entries of each list | the UTXOs received, and the transactions, each with its state |
+| `defi_rescan` | | |
+
+`defi_send` and `defi_consolidate` build the transaction, which reserves its
+inputs, and return before it is proven, since proving takes minutes. They are
+refused while the wallet has not caught up, since a UTXO it takes for unspent
+may be spent. The wallet proves one transaction at a time, because one proof can
+take 50 GiB, and the others wait in a queue. A transaction's id is the hash of
+its inputs' absolute index sets and its announcements, which updating, merging
+and chaining keep (§5.1). Its state is queued, proving, submitted, confirmed,
+conflicted, retired, or failed with a reason. `defi_cancel` drops one that is
+queued or being proven, and is refused once it was submitted. A restart drops
+those not submitted, and forgets those that failed.
+
+`defi_receive` gives the receiving address at the first index at which no UTXO
+was found, the key type for payments from others. It gives the same address until
+a payment to it is confirmed, so two payers asked before then can be linked.
+
+`defi_rescan` forgets the blocks applied and scans the chain again from the
+birthday, as the wallet does by itself after a reorganization deeper than the
+driver follows. It keeps the transactions.
+
+Importing UTXOs notified off-chain (§3.1) is left for later. Until then the
+balance for an 18-word phrase may be lower than `neptune-core`'s.
+
+Depositing into a vault and withdrawing from one are `neptune-sofun`'s
 operations (§4.1), not the wallet's; how a graphical wallet reaches a contract's
-operations is open (§9). `receive` hands out the next unused receiving address,
-the key type for payments from others. The daemon itself takes
-`--guesser-fraction`, the fraction of a composed block's reward that the user's
-composer gave the guesser, for recovering composer rewards (§3.1).
+operations is open (§9). The daemon itself takes `--guesser-fraction`, the
+fraction of a composed block's reward that the user's composer gave the guesser,
+for recovering composer rewards (§3.1).
 
 The interface hands out no phrase, passphrase or key file, as `neptune-core`'s
 hands out no seed. A wallet with a 24-word phrase is created either by pairing
 with a hardware wallet, which hands it the viewing node and signs for it, or by
-typing the phrase and its passphrase into the daemon's own terminal, after
-which the passphrase is typed at every start (§2.2).
+typing the phrase and its passphrase into the terminal, at
+`neptune-defi-wallet --import-phrase`, after which the passphrase is typed at
+every start (§2.2). The daemon holds account 0 of the phrase that was typed in,
+if there is one, and otherwise the coins of `neptune-core`'s phrase.
 
 ## 7. Plugins asking each other, and SOFuN
 
@@ -923,7 +971,12 @@ Each phase ends with its tests passing and is committed separately.
 8. **Daemon and client.** The `neptune-defi-wallet` binary on the driver, its
    JSON-RPC interface and cookie, and `neptune-defi-wallet-cli`. Tests: every
    method end to end on RegTest through the command line; a request without
-   the cookie is refused.
+   the cookie is refused, and so is one with a parameter the method does not
+   know; a transaction can be cancelled until it is submitted; one that cannot
+   be saved is reported and not sent; a wallet that has not caught up sends
+   nothing; after a reorganization too deep to follow, the wallet scans the
+   chain again; the files of a phrase with a passphrase open only with it; a
+   second daemon on the same directory is refused.
 9. **Plugging in.** The methods of §4: a contract's key type, the registration
    of its type scripts, the wallet's requests for their witnesses, its UTXOs,
    and transactions built from the inputs and outputs it names. Tests, with a
@@ -950,9 +1003,9 @@ Each phase ends with its tests passing and is committed separately.
 
 ## 9. Open questions
 
-- Whether importing `incoming_randomness.dat` is enough, or whether the wallet
+- How the wallet imports UTXOs notified off-chain: whether importing
+  `incoming_randomness.dat` is enough, or whether the wallet
   should read `neptune-core`'s wallet database for UTXOs notified off-chain.
-- The default fee of a single proof that no one has to raise (§5.1).
 - What `Advance` costs (§5.2).
 - The interface between the wallet and a hardware wallet: how the hardware
   wallet hands over the viewing node, public keys and hash-lock images, signs a
