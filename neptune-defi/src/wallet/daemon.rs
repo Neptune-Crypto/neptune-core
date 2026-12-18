@@ -3,11 +3,13 @@
 //! one at a time.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::DefaultBodyLimit;
 use axum::extract::State;
 use axum::http::header::AUTHORIZATION;
 use axum::http::HeaderMap;
@@ -18,11 +20,16 @@ use axum::routing::post;
 use axum::Json;
 use axum::Router;
 use neptune_consensus::transaction::primitive_witness::PrimitiveWitness;
+use neptune_consensus::transaction::utxo::Coin;
+use neptune_consensus::type_scripts::known_type_scripts::is_known_type_script;
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
+use neptune_consensus::type_scripts::TypeScriptAndWitness;
 use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::network::Network;
 use neptune_primitives::timestamp::Timestamp;
+use neptune_rpc_api::api::client::transport::Transport;
 use neptune_rpc_api::api::rpc::RpcApi;
+use neptune_rpc_client::http::HttpClient;
 use neptune_wallet::address::KeyType;
 use num_traits::Zero;
 use serde::de::DeserializeOwned;
@@ -31,6 +38,7 @@ use serde::Serialize;
 use serde_json::json;
 use serde_json::Value;
 use tasm_lib::prelude::Digest;
+use tasm_lib::triton_vm::prelude::BFieldCodec;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -40,6 +48,7 @@ use tokio::sync::Notify;
 use super::api;
 use super::api::TransactionStatus;
 use super::build;
+use super::build::Draft;
 use super::build::Recipient;
 use super::build::Signer;
 use super::keys::CoinTypeNode;
@@ -52,6 +61,7 @@ use super::state::transaction_id;
 use super::state::Outcome;
 use super::state::SentTransaction;
 use super::state::WalletState;
+use super::state::WalletUtxo;
 use crate::driver::Driver;
 use crate::driver::DriverError;
 use crate::driver::RpcChain;
@@ -61,6 +71,13 @@ use crate::plugin::Connection;
 /// How long the wallet waits before it follows the chain again after it could
 /// not, unless a notification comes first.
 const RETRY_DELAY: Duration = Duration::from_secs(10);
+
+/// How long the wallet waits for a contract to describe its coins.
+const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The longest request. The witness of a type script, in hex, is longer than
+/// `axum` takes by default.
+const MAX_REQUEST_LEN: usize = 64 << 20;
 
 /// What a [`Wallet`] is given.
 #[derive(Debug)]
@@ -102,8 +119,24 @@ struct Inner {
     unproven: HashMap<Digest, oneshot::Sender<()>>,
     proving: Option<Digest>,
 
+    /// The contracts plugged in, by name.
+    contracts: HashMap<String, Contract>,
+
+    /// The contracts' transactions that lack the witnesses of the contracts'
+    /// type scripts.
+    drafts: HashMap<Digest, Draft>,
+
     /// The transactions that were not sent, and why.
     failed: Vec<(SentTransaction, String)>,
+}
+
+/// What a contract registered.
+#[derive(Debug)]
+struct Contract {
+    type_scripts: HashSet<Digest>,
+
+    /// The client of the contract's server, if it has one.
+    server: Option<HttpClient>,
 }
 
 /// A transaction to prove and submit.
@@ -159,6 +192,8 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
                 is_synced: false,
                 unproven: HashMap::new(),
                 proving: None,
+                contracts: HashMap::new(),
+                drafts: HashMap::new(),
                 failed: vec![],
             }),
             queue,
@@ -295,8 +330,48 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
     }
 
     async fn balance(&self) -> api::Balance {
-        let inner = self.inner.lock().await;
-        balance(inner.driver.state(), Timestamp::now())
+        let mut balance = {
+            let inner = self.inner.lock().await;
+            balance(inner.driver.state(), Timestamp::now())
+        };
+        self.describe(balance.other_coins.iter_mut().collect())
+            .await;
+        balance
+    }
+
+    /// Have the contracts that answer requests describe their coins among
+    /// `coins`. A contract that does not answer in time leaves them without a
+    /// description. The caller must not hold the lock.
+    async fn describe(&self, mut coins: Vec<&mut api::OtherCoins>) {
+        let servers: Vec<_> = self
+            .inner
+            .lock()
+            .await
+            .contracts
+            .values()
+            .filter_map(|contract| Some((contract.type_scripts.clone(), contract.server.clone()?)))
+            .collect();
+        for (type_scripts, server) in servers {
+            let mut of_contract: Vec<_> = coins
+                .iter_mut()
+                .filter(|coins| type_scripts.contains(&coins.type_script_hash))
+                .collect();
+            if of_contract.is_empty() {
+                continue;
+            }
+            let params = json!({ "coins": of_contract });
+            let call = server.call("contract_describe", params);
+            let Ok(Ok(result)) = tokio::time::timeout(DESCRIBE_TIMEOUT, call).await else {
+                continue;
+            };
+            let descriptions: Vec<Option<String>> =
+                serde_json::from_value(result).unwrap_or_default();
+            if descriptions.len() == of_contract.len() {
+                for (coins, description) in of_contract.iter_mut().zip(descriptions) {
+                    coins.description = description;
+                }
+            }
+        }
     }
 
     async fn receive(&self) -> api::Receive {
@@ -349,6 +424,120 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         self.enqueue(&mut inner, witness)
     }
 
+    /// Plug a contract in, in the place of the one of the same name, if any.
+    async fn register(&self, request: api::RegisterRequest) -> Result<(), Failure> {
+        // ponytail: a contract that has the cookie can do all the wallet can, so
+        // these checks catch mistakes, not attacks.
+        let mut inner = self.inner.lock().await;
+        for type_script in &request.type_scripts {
+            if is_known_type_script(*type_script) {
+                return Err(Failure::wallet(
+                    "NPT and time locks are the wallet's own, not a contract's",
+                ));
+            }
+            let taken = inner.contracts.iter().find(|(name, contract)| {
+                **name != request.contract && contract.type_scripts.contains(type_script)
+            });
+            if let Some((name, _)) = taken {
+                return Err(Failure::wallet(format!(
+                    "the contract {name} registered type script {}",
+                    type_script.to_hex()
+                )));
+            }
+        }
+        let server = match request.server {
+            None => None,
+            Some(server) if server.token.bytes().all(|byte| byte.is_ascii_graphic()) => {
+                let url = format!("http://127.0.0.1:{}", server.port);
+                Some(HttpClient::with_bearer_token(url, &server.token))
+            }
+            Some(_) => {
+                return Err(Failure::wallet(
+                    "the token has characters that an HTTP header cannot carry",
+                ))
+            }
+        };
+        let contract = Contract {
+            type_scripts: request.type_scripts.into_iter().collect(),
+            server,
+        };
+        inner.contracts.insert(request.contract, contract);
+        Ok(())
+    }
+
+    async fn utxos(&self, request: api::UtxosRequest) -> Result<Vec<api::ContractUtxo>, Failure> {
+        let inner = self.inner.lock().await;
+        inner.check_synced()?;
+        let type_scripts = inner.type_scripts(&request.contract)?;
+        let state = inner.driver.state();
+        let spendable = build::spendable_by_contract(
+            state.utxos(),
+            &state.reserved(),
+            Timestamp::now(),
+            &type_scripts,
+        );
+        Ok(spendable
+            .into_iter()
+            .map(|utxo| api::ContractUtxo {
+                id: utxo.id(),
+                coins: utxo.utxo.coins().iter().map(Into::into).collect(),
+            })
+            .collect())
+    }
+
+    /// Build a contract's transaction, which then waits for the witnesses of
+    /// its type scripts.
+    async fn transact(&self, request: api::TransactRequest) -> Result<api::Drafted, Failure> {
+        let mut inner = self.inner.lock().await;
+        inner.check_synced()?;
+        let type_scripts = inner.type_scripts(&request.contract)?;
+        let draft = build::transact(
+            inner.driver.state_mut(),
+            self.signer(),
+            &self.client,
+            request,
+            &type_scripts,
+            self.settings.network,
+        )
+        .await
+        .map_err(Failure::wallet)?;
+        let id = transaction_id(&draft.witness.kernel);
+        let drafted = api::Drafted {
+            id,
+            kernel: draft.witness.kernel.encode().into(),
+            salted_inputs: draft.witness.input_utxos.encode().into(),
+            salted_outputs: draft.witness.output_utxos.encode().into(),
+        };
+        inner.drafts.insert(id, draft);
+        Ok(drafted)
+    }
+
+    /// Queue a contract's transaction, now that its witnesses are here. If they
+    /// do not make it valid, it goes on waiting.
+    async fn complete(&self, request: api::ProveRequest) -> Result<api::Sent, Failure> {
+        let missing = || Failure::wallet("there is no such transaction that lacks witnesses");
+        let witnesses = request
+            .witnesses
+            .iter()
+            .map(|witness| TypeScriptAndWitness::decode(&witness.0).map(|witness| *witness))
+            .collect::<Result<_, _>>()
+            .map_err(|error| Failure::wallet(format!("not a type script and witness: {error}")))?;
+
+        // The type scripts run without the lock, since they are the
+        // contract's and may take long. Meanwhile the transaction may be
+        // cancelled, or completed by another request.
+        let draft = self.inner.lock().await.drafts.get(&request.id).cloned();
+        let witness = draft
+            .ok_or_else(missing)?
+            .complete(witnesses)
+            .await
+            .map_err(Failure::wallet)?;
+
+        let mut inner = self.inner.lock().await;
+        inner.drafts.remove(&request.id).ok_or_else(missing)?;
+        self.enqueue(&mut inner, witness)
+    }
+
     fn signer(&self) -> Option<Signer<'_>> {
         let node = self.settings.signer.as_ref()?;
         Some(Signer { node, account: 0 })
@@ -390,11 +579,23 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         }
         inner.driver.state_mut().release(request.id);
         inner.unproven.remove(&request.id);
+        inner.drafts.remove(&request.id);
         Ok(())
     }
 
     async fn history(&self, request: api::HistoryRequest) -> api::History {
-        self.inner.lock().await.history(request.page)
+        let mut history = self.inner.lock().await.history(request.page);
+        let received = history
+            .received
+            .iter_mut()
+            .flat_map(|received| &mut received.other_coins);
+        let paid = history
+            .transactions
+            .iter_mut()
+            .flat_map(|transaction| &mut transaction.payments)
+            .flat_map(|payment| &mut payment.other_coins);
+        self.describe(received.chain(paid).collect()).await;
+        history
     }
 
     /// Scan the chain again from the birthday, and keep the transactions.
@@ -432,6 +633,13 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
                 self.rescan().await;
                 json!({})
             }
+            "defi_register" => {
+                self.register(parse(params)?).await?;
+                json!({})
+            }
+            "defi_utxos" => json!(self.utxos(parse(params)?).await?),
+            "defi_transact" => json!(self.transact(parse(params)?).await?),
+            "defi_prove" => json!(self.complete(parse(params)?).await?),
             _ => {
                 return Err(Failure::new(
                     Failure::METHOD_NOT_FOUND,
@@ -448,6 +656,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         let authorization: Arc<str> = format!("Bearer {token}").into();
         let app = Router::new()
             .route("/", post(handle))
+            .layer(DefaultBodyLimit::max(MAX_REQUEST_LEN))
             .with_state((self, authorization));
         axum::serve(listener, app).await
     }
@@ -473,6 +682,14 @@ impl Inner {
         }
     }
 
+    /// The type scripts that the contract `name` registered.
+    fn type_scripts(&self, name: &str) -> Result<HashSet<Digest>, Failure> {
+        self.contracts
+            .get(name)
+            .map(|contract| contract.type_scripts.clone())
+            .ok_or_else(|| Failure::wallet(format!("the contract {name} is not registered")))
+    }
+
     fn history(&self, page: usize) -> api::History {
         let skip = page.saturating_mul(api::PAGE_SIZE);
         let state = self.driver.state();
@@ -495,7 +712,7 @@ impl Inner {
                     key.is_some_and(|(key_type, ..)| key_type == KeyType::ViewingAddress);
                 api::Received {
                     amount: utxo.utxo.get_native_currency_amount().into(),
-                    other_coins: utxo.other_coins().map(Into::into).collect(),
+                    other_coins: by_type_script(utxo.other_coins()),
                     block: utxo.found_in,
                     spent_in: utxo.spent_in,
                     release_date: utxo.utxo.release_date(),
@@ -523,11 +740,13 @@ impl Inner {
                 payments: transaction
                     .payments
                     .iter()
-                    .map(|payment| api::Payment {
+                    .map(|payment| api::Paid {
                         address: payment.address.clone(),
                         amount: payment.amount.into(),
+                        other_coins: by_type_script(&payment.other_coins),
                     })
                     .collect(),
+                contract: transaction.contract.clone(),
                 fee: transaction.fee.into(),
                 timestamp: transaction.timestamp,
                 retirement: transaction.retirement,
@@ -548,9 +767,30 @@ impl Inner {
             Some((Outcome::Retired, block)) => TransactionStatus::Retired { block },
             None if transaction.submitted => TransactionStatus::Submitted,
             None if self.proving == Some(transaction.id()) => TransactionStatus::Proving,
+            None if self.drafts.contains_key(&transaction.id()) => TransactionStatus::Drafted,
             None => TransactionStatus::Queued,
         }
     }
+}
+
+/// The states of `coins` by type script, in the order the type scripts appear.
+fn by_type_script<'a>(coins: impl IntoIterator<Item = &'a Coin>) -> Vec<api::OtherCoins> {
+    let mut all: Vec<api::OtherCoins> = vec![];
+    for coin in coins {
+        let state = coin.state.clone().into();
+        match all
+            .iter_mut()
+            .find(|coins| coins.type_script_hash == coin.type_script_hash)
+        {
+            Some(coins) => coins.states.push(state),
+            None => all.push(api::OtherCoins {
+                type_script_hash: coin.type_script_hash,
+                states: vec![state],
+                description: None,
+            }),
+        }
+    }
+    all
 }
 
 /// The balance of `state` at `now`.
@@ -560,21 +800,8 @@ fn balance(state: &WalletState, now: Timestamp) -> api::Balance {
     let mut time_locked = NativeCurrencyAmount::zero();
     let mut unconfirmed = NativeCurrencyAmount::zero();
     let mut with_other_coins = NativeCurrencyAmount::zero();
-    let mut other_coins: Vec<api::OtherCoins> = vec![];
-    for utxo in state.utxos().iter().filter(|utxo| utxo.spent_in.is_none()) {
-        for coin in utxo.other_coins() {
-            let state = coin.state.clone().into();
-            match other_coins
-                .iter_mut()
-                .find(|coins| coins.type_script_hash == coin.type_script_hash)
-            {
-                Some(coins) => coins.states.push(state),
-                None => other_coins.push(api::OtherCoins {
-                    type_script_hash: coin.type_script_hash,
-                    states: vec![state],
-                }),
-            }
-        }
+    let unspent = || state.utxos().iter().filter(|utxo| utxo.spent_in.is_none());
+    for utxo in unspent() {
         let sum = if utxo.other_coins().next().is_some() {
             &mut with_other_coins
         } else if reserved.contains(&utxo.absolute_index_set) {
@@ -591,7 +818,7 @@ fn balance(state: &WalletState, now: Timestamp) -> api::Balance {
         time_locked: time_locked.into(),
         unconfirmed: unconfirmed.into(),
         with_other_coins: with_other_coins.into(),
-        other_coins,
+        other_coins: by_type_script(unspent().flat_map(WalletUtxo::other_coins)),
     }
 }
 
@@ -648,7 +875,6 @@ async fn handle<C: RpcApi + Clone + Send + Sync + 'static>(
 #[cfg(test)]
 mod tests {
     use neptune_consensus::proof_abstractions::tasm::program::TritonProgram;
-    use neptune_consensus::transaction::utxo::Coin;
     use neptune_consensus::type_scripts::native_currency::NativeCurrency;
     use neptune_rpc_api::model::common::RpcBFieldElements;
 
@@ -710,10 +936,12 @@ mod tests {
                 .iter()
                 .map(|n| RpcBFieldElements(vnpt(*n).state))
                 .collect(),
+            description: None,
         };
         let foreign_coins = api::OtherCoins {
             type_script_hash: foreign.type_script_hash,
             states: vec![RpcBFieldElements(vec![])],
+            description: None,
         };
         assert_eq!(
             api::Balance {

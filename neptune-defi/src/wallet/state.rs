@@ -63,13 +63,19 @@ pub struct WalletUtxo {
 
 impl WalletUtxo {
     /// The UTXO's coins of type scripts that `neptune-core` does not know,
-    /// such as tokens. A UTXO that carries one is not spent, since the wallet
-    /// cannot compute the witness that its type script takes.
+    /// such as tokens. The wallet spends a UTXO that carries one only in a
+    /// transaction that the coins' contract asks for, since only the contract
+    /// can compute the witness that their type script takes.
     pub fn other_coins(&self) -> impl Iterator<Item = &Coin> + '_ {
         self.utxo
             .coins()
             .iter()
             .filter(|coin| !is_known_type_script(coin.type_script_hash))
+    }
+
+    /// What names the UTXO to a contract: the hash of its absolute index set.
+    pub fn id(&self) -> Digest {
+        Tip5::hash(&self.absolute_index_set)
     }
 
     fn new(found: FoundUtxo, found_in: BlockId) -> Self {
@@ -92,6 +98,10 @@ pub struct Payment {
     /// The recipient's address, encoded for the wallet's network.
     pub address: String,
     pub amount: NativeCurrencyAmount,
+
+    /// What is paid besides NPT, in a contract's transaction.
+    #[serde(default)]
+    pub other_coins: Vec<Coin>,
 }
 
 /// What became of a transaction, according to the blocks applied.
@@ -117,6 +127,10 @@ pub enum Outcome {
 pub struct SentTransaction {
     /// The payments asked for; none for a consolidation.
     pub payments: Vec<Payment>,
+
+    /// The name of the contract that asked for the transaction, if one did.
+    #[serde(default)]
+    pub contract: Option<String>,
     pub fee: NativeCurrencyAmount,
     pub timestamp: Timestamp,
 
@@ -215,10 +229,17 @@ impl WalletState {
     }
 
     /// Record the transaction with kernel `kernel`, which the wallet built to
-    /// make `payments`, and so reserve its inputs.
-    pub fn record(&mut self, kernel: &TransactionKernel, payments: Vec<Payment>) {
+    /// make `payments`, for `contract` if a contract asked for it, and so
+    /// reserve its inputs.
+    pub fn record(
+        &mut self,
+        kernel: &TransactionKernel,
+        payments: Vec<Payment>,
+        contract: Option<String>,
+    ) {
         self.transactions.push(SentTransaction {
             payments,
+            contract,
             fee: kernel.fee,
             timestamp: kernel.timestamp,
             inputs: inputs_of(kernel),
@@ -588,7 +609,9 @@ mod tests {
             payments: vec![Payment {
                 address: "an address".to_string(),
                 amount: NativeCurrencyAmount::coins(1_000_000),
+                other_coins: vec![],
             }],
+            contract: None,
             fee: NativeCurrencyAmount::from_nau(1),
             timestamp: Timestamp::default(),
             inputs: vec![index_set(), index_set()],

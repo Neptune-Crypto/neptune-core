@@ -92,3 +92,7 @@ Other programs reach the wallet as the client does: by JSON-RPC on
 `127.0.0.1:9803`, with the hex of the 32 bytes in `defi-wallet/.cookie`, in
 `neptune-core`'s data directory, as the bearer token. `src/wallet/api.rs`
 documents the methods' parameters and results.
+
+A contract plugs into the wallet through the same interface, with
+`defi_register`, `defi_utxos`, `defi_transact` and `defi_prove`. It needs no
+server of its own, but may run one to describe its coins to the wallet.

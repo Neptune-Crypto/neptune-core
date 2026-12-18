@@ -460,6 +460,7 @@ async fn sends_are_proven_submitted_and_confirmed() {
             vec![Payment {
                 address: recipient.to_bech32m(NETWORK).unwrap(),
                 amount: NativeCurrencyAmount::coins(1),
+                other_coins: vec![],
             }],
             sent.payments
         );

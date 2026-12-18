@@ -1,5 +1,5 @@
-//! Building the wallet's NPT transactions, sends and consolidations, as
-//! primitive witnesses.
+//! Building the wallet's transactions, as primitive witnesses: sends and
+//! consolidations of NPT, and the transactions that contracts ask for.
 //!
 //! A transaction spends the account's unspent UTXOs that are released by its
 //! timestamp, at most [`MAX_NPT_INPUTS`] of them, which bounds the memory
@@ -25,10 +25,14 @@ use neptune_consensus::transaction::announcement::Announcement;
 use neptune_consensus::transaction::lock_script::LockScriptAndWitness;
 use neptune_consensus::transaction::primitive_witness::PrimitiveWitness;
 use neptune_consensus::transaction::transparent_input::TransparentInput;
+use neptune_consensus::transaction::utxo::Coin;
 use neptune_consensus::transaction::utxo::Utxo;
+use neptune_consensus::type_scripts::known_type_scripts::is_known_type_script;
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
+use neptune_consensus::type_scripts::TypeScriptAndWitness;
 use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
 use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
+use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::block_selector::BlockSelector;
 use neptune_primitives::mast_hash::MastHash;
 use neptune_primitives::network::Network;
@@ -45,16 +49,22 @@ use num_traits::CheckedAdd;
 use num_traits::CheckedSub;
 use num_traits::Zero;
 use tasm_lib::prelude::Digest;
+use tasm_lib::prelude::Tip5;
+use tasm_lib::triton_vm::prelude::*;
 
 use super::address::LockScriptHashAddress;
 use super::address::HRP_PREFIX;
+use super::api;
 use super::keys::CoinTypeNode;
+use super::scan::known_coins_are_valid;
+use super::scan::with_known_coins;
 use super::scan::ChangeKey;
 use super::scan::Scanner;
 use super::signing::MlDsaKey;
 use super::state::Payment;
 use super::state::WalletState;
 use super::state::WalletUtxo;
+use crate::chain::BlockId;
 
 /// The most inputs of an NPT transaction. Proving the transaction takes more
 /// memory the more inputs it has: at this many under the ML-DSA-44 lock script,
@@ -193,6 +203,9 @@ pub enum BuildError {
     /// The node gave no membership proof of an input, or an inconsistent one.
     MembershipProof,
 
+    /// An input is spent, or no block created it.
+    NotUnspent,
+
     /// The node could not be read.
     Rpc(RpcError),
 
@@ -241,6 +254,7 @@ impl fmt::Display for BuildError {
                 )
             }
             Self::MembershipProof => f.write_str("the node gave no valid membership proof"),
+            Self::NotUnspent => f.write_str("an input is spent, or does not exist"),
             Self::Rpc(error) => write!(f, "cannot read the node: {error}"),
             Self::Node(message) => write!(f, "the node is inconsistent: {message}"),
             Self::Invalid(message) => write!(f, "the transaction is invalid: {message}"),
@@ -288,27 +302,45 @@ fn amount(utxo: &WalletUtxo) -> NativeCurrencyAmount {
 /// of `spendable`, at most [`MAX_NPT_INPUTS`], whose total covers `amount`
 /// and the fee, `fee` or else [`default_fee`] of their number.
 pub fn select(
+    spendable: Vec<&WalletUtxo>,
+    amount: NativeCurrencyAmount,
+    fee: Option<NativeCurrencyAmount>,
+) -> Result<(Vec<&WalletUtxo>, NativeCurrencyAmount), BuildError> {
+    cover(spendable, 0, NativeCurrencyAmount::zero(), amount, fee)
+}
+
+/// The inputs that a transaction of `num_given` inputs, which hold `total`,
+/// needs besides them, as [`select`] chooses them, and its fee. There are none
+/// if `total` covers `amount` and the fee.
+fn cover(
     mut spendable: Vec<&WalletUtxo>,
+    num_given: usize,
+    mut total: NativeCurrencyAmount,
     amount: NativeCurrencyAmount,
     fee: Option<NativeCurrencyAmount>,
 ) -> Result<(Vec<&WalletUtxo>, NativeCurrencyAmount), BuildError> {
     spendable.sort_by_key(|utxo| std::cmp::Reverse(self::amount(utxo)));
-    spendable.truncate(MAX_NPT_INPUTS);
+    spendable.truncate(MAX_NPT_INPUTS.saturating_sub(num_given));
 
-    let mut total = NativeCurrencyAmount::zero();
-    for (count, utxo) in spendable.iter().enumerate() {
-        total += self::amount(utxo);
-        let fee = fee.unwrap_or_else(|| default_fee(count + 1));
+    for count in 0..=spendable.len() {
+        if count > 0 {
+            total = total
+                .checked_add(&self::amount(spendable[count - 1]))
+                .ok_or(BuildError::Unpayable(
+                    "the inputs hold more than there can be",
+                ))?;
+        }
+        let fee = fee.unwrap_or_else(|| default_fee(num_given + count));
         if amount
             .checked_add(&fee)
             .is_some_and(|needed| total >= needed)
         {
-            spendable.truncate(count + 1);
+            spendable.truncate(count);
             return Ok((spendable, fee));
         }
     }
 
-    let fee = fee.unwrap_or_else(|| default_fee(spendable.len()));
+    let fee = fee.unwrap_or_else(|| default_fee(num_given + spendable.len()));
     let payable = total
         .checked_sub(&fee)
         .unwrap_or_else(NativeCurrencyAmount::zero);
@@ -396,12 +428,13 @@ pub async fn send(
             Ok(Payment {
                 address: recipient.encode(network)?,
                 amount: *amount,
+                other_coins: vec![],
             })
         })
         .collect::<Result<_, BuildError>>()?;
     let outputs = payments
         .into_iter()
-        .map(|(recipient, amount)| output(&recipient, amount))
+        .map(|(recipient, amount)| output(&recipient, vec![Coin::new_native_currency(amount)]))
         .collect();
 
     let witness = build(
@@ -415,7 +448,7 @@ pub async fn send(
         network,
     )
     .await?;
-    state.record(&witness.kernel, recorded);
+    state.record(&witness.kernel, recorded, None);
     Ok(witness)
 }
 
@@ -445,21 +478,309 @@ pub async fn consolidate(
         network,
     )
     .await?;
-    state.record(&witness.kernel, vec![]);
+    state.record(&witness.kernel, vec![], None);
     Ok(witness)
 }
 
-/// An output of `amount` to `recipient`, and the announcement that notifies
-/// it, if the output does not carry it.
-fn output(recipient: &Recipient, amount: NativeCurrencyAmount) -> (TxOutput, Option<Announcement>) {
+/// A contract's transaction that lacks the witnesses of the contract's type
+/// scripts.
+#[derive(Debug, Clone)]
+pub struct Draft {
+    /// The primitive witness, with a placeholder for each missing witness.
+    pub witness: PrimitiveWitness,
+
+    /// The type scripts whose witnesses are missing, and their positions among
+    /// the witness's type scripts.
+    missing: Vec<(usize, Digest)>,
+}
+
+impl Draft {
+    /// The transaction with `witnesses`, among which is one for each missing
+    /// type script; validated.
+    pub async fn complete(
+        mut self,
+        witnesses: Vec<TypeScriptAndWitness>,
+    ) -> Result<PrimitiveWitness, BuildError> {
+        for (position, hash) in self.missing {
+            self.witness.type_scripts_and_witnesses[position] = witnesses
+                .iter()
+                .find(|witness| witness.program.hash() == hash)
+                .cloned()
+                .ok_or_else(|| {
+                    BuildError::Invalid(format!("no witness for type script {}", hash.to_hex()))
+                })?;
+        }
+        self.witness
+            .validate()
+            .await
+            .map_err(|error| BuildError::Invalid(format!("{error:?}")))?;
+        Ok(self.witness)
+    }
+}
+
+/// The UTXOs of `utxos` that a contract whose type scripts are `type_scripts`
+/// can spend at `timestamp`: those not spent, not `reserved`, released by then,
+/// and that carry coins of `type_scripts` and of no other type script that
+/// `neptune-core` does not know.
+pub fn spendable_by_contract<'a>(
+    utxos: &'a [WalletUtxo],
+    reserved: &HashSet<AbsoluteIndexSet>,
+    timestamp: Timestamp,
+    type_scripts: &HashSet<Digest>,
+) -> Vec<&'a WalletUtxo> {
+    utxos
+        .iter()
+        .filter(|utxo| {
+            utxo.spent_in.is_none()
+                && !reserved.contains(&utxo.absolute_index_set)
+                && with_known_coins(&utxo.utxo).can_spend_at(timestamp)
+                && utxo.other_coins().next().is_some()
+                && are_of(&utxo.utxo, type_scripts)
+        })
+        .collect()
+}
+
+/// Whether every coin of `utxo` is of one of `type_scripts`, or of a type script
+/// that `neptune-core` knows.
+fn are_of(utxo: &Utxo, type_scripts: &HashSet<Digest>) -> bool {
+    utxo.coins().iter().all(|coin| {
+        is_known_type_script(coin.type_script_hash) || type_scripts.contains(&coin.type_script_hash)
+    })
+}
+
+/// The NPT in `utxos`, if every coin of theirs is of `type_scripts` or known,
+/// and their NPT, and its sum, is an amount that there can be.
+fn npt_in<'a>(
+    utxos: impl IntoIterator<Item = &'a Utxo>,
+    type_scripts: &HashSet<Digest>,
+) -> Result<NativeCurrencyAmount, BuildError> {
+    let mut total = NativeCurrencyAmount::zero();
+    for utxo in utxos {
+        if !are_of(utxo, type_scripts) {
+            return Err(BuildError::Unpayable(
+                "a UTXO carries a coin whose type script the contract did not register",
+            ));
+        }
+        for coin in with_known_coins(utxo).coins() {
+            let amount = Utxo::new(Digest::default(), vec![coin.clone()]);
+            let is_valid = known_coins_are_valid(&amount)
+                && !amount.get_native_currency_amount().is_negative();
+            total = is_valid
+                .then_some(amount.get_native_currency_amount())
+                .and_then(|amount| total.checked_add(&amount))
+                .ok_or(BuildError::Unpayable(
+                    "a UTXO carries a malformed NPT or time-lock coin",
+                ))?;
+        }
+    }
+    Ok(total)
+}
+
+/// The transaction that the contract `request.contract`, whose type scripts are
+/// `type_scripts`, asks for, recorded in `state`.
+///
+/// The wallet adds NPT inputs, the largest first, if those of the request do not
+/// cover its outputs and the fee, and pays the rest to the account's change
+/// key. It does not look at what the contract's own coins are worth: if their
+/// type script lets them, they can be lost.
+pub async fn transact(
+    state: &mut WalletState,
+    signer: Option<Signer<'_>>,
+    client: &impl RpcApi,
+    request: api::TransactRequest,
+    type_scripts: &HashSet<Digest>,
+    network: Network,
+) -> Result<Draft, BuildError> {
+    let timestamp = Timestamp::now();
+    let fee = request.fee.map(NativeCurrencyAmount::from);
+    check_fee(fee)?;
+
+    let reserved = state.reserved();
+    let by_contract = spendable_by_contract(state.utxos(), &reserved, timestamp, type_scripts);
+    let named = request
+        .inputs
+        .iter()
+        .map(|id| {
+            by_contract
+                .iter()
+                .find(|utxo| utxo.id() == *id)
+                .copied()
+                .ok_or_else(|| {
+                    BuildError::Invalid(format!(
+                        "the contract can spend no UTXO {} now",
+                        id.to_hex()
+                    ))
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let foreign = request
+        .foreign_inputs
+        .into_iter()
+        .map(foreign_input)
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let given: Vec<_> = named
+        .iter()
+        .copied()
+        .chain(foreign.iter().map(|(utxo, _)| utxo))
+        .collect();
+    let index_sets: HashSet<_> = given.iter().map(|utxo| utxo.absolute_index_set).collect();
+    if index_sets.len() != given.len() {
+        return Err(BuildError::Unpayable("an input is named twice"));
+    }
+    if !index_sets.is_disjoint(&reserved) {
+        return Err(BuildError::Unpayable(
+            "another transaction of the wallet's spends an input",
+        ));
+    }
+    if given.len() > MAX_NPT_INPUTS {
+        return Err(BuildError::Unpayable("there are too many inputs"));
+    }
+
+    let mut payments = vec![];
+    let mut outputs = vec![];
+    for requested in request.outputs {
+        outputs.push(match requested {
+            api::Output::Address { address, coins } => {
+                let recipient = Recipient::parse(&address, network).map_err(BuildError::Invalid)?;
+                let coins: Vec<Coin> = coins.into_iter().map(Into::into).collect();
+                let (output, announcement) = output(&recipient, coins);
+                payments.push(Payment {
+                    address,
+                    amount: output.native_currency_amount(),
+                    other_coins: output
+                        .utxo()
+                        .coins()
+                        .iter()
+                        .filter(|coin| !is_known_type_script(coin.type_script_hash))
+                        .cloned()
+                        .collect(),
+                });
+                (output, announcement)
+            }
+            api::Output::Change { coins } => change(
+                &state.scanner().change_key(),
+                coins.into_iter().map(Into::into).collect(),
+            ),
+            api::Output::Utxo {
+                utxo,
+                sender_randomness,
+                receiver_digest,
+            } => {
+                let output = TxOutput::new(
+                    utxo.into(),
+                    sender_randomness,
+                    receiver_digest,
+                    UtxoNotificationMethod::None,
+                    false,
+                    false,
+                );
+                (output, None)
+            }
+        });
+    }
+    let output_utxos: Vec<_> = outputs.iter().map(|(output, _)| output.utxo()).collect();
+    let total_in = npt_in(given.iter().map(|utxo| &utxo.utxo), type_scripts)?;
+    let total_out = npt_in(&output_utxos, type_scripts)?;
+
+    let npt = spendable(state.utxos(), &reserved, timestamp);
+    let (added, fee) = match cover(npt, given.len(), total_in, total_out, fee) {
+        Err(BuildError::Insufficient { payable, .. }) => {
+            return Err(BuildError::Insufficient {
+                payable,
+                reserved: reserved_amount(state),
+            })
+        }
+        covered => covered?,
+    };
+    if given.is_empty() && added.is_empty() {
+        return Err(BuildError::Unpayable("a transaction needs an input"));
+    }
+
+    let inputs = named
+        .into_iter()
+        .map(|utxo| (utxo, None))
+        .chain(
+            foreign
+                .iter()
+                .map(|(utxo, unlock)| (utxo, Some(unlock.clone()))),
+        )
+        .chain(added.into_iter().map(|utxo| (utxo, None)))
+        .collect();
+    let announcements = request
+        .announcements
+        .into_iter()
+        .map(|message| Announcement::new(message.into()))
+        .collect();
+    let draft = assemble(
+        state.scanner(),
+        signer,
+        client,
+        inputs,
+        outputs,
+        announcements,
+        fee,
+        timestamp,
+        network,
+    )
+    .await?;
+    state.record(&draft.witness.kernel, payments, Some(request.contract));
+    Ok(draft)
+}
+
+/// The UTXO that a contract gives as an input, and what unlocks it.
+fn foreign_input(
+    input: api::ForeignInput,
+) -> Result<(WalletUtxo, LockScriptAndWitness), BuildError> {
+    let utxo: Utxo = input.utxo.into();
+    let unlock = *LockScriptAndWitness::decode(&input.lock_script_and_witness.0)
+        .map_err(|error| BuildError::Invalid(format!("no lock script and witness: {error}")))?;
+    if unlock.program.hash() != utxo.lock_script_hash() {
+        return Err(BuildError::Unpayable(
+            "an input is not locked by the lock script given for it",
+        ));
+    }
+    let utxo = WalletUtxo {
+        absolute_index_set: AbsoluteIndexSet::compute(
+            Tip5::hash(&utxo),
+            input.sender_randomness,
+            input.receiver_preimage,
+            input.aocl_leaf_index,
+        ),
+        utxo,
+        sender_randomness: input.sender_randomness,
+        receiver_preimage: input.receiver_preimage,
+        is_guesser_fee: false,
+        aocl_leaf_index: input.aocl_leaf_index,
+        // The wallet does not read where the UTXO was found, since it keeps no
+        // record of it.
+        found_in: BlockId {
+            height: BlockHeight::genesis(),
+            hash: Digest::default(),
+        },
+        spent_in: None,
+    };
+    Ok((utxo, unlock))
+}
+
+/// An output of `coins` to `recipient`, and the announcement that notifies it,
+/// if the output does not carry it.
+fn output(recipient: &Recipient, coins: Vec<Coin>) -> (TxOutput, Option<Announcement>) {
     let sender_randomness = rand::random();
     match recipient {
         Recipient::Address(address) => (
-            TxOutput::onchain_native_currency(amount, sender_randomness, address.clone(), false),
+            TxOutput::new(
+                Utxo::new(address.lock_script_hash(), coins),
+                sender_randomness,
+                address.privacy_digest(),
+                UtxoNotificationMethod::OnChain(address.clone()),
+                false,
+                false,
+            ),
             None,
         ),
         Recipient::LockScriptHash(address) => {
-            let utxo = Utxo::new_native_currency(address.lock_script_hash(), amount);
+            let utxo = Utxo::new(address.lock_script_hash(), coins);
             let payload = UtxoNotificationPayload::new(utxo.clone(), sender_randomness);
             let announcement = address.generate_announcement(&payload);
             let output = TxOutput::new(
@@ -475,25 +796,29 @@ fn output(recipient: &Recipient, amount: NativeCurrencyAmount) -> (TxOutput, Opt
     }
 }
 
-/// An output of `amount` to `key`, the account's change key, and the
+/// An output of `coins` to `key`, the account's change key, and the
 /// announcement that notifies it, if the output does not carry it.
 ///
 /// The UTXO of an ML-DSA variant is locked by the variant's lock script and
 /// announced to the key's own address, which the variant recognizes.
-fn change(key: &ChangeKey, amount: NativeCurrencyAmount) -> (TxOutput, Option<Announcement>) {
+fn change(key: &ChangeKey, coins: Vec<Coin>) -> (TxOutput, Option<Announcement>) {
     let sender_randomness = rand::random();
     match key {
-        ChangeKey::Key(key) => (
-            TxOutput::onchain_native_currency_as_change(
-                amount,
+        ChangeKey::Key(key) => {
+            let address = key.to_address();
+            let output = TxOutput::new(
+                Utxo::new(address.lock_script_hash(), coins),
                 sender_randomness,
-                key.to_address(),
-            ),
-            None,
-        ),
+                address.privacy_digest(),
+                UtxoNotificationMethod::OnChain(address),
+                true,
+                true,
+            );
+            (output, None)
+        }
         ChangeKey::MlDsa(variant) => {
             let address = variant.key().to_address();
-            let utxo = Utxo::new_native_currency(variant.lock().lock_script().hash(), amount);
+            let utxo = Utxo::new(variant.lock().lock_script().hash(), coins);
             let payload = UtxoNotificationPayload::new(utxo.clone(), sender_randomness);
             let announcement = address.generate_announcement(payload);
             let output = TxOutput::new(
@@ -509,10 +834,10 @@ fn change(key: &ChangeKey, amount: NativeCurrencyAmount) -> (TxOutput, Option<An
     }
 }
 
-/// How each input is unlocked: by its key's own lock script and witness, or,
-/// for an ML-DSA variant, by a signature of the signing key at its index.
+/// How each input is unlocked: by a lock script and witness that do not depend
+/// on the transaction, its key's own or those the contract gave, or, for an ML-DSA variant, by a signature of the signing key at its index.
 enum Unlock {
-    Key(LockScriptAndWitness),
+    Fixed(LockScriptAndWitness),
     Signed { variant: MlDsaKey, index: u32 },
 }
 
@@ -530,13 +855,50 @@ async fn build(
     timestamp: Timestamp,
     network: Network,
 ) -> Result<PrimitiveWitness, BuildError> {
+    let inputs = inputs.iter().map(|input| (*input, None)).collect();
+    assemble(
+        scanner,
+        signer,
+        client,
+        inputs,
+        outputs,
+        vec![],
+        fee,
+        timestamp,
+        network,
+    )
+    .await?
+    .complete(vec![])
+    .await
+}
+
+/// The transaction of [`build`], not validated, and without the witnesses of
+/// type scripts that `neptune-core` does not know. An input with a lock script
+/// and witness is unlocked by them, and any other by the account's key. The
+/// transaction carries `announcements` too.
+#[allow(clippy::too_many_arguments)]
+async fn assemble(
+    scanner: &Scanner,
+    signer: Option<Signer<'_>>,
+    client: &impl RpcApi,
+    inputs: Vec<(&WalletUtxo, Option<LockScriptAndWitness>)>,
+    outputs: Vec<(TxOutput, Option<Announcement>)>,
+    extra_announcements: Vec<Announcement>,
+    fee: NativeCurrencyAmount,
+    timestamp: Timestamp,
+    network: Network,
+) -> Result<Draft, BuildError> {
     if scanner.is_ml_dsa() && signer.is_none() {
         return Err(BuildError::NoSigner);
     }
     let unlocks = inputs
         .iter()
-        .map(|input| unlock(scanner, signer, &input.utxo))
+        .map(|(input, given)| match given {
+            Some(given) => Ok(Unlock::Fixed(given.clone())),
+            None => unlock(scanner, signer, &input.utxo),
+        })
         .collect::<Result<Vec<_>, _>>()?;
+    let inputs: Vec<_> = inputs.into_iter().map(|(input, _)| input).collect();
 
     let snapshot = client
         .restore_membership_proof(
@@ -568,7 +930,7 @@ async fn build(
                 )
                 .ok_or(BuildError::MembershipProof)?;
             let lock_script_and_witness = match unlock {
-                Unlock::Key(lock_script_and_witness) => lock_script_and_witness.clone(),
+                Unlock::Fixed(lock_script_and_witness) => lock_script_and_witness.clone(),
                 Unlock::Signed { variant, index } => {
                     sign(variant, signer, *index, Digest::default())?
                 }
@@ -597,7 +959,10 @@ async fn build(
         })?;
     let mut outputs = outputs;
     if rest > NativeCurrencyAmount::zero() {
-        outputs.push(change(&scanner.change_key(), rest));
+        outputs.push(change(
+            &scanner.change_key(),
+            vec![Coin::new_native_currency(rest)],
+        ));
     }
 
     let lustrations = lustration_status
@@ -628,10 +993,41 @@ async fn build(
         lustrations
             .into_iter()
             .chain(announcements.into_iter().flatten())
+            .chain(extra_announcements)
             .chain([Announcement::retirement(retirement(timestamp))]),
     );
 
-    let mut witness = details.primitive_witness();
+    let placeholder = TypeScriptAndWitness::new_with_nondeterminism(
+        triton_program!(halt),
+        NonDeterminism::default(),
+    );
+    let mut witness = details
+        .primitive_witness_with(|_, _, _, _| Some(placeholder.clone()))
+        .expect("every type script has a witness or a placeholder");
+    let are_members = witness
+        .input_utxos
+        .utxos
+        .iter()
+        .zip(&witness.input_membership_proofs)
+        .all(|(utxo, proof)| {
+            witness
+                .mutator_set_accumulator
+                .verify(Tip5::hash(utxo), proof)
+        });
+    if !are_members {
+        return Err(BuildError::NotUnspent);
+    }
+    let missing = Utxo::type_script_hashes(
+        witness
+            .input_utxos
+            .utxos
+            .iter()
+            .chain(&witness.output_utxos.utxos),
+    )
+    .into_iter()
+    .enumerate()
+    .filter(|(_, hash)| !is_known_type_script(*hash))
+    .collect();
     let kernel_mast_hash = witness.kernel.mast_hash();
     for (position, unlock) in unlocks.iter().enumerate() {
         if let Unlock::Signed { variant, index } = unlock {
@@ -639,12 +1035,8 @@ async fn build(
                 sign(variant, signer, *index, kernel_mast_hash)?;
         }
     }
-    witness
-        .validate()
-        .await
-        .map_err(|error| BuildError::Invalid(format!("{error:?}")))?;
 
-    Ok(witness)
+    Ok(Draft { witness, missing })
 }
 
 /// How the scanner's key unlocks `utxo`.
@@ -658,7 +1050,7 @@ fn unlock(
         .key_for(lock_script_hash)
         .ok_or(BuildError::UnknownLock(lock_script_hash))?;
     let Some(signer) = signer.filter(|_| scanner.is_ml_dsa()) else {
-        return Ok(Unlock::Key(key.lock_script_and_witness()));
+        return Ok(Unlock::Fixed(key.lock_script_and_witness()));
     };
 
     let index = u32::try_from(index).map_err(|_| BuildError::UnknownLock(lock_script_hash))?;
@@ -718,14 +1110,9 @@ async fn lustration_status(
 
 #[cfg(test)]
 mod tests {
-    use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
-    use neptune_primitives::block_height::BlockHeight;
-    use tasm_lib::prelude::Tip5;
-
     use neptune_wallet::address::generation_address::GenerationSpendingKey;
 
     use super::*;
-    use crate::chain::BlockId;
 
     /// An unspent UTXO of `nau` nau, released at `release` if given.
     fn utxo(nau: i128, release: Option<Timestamp>) -> WalletUtxo {

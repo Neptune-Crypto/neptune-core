@@ -48,14 +48,19 @@ pub type PublicKeys = Box<dyn Fn(u64) -> PublicKey + Send + Sync>;
 
 /// Whether the coins of `utxo` of type scripts that `neptune-core` knows have
 /// valid states.
-fn known_coins_are_valid(utxo: &Utxo) -> bool {
+pub(super) fn known_coins_are_valid(utxo: &Utxo) -> bool {
+    with_known_coins(utxo).all_type_script_states_are_valid()
+}
+
+/// `utxo` with only its coins of type scripts that `neptune-core` knows.
+pub(super) fn with_known_coins(utxo: &Utxo) -> Utxo {
     let known = utxo
         .coins()
         .iter()
         .filter(|coin| is_known_type_script(coin.type_script_hash))
         .cloned()
         .collect();
-    Utxo::new(utxo.lock_script_hash(), known).all_type_script_states_are_valid()
+    Utxo::new(utxo.lock_script_hash(), known)
 }
 
 /// The key that receives a transaction's change.

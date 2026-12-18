@@ -10,9 +10,18 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::http::HeaderMap;
+use axum::Json;
 use neptune_cash::api::export::GlobalStateLock;
+use neptune_consensus::proof_abstractions::tasm::program::TritonProgram;
+use neptune_consensus::transaction::lock_script::LockScriptAndWitness;
+use neptune_consensus::transaction::primitive_witness::SaltedUtxos;
+use neptune_consensus::transaction::transaction_kernel::TransactionKernel;
+use neptune_consensus::transaction::utxo::Coin;
+use neptune_consensus::type_scripts::native_currency::NativeCurrency;
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
 use neptune_defi::chain::BlockId;
+use neptune_defi::chain::ObservedBlock;
 use neptune_defi::cookie;
 use neptune_defi::driver::Driver;
 use neptune_defi::plugin;
@@ -20,6 +29,10 @@ use neptune_defi::plugin::Kind;
 use neptune_defi::plugin::Notification;
 use neptune_defi::plugin::ToPlugin;
 use neptune_defi::plugin::Welcome;
+use neptune_defi::vault::vault_lock_script;
+use neptune_defi::vault::Vault;
+use neptune_defi::vault::VaultAnnouncement;
+use neptune_defi::vault::VaultState;
 use neptune_defi::wallet::api;
 use neptune_defi::wallet::api::TransactionStatus;
 use neptune_defi::wallet::daemon::Job;
@@ -31,12 +44,15 @@ use neptune_defi::wallet::state::WalletState;
 use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::data_directory::DataDirectory;
 use neptune_rpc_api::api::client::transport::Transport;
+use neptune_rpc_api::model::common::RpcBFieldElements;
 use neptune_rpc_api::model::json::JsonError;
+use neptune_rpc_api::model::wallet::transaction::RpcCoin;
 use neptune_rpc_client::http::HttpClient;
 use neptune_wallet::address::generation_address::GenerationSpendingKey;
 use serde_json::json;
 use serde_json::Value;
 use tasm_lib::prelude::Digest;
+use tasm_lib::triton_vm::prelude::BFieldCodec;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
@@ -722,4 +738,348 @@ async fn requests_without_the_cookie_and_malformed_ones_are_refused() {
     let named = json!({ "payments": [{ "address": elsewhere(), "amount": amount }] });
     let _: api::Sent = wallet.ok("defi_send", named).await;
     assert_eq!(1, wallet.transactions().await.len());
+}
+
+/// The name of the test's contract, whose type script is vNPT's.
+const CONTRACT: &str = "vaults";
+
+fn npt(amount: u32) -> NativeCurrencyAmount {
+    NativeCurrencyAmount::coins(amount)
+}
+
+fn vnpt(amount: u32) -> RpcCoin {
+    Vault::vnpt().token(npt(amount)).into()
+}
+
+/// A vault holding `holding`, with fresh randomnesses.
+fn new_vault(holding: u32) -> VaultAnnouncement {
+    VaultAnnouncement {
+        sender_randomness: rand::random(),
+        receiver_preimage: rand::random(),
+        utxo: Vault::vnpt().vault_utxo(npt(holding)),
+    }
+}
+
+/// A transaction of the test's contract that spends and creates nothing.
+fn empty_request() -> api::TransactRequest {
+    api::TransactRequest {
+        contract: CONTRACT.to_owned(),
+        inputs: vec![],
+        foreign_inputs: vec![],
+        outputs: vec![],
+        announcements: vec![],
+        fee: None,
+    }
+}
+
+/// `request`, which also creates and announces `vault`.
+fn creating(vault: &VaultAnnouncement, request: api::TransactRequest) -> api::TransactRequest {
+    let output = api::Output::Utxo {
+        utxo: vault.utxo.clone().into(),
+        sender_randomness: vault.sender_randomness,
+        receiver_digest: vault.receiver_preimage.hash(),
+    };
+    api::TransactRequest {
+        outputs: [vec![output], request.outputs].concat(),
+        announcements: vec![vault.announcement().message.into()],
+        ..request
+    }
+}
+
+/// vNPT's witness for `drafted`, as the contract computes it.
+fn vnpt_witness(drafted: &api::Drafted) -> RpcBFieldElements {
+    let witness = Vault::vnpt().type_script_and_witness(
+        &TransactionKernel::decode(&drafted.kernel.0).unwrap(),
+        &SaltedUtxos::decode(&drafted.salted_inputs.0).unwrap(),
+        &SaltedUtxos::decode(&drafted.salted_outputs.0).unwrap(),
+    );
+    witness.encode().into()
+}
+
+/// A contract's server, which describes vNPT to whoever has its token.
+async fn describe(headers: HeaderMap, Json(request): Json<Value>) -> Json<Value> {
+    assert_eq!("Bearer contract-token", headers["authorization"]);
+    assert_eq!("contract_describe", request["method"]);
+    let coins: Vec<api::OtherCoins> =
+        serde_json::from_value(request["params"]["coins"].clone()).unwrap();
+    let descriptions: Vec<_> = coins
+        .iter()
+        .map(|coins| {
+            assert_eq!(Vault::vnpt().hash(), coins.type_script_hash);
+            let tokens =
+                coins
+                    .states
+                    .iter()
+                    .map(|state| match *VaultState::decode(&state.0).unwrap() {
+                        VaultState::Token(amount) => amount,
+                        VaultState::Marker => panic!("the wallet holds no vault"),
+                    });
+            format!("{} vNPT", tokens.sum::<NativeCurrencyAmount>())
+        })
+        .collect();
+    Json(json!({ "jsonrpc": "2.0", "id": request["id"], "result": descriptions }))
+}
+
+impl InProcess {
+    async fn transact(&self, request: &api::TransactRequest) -> api::Drafted {
+        self.ok("defi_transact", json!(request)).await
+    }
+
+    async fn utxos(&self) -> Vec<api::ContractUtxo> {
+        self.ok("defi_utxos", json!([CONTRACT])).await
+    }
+
+    /// Have the wallet prove `drafted`, and the node confirm it.
+    async fn confirm(&self, setup: &Setup, drafted: &api::Drafted) {
+        let witnesses = [vnpt_witness(drafted)];
+        let sent: api::Sent = self.ok("defi_prove", json!([drafted.id, witnesses])).await;
+        assert_eq!(drafted.id, sent.id);
+        setup.wait_for_mempool(1).await;
+        setup.mine_mempool().await;
+        eventually("the transaction is confirmed", || async {
+            let (_, status) = self
+                .transactions()
+                .await
+                .into_iter()
+                .find(|(id, _)| *id == drafted.id)
+                .unwrap();
+            matches!(status, TransactionStatus::Confirmed { .. }).then_some(())
+        })
+        .await;
+    }
+
+    /// The balance's other coins: their states, and their description.
+    async fn tokens(&self) -> Vec<(Vec<RpcBFieldElements>, Option<String>)> {
+        let coins = self.balance().await.other_coins;
+        coins
+            .into_iter()
+            .map(|coins| (coins.states, coins.description))
+            .collect()
+    }
+}
+
+/// A contract deposits NPT for vNPT, sends some of the vNPT to another wallet
+/// and withdraws the rest from its vault, and a block confirms each of the
+/// three. It does so before it runs a server, and the wallet then shows the
+/// vNPT's state; once it runs one, the wallet shows the server's description.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_contract_deposits_sends_and_withdraws() {
+    let setup = Setup::new().await;
+    let driver = Driver::new(WalletState::new(setup.scanner()), 10);
+    let mut wallet = InProcess::new(&setup, driver, setup.data_dir.join("state")).await;
+    wallet.follow(&setup).await;
+    wallet.start_prover();
+
+    // Deposit 10.
+    let vault = new_vault(10);
+    let deposit = creating(
+        &vault,
+        api::TransactRequest {
+            outputs: vec![api::Output::Change {
+                coins: vec![vnpt(10)],
+            }],
+            ..empty_request()
+        },
+    );
+    let error = wallet.refused("defi_transact", json!(deposit)).await;
+    assert!(format!("{error:?}").contains("not registered"), "{error:?}");
+    let type_scripts = [Vault::vnpt().hash()];
+    let _: Value = wallet
+        .ok("defi_register", json!([CONTRACT, type_scripts]))
+        .await;
+    let drafted = wallet.transact(&deposit).await;
+    wallet
+        .wait_for(&[(drafted.id, TransactionStatus::Drafted)])
+        .await;
+    wallet.confirm(&setup, &drafted).await;
+    assert_eq!(vec![(vec![vnpt(10).state], None)], wallet.tokens().await);
+    let block = ObservedBlock::from(setup.state.lock_guard().await.chain.tip());
+    let position = block
+        .outputs
+        .iter()
+        .position(|output| *output == vault.addition_record())
+        .unwrap();
+    let vault_leaf = block.first_leaf_index + u64::try_from(position).unwrap();
+
+    // Send 3 and keep 7.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = axum::Router::new().route("/", axum::routing::post(describe));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let server = json!({ "port": port, "token": "contract-token" });
+    let _: Value = wallet
+        .ok("defi_register", json!([CONTRACT, type_scripts, server]))
+        .await;
+    let description = |amount| Some(format!("{} vNPT", npt(amount)));
+    assert_eq!(description(10), wallet.tokens().await[0].1);
+    let [held] = wallet.utxos().await.try_into().unwrap();
+    assert_eq!(vec![vnpt(10)], held.coins);
+    let send = api::TransactRequest {
+        inputs: vec![held.id],
+        outputs: vec![
+            api::Output::Address {
+                address: elsewhere(),
+                coins: vec![vnpt(3)],
+            },
+            api::Output::Change {
+                coins: vec![vnpt(7)],
+            },
+        ],
+        ..empty_request()
+    };
+    let drafted = wallet.transact(&send).await;
+    wallet.confirm(&setup, &drafted).await;
+    assert_eq!(
+        vec![(vec![vnpt(7).state], description(7))],
+        wallet.tokens().await
+    );
+    let history: api::History = wallet.ok("defi_history", json!([])).await;
+    let sent = &history.transactions[0];
+    assert_eq!(Some(CONTRACT), sent.contract.as_deref());
+    assert_eq!(1, sent.payments.len());
+    assert_eq!(npt(0), sent.payments[0].amount.0);
+    assert_eq!(description(3), sent.payments[0].other_coins[0].description);
+
+    // Withdraw 7 of the 10 in the vault.
+    let [held] = wallet.utxos().await.try_into().unwrap();
+    let unlock = LockScriptAndWitness::new(vault_lock_script().program);
+    let vault_input = api::ForeignInput {
+        utxo: vault.utxo.clone().into(),
+        aocl_leaf_index: vault_leaf,
+        sender_randomness: vault.sender_randomness,
+        receiver_preimage: vault.receiver_preimage,
+        lock_script_and_witness: unlock.encode().into(),
+    };
+    let withdrawal = creating(
+        &new_vault(3),
+        api::TransactRequest {
+            inputs: vec![held.id],
+            foreign_inputs: vec![vault_input.clone()],
+            ..empty_request()
+        },
+    );
+    let refused = api::TransactRequest {
+        foreign_inputs: vec![api::ForeignInput {
+            sender_randomness: rand::random(),
+            ..vault_input
+        }],
+        ..withdrawal.clone()
+    };
+    wallet.refused("defi_transact", json!(refused)).await;
+
+    let holding = |balance: api::Balance| balance.available.0;
+    let before = holding(wallet.balance().await);
+    let drafted = wallet.transact(&withdrawal).await;
+    let kernel = TransactionKernel::decode(&drafted.kernel.0).unwrap();
+    assert_eq!(2, kernel.inputs.len(), "the vault pays the fee");
+    wallet.confirm(&setup, &drafted).await;
+    assert!(wallet.tokens().await.is_empty());
+    // The block also pays the node's wallet, whose phrase this one shares.
+    assert!(holding(wallet.balance().await) + kernel.fee >= before + npt(7));
+
+    // The vault is spent now.
+    let again = api::TransactRequest {
+        inputs: vec![],
+        ..withdrawal
+    };
+    wallet.refused("defi_transact", json!(again)).await;
+    assert!(wallet.utxos().await.is_empty());
+}
+
+/// What a contract asks for by mistake is refused and reserves nothing: coins
+/// and type scripts that are not its own, malformed NPT, and a transaction that
+/// its type script rejects, which it can cancel.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_contracts_mistakes_are_refused() {
+    let setup = Setup::new().await;
+    let driver = Driver::new(WalletState::new(setup.scanner()), 10);
+    let mut wallet = InProcess::new(&setup, driver, setup.data_dir.join("state")).await;
+    let vnpt_hash = Vault::vnpt().hash();
+    let _: Value = wallet
+        .ok("defi_register", json!([CONTRACT, [vnpt_hash]]))
+        .await;
+    let change = |coins| api::TransactRequest {
+        outputs: vec![api::Output::Change { coins }],
+        ..empty_request()
+    };
+    let error = wallet
+        .refused("defi_transact", json!(change(vec![vnpt(1)])))
+        .await;
+    assert!(format!("{error:?}").contains("not caught up"), "{error:?}");
+    wallet.follow(&setup).await;
+    let balance = wallet.balance().await;
+
+    let native_hash = NativeCurrency.hash();
+    for params in [
+        json!(["another", [vnpt_hash]]),
+        json!(["another", [native_hash]]),
+        json!(["another", [], { "port": 1, "token": "a\nb" }]),
+    ] {
+        let error = wallet.refused("defi_register", params.clone()).await;
+        assert_eq!(-32000, error.code(), "{params}: {error:?}");
+    }
+
+    let native = |amount: NativeCurrencyAmount| RpcCoin::from(Coin::new_native_currency(amount));
+    let of_another = RpcCoin {
+        type_script_hash: rand::random(),
+        state: RpcBFieldElements(vec![]),
+    };
+    let malformed = RpcCoin {
+        type_script_hash: native_hash,
+        state: RpcBFieldElements(vec![]),
+    };
+    let largest = NativeCurrencyAmount::from_nau(NativeCurrencyAmount::MAX_NAU);
+    let unowned = api::TransactRequest {
+        inputs: vec![rand::random()],
+        ..empty_request()
+    };
+    let without_inputs = api::TransactRequest {
+        fee: Some(npt(0).into()),
+        ..empty_request()
+    };
+    for request in [
+        change(vec![of_another]),
+        change(vec![malformed]),
+        change(vec![native(NativeCurrencyAmount::from_nau(-1))]),
+        change(vec![native(largest)]),
+        change(vec![native(largest), native(largest)]),
+        unowned,
+        without_inputs,
+    ] {
+        let error = wallet.refused("defi_transact", json!(request)).await;
+        assert_eq!(-32000, error.code(), "{request:?}: {error:?}");
+    }
+    let mut misspelt = json!(change(vec![vnpt(1)]));
+    misspelt["outputs"][0]["coin"] = json!([]);
+    let error = wallet.refused("defi_transact", misspelt).await;
+    assert_eq!(-32602, error.code());
+    assert!(wallet.transactions().await.is_empty());
+    assert_eq!(balance, wallet.balance().await);
+
+    // vNPT that no vault backs.
+    let unbacked = wallet.transact(&change(vec![vnpt(1)])).await;
+    assert_ne!(balance, wallet.balance().await);
+    for witnesses in [vec![], vec![vnpt_witness(&unbacked)]] {
+        let error = wallet
+            .refused("defi_prove", json!([unbacked.id, witnesses]))
+            .await;
+        assert!(format!("{error:?}").contains("invalid"), "{error:?}");
+        wallet
+            .wait_for(&[(unbacked.id, TransactionStatus::Drafted)])
+            .await;
+    }
+    let _: Value = wallet.ok("defi_cancel", json!([unbacked.id])).await;
+    let error = wallet
+        .refused(
+            "defi_prove",
+            json!([unbacked.id, [vnpt_witness(&unbacked)]]),
+        )
+        .await;
+    assert!(
+        format!("{error:?}").contains("no such transaction"),
+        "{error:?}"
+    );
+    wallet.start_prover();
+    assert!(wallet.transactions().await.is_empty());
+    assert_eq!(balance, wallet.balance().await);
 }
