@@ -43,7 +43,7 @@ use tasm_lib::prelude::Tip5;
 use tasm_lib::twenty_first::prelude::Mmr;
 
 use super::state::transaction_id;
-use super::state::WalletState;
+use super::state::Accounts;
 use crate::driver::Chain;
 use crate::driver::ChainError;
 use crate::driver::Driver;
@@ -268,10 +268,10 @@ pub async fn prove<C: RpcApi + Clone + Sync>(
 /// node certainly did not take the transaction, its record is dropped, and
 /// the caller saves the state again as after any other change.
 pub async fn submit(
-    driver: &mut Driver<WalletState>,
+    driver: &mut Driver<Accounts>,
     transaction: Transaction,
     client: &impl RpcApi,
-    persist: impl FnOnce(&Driver<WalletState>) -> io::Result<()>,
+    persist: impl FnOnce(&Driver<Accounts>) -> io::Result<()>,
 ) -> Result<(), SubmitError> {
     let kernel = transaction.kernel.clone();
     let transaction = match transaction.try_into() {

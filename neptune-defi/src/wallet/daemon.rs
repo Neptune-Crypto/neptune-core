@@ -58,6 +58,7 @@ use super::prove::submit;
 use super::prove::SubmitError;
 use super::state::save;
 use super::state::transaction_id;
+use super::state::Accounts;
 use super::state::Outcome;
 use super::state::SentTransaction;
 use super::state::WalletState;
@@ -87,7 +88,7 @@ pub struct Settings {
     /// The height from which the wallet scans the chain.
     pub birthday: BlockHeight,
 
-    /// What signs for account 0 of a 24-word phrase; none for an 18-word
+    /// What signs for the accounts of a 24-word phrase; none for an 18-word
     /// phrase.
     pub signer: Option<CoinTypeNode>,
 
@@ -111,7 +112,7 @@ pub struct Wallet<C> {
 /// What requests, the chain and the prover change.
 #[derive(Debug)]
 struct Inner {
-    driver: Driver<WalletState>,
+    driver: Driver<Accounts>,
     is_synced: bool,
 
     /// The transactions queued or being proven. Dropping the sender of one
@@ -126,8 +127,8 @@ struct Inner {
     /// type scripts.
     drafts: HashMap<Digest, Draft>,
 
-    /// The transactions that were not sent, and why.
-    failed: Vec<(SentTransaction, String)>,
+    /// The transactions that were not sent, each with its account and why.
+    failed: Vec<(u32, SentTransaction, String)>,
 }
 
 /// What a contract registered.
@@ -181,7 +182,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
     pub fn new(
         settings: Settings,
         client: C,
-        driver: Driver<WalletState>,
+        driver: Driver<Accounts>,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<Job>) {
         let (queue, jobs) = mpsc::unbounded_channel();
         let wallet = Self {
@@ -202,7 +203,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         (Arc::new(wallet), jobs)
     }
 
-    fn save(&self, driver: &Driver<WalletState>) -> io::Result<()> {
+    fn save(&self, driver: &Driver<Accounts>) -> io::Result<()> {
         let key = self.settings.state_key.as_ref();
         save(driver, &self.settings.state_path, key)
     }
@@ -210,7 +211,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
     /// Save the state, and report if that fails. The next change saves it
     /// again, and after a restart the wallet reads from the chain what an older
     /// state lacks.
-    fn save_or_report(&self, driver: &Driver<WalletState>) {
+    fn save_or_report(&self, driver: &Driver<Accounts>) {
         if let Err(error) = self.save(driver) {
             eprintln!("neptune-defi-wallet: cannot save the state: {error}");
         }
@@ -294,13 +295,14 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
             inner.proving = None;
             inner.unproven.remove(&job.id);
             // The transaction may have been cancelled since it was proven.
-            let Some(record) = inner.driver.state().transaction(job.id).cloned() else {
+            let Some((account, record)) = inner.driver.state().transaction(job.id) else {
                 continue;
             };
+            let record = record.clone();
             let failure = match proven {
                 Err(error) => error.to_string(),
                 Ok(transaction) => {
-                    let persist = |driver: &Driver<WalletState>| self.save(driver);
+                    let persist = |driver: &Driver<Accounts>| self.save(driver);
                     match submit(&mut inner.driver, transaction, &self.client, persist).await {
                         Ok(()) => continue,
                         Err(error @ SubmitError::Unknown(_)) => {
@@ -313,7 +315,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
             };
             eprintln!("neptune-defi-wallet: {}: {failure}", job.id.to_hex());
             inner.driver.state_mut().release(job.id);
-            inner.failed.push((record, failure));
+            inner.failed.push((account, record, failure));
             self.save_or_report(&inner.driver);
         }
     }
@@ -329,14 +331,63 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         }
     }
 
-    async fn balance(&self) -> api::Balance {
+    async fn accounts(&self) -> Vec<api::Account> {
+        let now = Timestamp::now();
+        let inner = self.inner.lock().await;
+        let accounts = inner.driver.state().shown();
+        accounts
+            .map(|(account, label, state)| api::Account {
+                account,
+                label: label.map(str::to_owned),
+                available: balance(state, now).available,
+            })
+            .collect()
+    }
+
+    async fn create_account(
+        &self,
+        request: api::CreateAccountRequest,
+    ) -> Result<api::CreatedAccount, Failure> {
+        let mut inner = self.inner.lock().await;
+        // The wallet may not have read yet that the last account has a history.
+        inner.check_synced()?;
+        if self.settings.signer.is_none() {
+            return Err(Failure::wallet(
+                "an 18-word phrase has one account; only a 24-word phrase has more",
+            ));
+        }
+        let account = inner
+            .driver
+            .state_mut()
+            .create(request.label)
+            .ok_or_else(|| {
+                Failure::wallet(
+                    "the last account has received nothing yet; use that one, since a wallet \
+                     restored from the phrase would not look for coins beyond it",
+                )
+            })?;
+        self.save_or_report(&inner.driver);
+        Ok(api::CreatedAccount { account })
+    }
+
+    async fn label_account(&self, request: api::LabelAccountRequest) -> Result<(), Failure> {
+        let mut inner = self.inner.lock().await;
+        let accounts = inner.driver.state_mut();
+        if !accounts.set_label(request.account, request.label) {
+            return Err(no_account(request.account));
+        }
+        self.save_or_report(&inner.driver);
+        Ok(())
+    }
+
+    async fn balance(&self, request: api::AccountRequest) -> Result<api::Balance, Failure> {
         let mut balance = {
             let inner = self.inner.lock().await;
-            balance(inner.driver.state(), Timestamp::now())
+            balance(inner.account(request.account)?, Timestamp::now())
         };
         self.describe(balance.other_coins.iter_mut().collect())
             .await;
-        balance
+        Ok(balance)
     }
 
     /// Have the contracts that answer requests describe their coins among
@@ -374,12 +425,12 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         }
     }
 
-    async fn receive(&self) -> api::Receive {
+    async fn receive(&self, request: api::AccountRequest) -> Result<api::Receive, Failure> {
         let inner = self.inner.lock().await;
-        let scanner = inner.driver.state().scanner();
-        api::Receive {
+        let scanner = inner.account(request.account)?.scanner();
+        Ok(api::Receive {
             address: scanner.receiving_address(self.settings.network),
-        }
+        })
     }
 
     async fn send(&self, request: api::SendRequest) -> Result<api::Sent, Failure> {
@@ -397,8 +448,8 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         let mut inner = self.inner.lock().await;
         inner.check_synced()?;
         let witness = build::send(
-            inner.driver.state_mut(),
-            self.signer(),
+            inner.account_mut(request.account)?,
+            self.signer(request.account),
             &self.client,
             payments,
             request.fee.map(NativeCurrencyAmount::from),
@@ -413,8 +464,8 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         let mut inner = self.inner.lock().await;
         inner.check_synced()?;
         let witness = build::consolidate(
-            inner.driver.state_mut(),
-            self.signer(),
+            inner.account_mut(request.account)?,
+            self.signer(request.account),
             &self.client,
             request.fee.map(NativeCurrencyAmount::from),
             self.settings.network,
@@ -469,7 +520,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         let inner = self.inner.lock().await;
         inner.check_synced()?;
         let type_scripts = inner.type_scripts(&request.contract)?;
-        let state = inner.driver.state();
+        let state = inner.driver.state().first();
         let spendable = build::spendable_by_contract(
             state.utxos(),
             &state.reserved(),
@@ -491,9 +542,11 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         let mut inner = self.inner.lock().await;
         inner.check_synced()?;
         let type_scripts = inner.type_scripts(&request.contract)?;
+        // ponytail: every contract uses account 0 until the user connects each one
+        // to an account.
         let draft = build::transact(
-            inner.driver.state_mut(),
-            self.signer(),
+            inner.driver.state_mut().first_mut(),
+            self.signer(0),
             &self.client,
             request,
             &type_scripts,
@@ -538,9 +591,9 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         self.enqueue(&mut inner, witness)
     }
 
-    fn signer(&self) -> Option<Signer<'_>> {
+    fn signer(&self, account: u32) -> Option<Signer<'_>> {
         let node = self.settings.signer.as_ref()?;
-        Some(Signer { node, account: 0 })
+        Some(Signer { node, account })
     }
 
     /// Queue the transaction of `witness`, which the state has just recorded.
@@ -569,7 +622,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
     /// holds the lock, so one that is cancelled is never submitted.
     async fn cancel(&self, request: api::CancelRequest) -> Result<(), Failure> {
         let mut inner = self.inner.lock().await;
-        let Some(transaction) = inner.driver.state().transaction(request.id) else {
+        let Some((_, transaction)) = inner.driver.state().transaction(request.id) else {
             return Err(Failure::wallet("there is no such transaction to cancel"));
         };
         if transaction.submitted {
@@ -583,8 +636,12 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         Ok(())
     }
 
-    async fn history(&self, request: api::HistoryRequest) -> api::History {
-        let mut history = self.inner.lock().await.history(request.page);
+    async fn history(&self, request: api::HistoryRequest) -> Result<api::History, Failure> {
+        let mut history = self
+            .inner
+            .lock()
+            .await
+            .history(request.account, request.page)?;
         let received = history
             .received
             .iter_mut()
@@ -595,7 +652,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
             .flat_map(|transaction| &mut transaction.payments)
             .flat_map(|payment| &mut payment.other_coins);
         self.describe(received.chain(paid).collect()).await;
-        history
+        Ok(history)
     }
 
     /// Scan the chain again from the birthday, and keep the transactions.
@@ -613,21 +670,24 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
                 let NoParams {} = parse(params)?;
                 json!(self.status().await)
             }
-            "defi_balance" => {
+            "defi_accounts" => {
                 let NoParams {} = parse(params)?;
-                json!(self.balance().await)
+                json!(self.accounts().await)
             }
-            "defi_receive" => {
-                let NoParams {} = parse(params)?;
-                json!(self.receive().await)
+            "defi_createAccount" => json!(self.create_account(parse(params)?).await?),
+            "defi_labelAccount" => {
+                self.label_account(parse(params)?).await?;
+                json!({})
             }
+            "defi_balance" => json!(self.balance(parse(params)?).await?),
+            "defi_receive" => json!(self.receive(parse(params)?).await?),
             "defi_send" => json!(self.send(parse(params)?).await?),
             "defi_consolidate" => json!(self.consolidate(parse(params)?).await?),
             "defi_cancel" => {
                 self.cancel(parse(params)?).await?;
                 json!({})
             }
-            "defi_history" => json!(self.history(parse(params)?).await),
+            "defi_history" => json!(self.history(parse(params)?).await?),
             "defi_rescan" => {
                 let NoParams {} = parse(params)?;
                 self.rescan().await;
@@ -682,6 +742,20 @@ impl Inner {
         }
     }
 
+    fn account(&self, number: u32) -> Result<&WalletState, Failure> {
+        self.driver
+            .state()
+            .account(number)
+            .ok_or_else(|| no_account(number))
+    }
+
+    fn account_mut(&mut self, number: u32) -> Result<&mut WalletState, Failure> {
+        self.driver
+            .state_mut()
+            .account_mut(number)
+            .ok_or_else(|| no_account(number))
+    }
+
     /// The type scripts that the contract `name` registered.
     fn type_scripts(&self, name: &str) -> Result<HashSet<Digest>, Failure> {
         self.contracts
@@ -690,9 +764,9 @@ impl Inner {
             .ok_or_else(|| Failure::wallet(format!("the contract {name} is not registered")))
     }
 
-    fn history(&self, page: usize) -> api::History {
+    fn history(&self, account: u32, page: usize) -> Result<api::History, Failure> {
         let skip = page.saturating_mul(api::PAGE_SIZE);
-        let state = self.driver.state();
+        let state = self.account(account)?;
         let confirmed_in: Vec<_> = state
             .transactions()
             .iter()
@@ -725,7 +799,8 @@ impl Inner {
             .transactions()
             .iter()
             .map(|transaction| (transaction, self.status_of(transaction)));
-        let failed = self.failed.iter().map(|(transaction, reason)| {
+        let of_account = self.failed.iter().filter(|(of, ..)| *of == account);
+        let failed = of_account.map(|(_, transaction, reason)| {
             let reason = reason.clone();
             (transaction, TransactionStatus::Failed { reason })
         });
@@ -754,10 +829,10 @@ impl Inner {
             })
             .collect();
 
-        api::History {
+        Ok(api::History {
             received,
             transactions,
-        }
+        })
     }
 
     fn status_of(&self, transaction: &SentTransaction) -> TransactionStatus {
@@ -771,6 +846,10 @@ impl Inner {
             None => TransactionStatus::Queued,
         }
     }
+}
+
+fn no_account(number: u32) -> Failure {
+    Failure::wallet(format!("there is no account {number}"))
 }
 
 /// The states of `coins` by type script, in the order the type scripts appear.
@@ -918,13 +997,14 @@ mod tests {
         .map(|coins| pay_coins(KeyType::Generation, 0, true, coins));
         let created = block(1, 0, payments.into(), vec![]);
 
-        let mut state = WalletState::new(scanner());
+        let mut state = Accounts::single(scanner());
         state.apply(&created);
         let path = std::env::temp_dir().join(format!("{:016x}", rand::random::<u64>()));
         save(&Driver::new(state, 10), &path, None).unwrap();
-        let mut driver = load(&path, None, scanner(), 10).unwrap().unwrap();
+        let accounts = Accounts::single(scanner());
+        let mut driver = load(&path, None, accounts, 10).unwrap().unwrap();
         std::fs::remove_file(&path).unwrap();
-        let state = driver.state_mut();
+        let state = driver.state_mut().first_mut();
         assert_eq!(3, state.utxos().len());
 
         let now = Timestamp::now();

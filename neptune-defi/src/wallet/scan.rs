@@ -422,10 +422,14 @@ pub(crate) mod tests {
     /// The seed manager of account 0 of the phrase, and the public keys of its
     /// signing keys.
     pub(crate) fn account() -> (SeedManager, PublicKeys) {
+        account_number(0)
+    }
+
+    fn account_number(account: u32) -> (SeedManager, PublicKeys) {
         let node = Phrase::parse(PHRASE).unwrap().coin_type_node("").unwrap();
-        let entropy = node.viewing_node(0).unwrap().viewing_entropy();
+        let entropy = node.viewing_node(account).unwrap().viewing_entropy();
         let public_keys: PublicKeys = Box::new(move |index| {
-            node.signing_key(0, index.try_into().unwrap())
+            node.signing_key(account, index.try_into().unwrap())
                 .unwrap()
                 .public_key()
         });
@@ -452,7 +456,26 @@ pub(crate) mod tests {
         variant: bool,
         coins: Vec<Coin>,
     ) -> (AdditionRecord, Announcement) {
-        let (seed_manager, public_keys) = account();
+        pay_coins_to(account(), key_type, index, variant, coins)
+    }
+
+    /// A UTXO paid to the ML-DSA variant of a key of the account `account`.
+    pub(crate) fn pay_account(
+        account: u32,
+        key_type: KeyType,
+        index: u64,
+    ) -> (AdditionRecord, Announcement) {
+        let coin = Coin::new_native_currency(NativeCurrencyAmount::coins(1));
+        pay_coins_to(account_number(account), key_type, index, true, vec![coin])
+    }
+
+    fn pay_coins_to(
+        (seed_manager, public_keys): (SeedManager, PublicKeys),
+        key_type: KeyType,
+        index: u64,
+        variant: bool,
+        coins: Vec<Coin>,
+    ) -> (AdditionRecord, Announcement) {
         let ml_dsa_key = seed_manager.ml_dsa_key(key_type, index, &public_keys(index));
         let lock_script_hash = if variant {
             ml_dsa_key.lock().lock_script().hash()

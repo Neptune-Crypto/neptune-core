@@ -85,6 +85,10 @@ neptune-defi-wallet-cli receive
 neptune-defi-wallet-cli send <ADDRESS> <AMOUNT>
 neptune-defi-wallet-cli history
 ```
+A 24-word phrase has several accounts. `create-account <LABEL>` creates the next
+one, once the last one has received something, and `--account <NUMBER>` says which
+account a command is about. The phrase alone restores them all.
+
 `send` returns at once, and the wallet then proves the transaction, which takes
 minutes, and submits it. `history` shows how far it is.
 

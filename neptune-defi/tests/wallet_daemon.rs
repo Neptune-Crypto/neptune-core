@@ -38,9 +38,11 @@ use neptune_defi::wallet::api::TransactionStatus;
 use neptune_defi::wallet::daemon::Job;
 use neptune_defi::wallet::daemon::Settings;
 use neptune_defi::wallet::daemon::Wallet;
+use neptune_defi::wallet::keys::CoinTypeNode;
+use neptune_defi::wallet::keys::Phrase;
 use neptune_defi::wallet::keys::SeedManager;
 use neptune_defi::wallet::scan::Scanner;
-use neptune_defi::wallet::state::WalletState;
+use neptune_defi::wallet::state::Accounts;
 use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::data_directory::DataDirectory;
 use neptune_rpc_api::api::client::transport::Transport;
@@ -447,6 +449,10 @@ async fn an_imported_phrase_is_opened_by_its_passphrase() {
     let address = user.ok(&["receive"]).await;
     assert!(address.starts_with("nolsa"), "{address}");
     assert_eq!("0 NPT", field(&user.ok(&["balance"]).await, "available"));
+    user.ok(&["label-account", "savings"]).await;
+    assert_eq!("0 (savings): 0 NPT\n", user.ok(&["accounts"]).await);
+    user.refused(&["create-account", "trading"]).await;
+    user.refused(&["balance", "--account", "1"]).await;
     let error = user.refused(&["send", address.trim(), "1"]).await;
     assert!(error.contains("at most 0"), "{error}");
 
@@ -472,7 +478,16 @@ struct InProcess {
 }
 
 impl InProcess {
-    async fn new(setup: &Setup, driver: Driver<WalletState>, state_path: PathBuf) -> Self {
+    async fn new(setup: &Setup, driver: Driver<Accounts>, state_path: PathBuf) -> Self {
+        Self::with_signer(setup, driver, state_path, None).await
+    }
+
+    async fn with_signer(
+        setup: &Setup,
+        driver: Driver<Accounts>,
+        state_path: PathBuf,
+        signer: Option<CoinTypeNode>,
+    ) -> Self {
         let (gate, is_open) = watch::channel(true);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let node = HttpClient::new(format!("http://{}", listener.local_addr().unwrap()));
@@ -481,7 +496,7 @@ impl InProcess {
         let settings = Settings {
             network: NETWORK,
             birthday: BlockHeight::genesis(),
-            signer: None,
+            signer,
             state_path,
             state_key: None,
         };
@@ -585,7 +600,7 @@ async fn forward(listener: TcpListener, node: SocketAddr, is_open: watch::Receiv
 #[tokio::test(flavor = "multi_thread")]
 async fn a_transaction_can_be_cancelled_until_it_is_submitted() {
     let setup = Setup::new().await;
-    let driver = Driver::new(WalletState::new(setup.scanner()), 10);
+    let driver = Driver::new(Accounts::single(setup.scanner()), 10);
     let state_path = setup.data_dir.join("state");
     let mut wallet = InProcess::new(&setup, driver, state_path).await;
     wallet.follow(&setup).await;
@@ -630,7 +645,7 @@ async fn a_transaction_can_be_cancelled_until_it_is_submitted() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_transaction_that_cannot_be_saved_is_reported_and_not_sent() {
     let setup = Setup::new().await;
-    let driver = Driver::new(WalletState::new(setup.scanner()), 10);
+    let driver = Driver::new(Accounts::single(setup.scanner()), 10);
     let state_path = setup.data_dir.join("no such directory").join("state");
     let mut wallet = InProcess::new(&setup, driver, state_path).await;
     for (method, params) in [
@@ -669,10 +684,10 @@ async fn a_reorganization_too_deep_to_follow_is_scanned_again() {
         height: BlockHeight::from(2),
         hash: rand::random(),
     };
-    let driver = Driver::resume(WalletState::new(setup.scanner()), vec![abandoned], 1);
+    let driver = Driver::resume(Accounts::single(setup.scanner()), vec![abandoned], 1);
     let reorganized = InProcess::new(&setup, driver, setup.data_dir.join("one")).await;
     reorganized.follow(&setup).await;
-    let driver = Driver::new(WalletState::new(setup.scanner()), 10);
+    let driver = Driver::new(Accounts::single(setup.scanner()), 10);
     let fresh = InProcess::new(&setup, driver, setup.data_dir.join("two")).await;
     fresh.follow(&setup).await;
 
@@ -690,7 +705,7 @@ async fn a_reorganization_too_deep_to_follow_is_scanned_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn requests_without_the_cookie_and_malformed_ones_are_refused() {
     let setup = Setup::new().await;
-    let driver = Driver::new(WalletState::new(setup.scanner()), 10);
+    let driver = Driver::new(Accounts::single(setup.scanner()), 10);
     let wallet = InProcess::new(&setup, driver, setup.data_dir.join("state")).await;
     wallet.follow(&setup).await;
 
@@ -712,7 +727,7 @@ async fn requests_without_the_cookie_and_malformed_ones_are_refused() {
         ("defi_steal", json!([]), -32601),
         ("defi_status", json!([1]), -32602),
         ("defi_send", json!([]), -32602),
-        ("defi_send", json!([payments, null, 1]), -32602),
+        ("defi_send", json!([payments, null, 0, 1]), -32602),
         (
             "defi_send",
             json!({ "payments": payments, "fees": "1" }),
@@ -865,7 +880,7 @@ impl InProcess {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_contract_deposits_sends_and_withdraws() {
     let setup = Setup::new().await;
-    let driver = Driver::new(WalletState::new(setup.scanner()), 10);
+    let driver = Driver::new(Accounts::single(setup.scanner()), 10);
     let mut wallet = InProcess::new(&setup, driver, setup.data_dir.join("state")).await;
     wallet.follow(&setup).await;
     wallet.start_prover();
@@ -992,7 +1007,7 @@ async fn a_contract_deposits_sends_and_withdraws() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_contracts_mistakes_are_refused() {
     let setup = Setup::new().await;
-    let driver = Driver::new(WalletState::new(setup.scanner()), 10);
+    let driver = Driver::new(Accounts::single(setup.scanner()), 10);
     let mut wallet = InProcess::new(&setup, driver, setup.data_dir.join("state")).await;
     let vnpt_hash = Vault::vnpt().hash();
     let _: Value = wallet
@@ -1082,4 +1097,106 @@ async fn a_contracts_mistakes_are_refused() {
     wallet.start_prover();
     assert!(wallet.transactions().await.is_empty());
     assert_eq!(balance, wallet.balance().await);
+}
+
+/// The accounts of a 24-word phrase are apart: each is paid at its own address,
+/// a send spends the UTXOs of its account only and returns the change there, and
+/// the histories are separate. An account is created only once the one before it
+/// was paid, and an 18-word phrase has one. A wallet restored from the phrase
+/// has the same accounts with the same balances.
+#[tokio::test(flavor = "multi_thread")]
+async fn accounts_are_apart() {
+    let setup = Setup::new().await;
+    let driver = Driver::new(Accounts::single(setup.scanner()), 10);
+    let mut payer = InProcess::new(&setup, driver, setup.data_dir.join("payer")).await;
+    payer.follow(&setup).await;
+    payer.start_prover();
+
+    let node = || Phrase::parse(PHRASE).unwrap().coin_type_node("").unwrap();
+    let restore = |name: &str| {
+        let driver = Driver::new(Accounts::of_node(node(), 3), 10);
+        InProcess::with_signer(&setup, driver, setup.data_dir.join(name), Some(node()))
+    };
+    let mut wallet = restore("wallet").await;
+    wallet.follow(&setup).await;
+    wallet.start_prover();
+
+    let available = |accounts: Vec<api::Account>| -> Vec<_> {
+        accounts
+            .into_iter()
+            .map(|account| (account.account, account.available.0))
+            .collect()
+    };
+    let wait_for = |wallet: &InProcess, expected: Vec<(u32, NativeCurrencyAmount)>| {
+        let client = wallet.client.clone();
+        async move {
+            eventually(&format!("{expected:?}"), || async {
+                let accounts = client.call("defi_accounts", json!([])).await.unwrap();
+                (available(serde_json::from_value(accounts).unwrap()) == expected).then_some(())
+            })
+            .await;
+        }
+    };
+    let pay = |address: String, amount: u32| {
+        let payments = json!([{ "address": address, "amount": npt(amount).to_nau().to_string() }]);
+        let client = payer.client.clone();
+        let setup = &setup;
+        async move {
+            client.call("defi_send", json!([payments])).await.unwrap();
+            setup.wait_for_mempool(1).await;
+            setup.mine_mempool().await;
+        }
+    };
+
+    let error = payer.refused("defi_createAccount", json!(["second"])).await;
+    assert!(format!("{error:?}").contains("18-word"), "{error:?}");
+    let error = wallet.refused("defi_createAccount", json!(["early"])).await;
+    assert!(format!("{error:?}").contains("nothing yet"), "{error:?}");
+    for (method, params) in [
+        ("defi_receive", json!([1])),
+        ("defi_balance", json!([1])),
+        ("defi_history", json!([0, 1])),
+        ("defi_consolidate", json!([null, 1])),
+        ("defi_labelAccount", json!([1, "early"])),
+    ] {
+        let error = wallet.refused(method, params).await;
+        assert!(format!("{error:?}").contains("no account 1"), "{error:?}");
+    }
+
+    let first: api::Receive = wallet.ok("defi_receive", json!([])).await;
+    pay(first.address.clone(), 5).await;
+    wait_for(&wallet, vec![(0, npt(5))]).await;
+    let created: api::CreatedAccount = wallet.ok("defi_createAccount", json!(["trading"])).await;
+    assert_eq!(1, created.account);
+    let second: api::Receive = wallet.ok("defi_receive", json!([1])).await;
+    assert_ne!(first.address, second.address);
+    pay(second.address, 7).await;
+    wait_for(&wallet, vec![(0, npt(5)), (1, npt(7))]).await;
+
+    // Both accounts together hold 8, but account 1 does not.
+    let send = |amount: u32| {
+        let amount = npt(amount).to_nau().to_string();
+        json!([[{ "address": elsewhere(), "amount": amount }], null, 1])
+    };
+    let error = wallet.refused("defi_send", send(8)).await;
+    assert!(format!("{error:?}").contains("at most"), "{error:?}");
+    let sent: api::Sent = wallet.ok("defi_send", send(1)).await;
+    setup.wait_for_mempool(1).await;
+    setup.mine_mempool().await;
+    let rest = NativeCurrencyAmount::from_nau(npt(6).to_nau() - sent.fee.0.to_nau());
+    wait_for(&wallet, vec![(0, npt(5)), (1, rest)]).await;
+
+    let history: api::History = wallet.ok("defi_history", json!([0, 0])).await;
+    assert_eq!((1, 0), (history.received.len(), history.transactions.len()));
+    let history: api::History = wallet.ok("defi_history", json!([0, 1])).await;
+    assert_eq!((2, 1), (history.received.len(), history.transactions.len()));
+
+    let restored = restore("restored").await;
+    restored.follow(&setup).await;
+    wait_for(&restored, vec![(0, npt(5)), (1, rest)]).await;
+    let label = |accounts: Vec<api::Account>| accounts[1].label.clone();
+    let accounts = wallet.ok("defi_accounts", json!([])).await;
+    assert_eq!(Some("trading".to_owned()), label(accounts));
+    let accounts = restored.ok("defi_accounts", json!([])).await;
+    assert_eq!(None, label(accounts));
 }

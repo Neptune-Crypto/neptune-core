@@ -45,9 +45,9 @@ use neptune_defi::wallet::signing::MlDsaKey;
 use neptune_defi::wallet::state::load;
 use neptune_defi::wallet::state::save;
 use neptune_defi::wallet::state::transaction_id;
+use neptune_defi::wallet::state::Accounts;
 use neptune_defi::wallet::state::Outcome;
 use neptune_defi::wallet::state::Payment;
-use neptune_defi::wallet::state::WalletState;
 use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
 use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
 use neptune_primitives::block_height::BlockHeight;
@@ -204,7 +204,7 @@ async fn catching_up_finds_what_following_the_chain_finds() {
         .wallet_directory_path();
     let guesser_fraction = state.lock_guard().await.cli().guesser_fraction;
     let wallet = || {
-        WalletState::new(Scanner::new(
+        Accounts::single(Scanner::new(
             SeedManager::from_wallet_dat(&wallet_directory).unwrap(),
             ScanModeConfiguration::default().num_future_keys() as u64,
             Some(guesser_fraction),
@@ -242,11 +242,11 @@ async fn catching_up_finds_what_following_the_chain_finds() {
     let mut resumed = load(
         &path,
         None,
-        Scanner::new(
+        Accounts::single(Scanner::new(
             SeedManager::from_wallet_dat(&wallet_directory).unwrap(),
             ScanModeConfiguration::default().num_future_keys() as u64,
             Some(guesser_fraction),
-        ),
+        )),
         10,
     )
     .unwrap()
@@ -261,25 +261,25 @@ async fn catching_up_finds_what_following_the_chain_finds() {
         .await
         .unwrap();
 
-    let utxos = following.state().utxos();
+    let utxos = following.state().first().utxos();
     assert!(utxos.iter().any(|utxo| utxo.spent_in.is_some()));
     assert!(utxos.iter().any(|utxo| utxo.spent_in.is_none()));
     for driver in [&resumed, &fresh] {
-        assert_eq!(utxos, driver.state().utxos());
+        assert_eq!(utxos, driver.state().first().utxos());
         assert_eq!(following.tip(), driver.tip());
     }
 }
 
 /// A wallet that caught up on the chain of `client`, of the node's 18-word
 /// phrase.
-async fn caught_up(client: &HttpClient, state: &GlobalStateLock) -> Driver<WalletState> {
+async fn caught_up(client: &HttpClient, state: &GlobalStateLock) -> Driver<Accounts> {
     let guesser_fraction = state.lock_guard().await.cli().guesser_fraction;
     let scanner = Scanner::new(
         node_seed_manager(state).await,
         ScanModeConfiguration::default().num_future_keys() as u64,
         Some(guesser_fraction),
     );
-    let mut driver = Driver::new(WalletState::new(scanner), 10);
+    let mut driver = Driver::new(Accounts::single(scanner), 10);
     let chain = RpcChain {
         client: client.clone(),
     };
@@ -327,7 +327,7 @@ async fn an_18_word_wallet_builds_valid_sends_and_consolidations() {
         NativeCurrencyAmount::coins(1),
     );
     let sent = send(
-        driver.state_mut(),
+        driver.state_mut().first_mut(),
         None,
         &client,
         vec![payment],
@@ -342,7 +342,7 @@ async fn an_18_word_wallet_builds_valid_sends_and_consolidations() {
     assert!(locks.contains(&change_lock));
     assert_eq!(default_fee(sent.input_utxos.utxos.len()), sent.kernel.fee);
 
-    let consolidated = consolidate(driver.state_mut(), None, &client, None, NETWORK)
+    let consolidated = consolidate(driver.state_mut().first_mut(), None, &client, None, NETWORK)
         .await
         .unwrap();
     assert!(consolidated.input_utxos.utxos.len() >= 2);
@@ -371,11 +371,14 @@ async fn an_18_word_wallet_builds_valid_sends_and_consolidations() {
             .union(&inputs(&consolidated))
             .copied()
             .collect::<HashSet<_>>(),
-        driver.state().reserved()
+        driver.state().first().reserved()
     );
 
-    driver.state_mut().release(transaction_id(&sent.kernel));
-    assert_eq!(inputs(&consolidated), driver.state().reserved());
+    driver
+        .state_mut()
+        .first_mut()
+        .release(transaction_id(&sent.kernel));
+    assert_eq!(inputs(&consolidated), driver.state().first().reserved());
 }
 
 /// Have the node mine a block that includes the transactions of its mempool,
@@ -383,7 +386,7 @@ async fn an_18_word_wallet_builds_valid_sends_and_consolidations() {
 async fn mine_mempool(
     client: &HttpClient,
     state: &mut GlobalStateLock,
-    driver: &mut Driver<WalletState>,
+    driver: &mut Driver<Accounts>,
 ) -> Block {
     state
         .api_mut()
@@ -422,10 +425,17 @@ async fn sends_are_proven_submitted_and_confirmed() {
     };
 
     for blocks_while_proving in [0, 3] {
-        let witness = send(driver.state_mut(), None, &client, payment(), None, NETWORK)
-            .await
-            .unwrap();
-        let reserved = driver.state().reserved();
+        let witness = send(
+            driver.state_mut().first_mut(),
+            None,
+            &client,
+            payment(),
+            None,
+            NETWORK,
+        )
+        .await
+        .unwrap();
+        let reserved = driver.state().first().reserved();
         assert!(!reserved.is_empty());
         for _ in 0..blocks_while_proving {
             mine_block(&mut state).await;
@@ -438,20 +448,20 @@ async fn sends_are_proven_submitted_and_confirmed() {
         );
         let mut saved = vec![];
         submit(&mut driver, transaction, &client, |driver| {
-            saved = driver.state().transactions().to_vec();
+            saved = driver.state().first().transactions().to_vec();
             Ok(())
         })
         .await
         .unwrap();
         assert!(saved.last().unwrap().submitted);
-        assert_eq!(saved, driver.state().transactions());
-        assert_eq!(reserved, driver.state().reserved());
+        assert_eq!(saved, driver.state().first().transactions());
+        assert_eq!(reserved, driver.state().first().reserved());
 
         wait_for_mempool(&state).await;
         let block = mine_mempool(&client, &mut state, &mut driver).await;
         let spent: HashSet<_> = ObservedBlock::from(&block).spent.into_iter().collect();
         assert!(reserved.is_subset(&spent));
-        let sent = driver.state().transactions().last().unwrap();
+        let sent = driver.state().first().transactions().last().unwrap();
         assert_eq!(
             Some((Outcome::Confirmed, ObservedBlock::from(&block).id)),
             sent.outcome
@@ -464,23 +474,30 @@ async fn sends_are_proven_submitted_and_confirmed() {
             }],
             sent.payments
         );
-        assert!(driver.state().reserved().is_empty());
+        assert!(driver.state().first().reserved().is_empty());
     }
 
-    let witness = send(driver.state_mut(), None, &client, payment(), None, NETWORK)
-        .await
-        .unwrap();
+    let witness = send(
+        driver.state_mut().first_mut(),
+        None,
+        &client,
+        payment(),
+        None,
+        NETWORK,
+    )
+    .await
+    .unwrap();
     let transaction = prove(witness, &client, NETWORK).await.unwrap();
     for _ in 0..4 {
         mine_block(&mut state).await;
     }
-    assert!(!driver.state().reserved().is_empty());
+    assert!(!driver.state().first().reserved().is_empty());
     assert!(matches!(
         submit(&mut driver, transaction, &client, |_| Ok(())).await,
         Err(SubmitError::Refused(SubmitTransactionError::NotConfirmable))
     ));
-    assert!(driver.state().reserved().is_empty());
-    assert_eq!(2, driver.state().transactions().len());
+    assert!(driver.state().first().reserved().is_empty());
+    assert_eq!(2, driver.state().first().transactions().len());
 }
 
 /// Wait until the node's mempool holds a transaction.
@@ -497,7 +514,7 @@ async fn wait_for_mempool(state: &GlobalStateLock) {
 
 /// A send of 1 coin to `recipient`, recorded by `driver` and proven.
 async fn proven_send(
-    driver: &mut Driver<WalletState>,
+    driver: &mut Driver<Accounts>,
     client: &HttpClient,
     recipient: &GenerationSpendingKey,
 ) -> (PrimitiveWitness, Transaction) {
@@ -506,7 +523,7 @@ async fn proven_send(
         NativeCurrencyAmount::coins(1),
     );
     let witness = send(
-        driver.state_mut(),
+        driver.state_mut().first_mut(),
         None,
         client,
         vec![payment],
@@ -526,8 +543,8 @@ fn unreachable_node() -> HttpClient {
 }
 
 /// The outcome of the transaction `driver` recorded last.
-fn last_outcome(driver: &Driver<WalletState>) -> Option<Outcome> {
-    let sent = driver.state().transactions().last().unwrap();
+fn last_outcome(driver: &Driver<Accounts>) -> Option<Outcome> {
+    let sent = driver.state().first().transactions().last().unwrap();
     sent.outcome.map(|(outcome, _)| outcome)
 }
 
@@ -558,7 +575,7 @@ async fn a_submission_that_fails_loses_no_transaction() {
     )
     .await;
     assert!(matches!(not_saved, Err(SubmitError::NotSaved(_))));
-    assert!(!driver.state().transactions()[0].submitted);
+    assert!(!driver.state().first().transactions()[0].submitted);
     let mut without_record = caught_up(&client, &state).await;
     let not_recorded = submit(
         &mut without_record,
@@ -577,8 +594,11 @@ async fn a_submission_that_fails_loses_no_transaction() {
     )
     .await;
     assert!(matches!(unanswered, Err(SubmitError::Unknown(_))));
-    driver.state_mut().release(transaction_id(&kernel));
-    assert_eq!(1, driver.state().transactions().len());
+    driver
+        .state_mut()
+        .first_mut()
+        .release(transaction_id(&kernel));
+    assert_eq!(1, driver.state().first().transactions().len());
 
     // The wallet stops; what it saved before sending has the transaction.
     drop(driver);
@@ -588,9 +608,11 @@ async fn a_submission_that_fails_loses_no_transaction() {
         ScanModeConfiguration::default().num_future_keys() as u64,
         Some(guesser_fraction),
     );
-    let mut driver = load(&path, None, scanner, 10).unwrap().unwrap();
-    assert!(driver.state().transactions()[0].submitted);
-    assert!(!driver.state().reserved().is_empty());
+    let mut driver = load(&path, None, Accounts::single(scanner), 10)
+        .unwrap()
+        .unwrap();
+    assert!(driver.state().first().transactions()[0].submitted);
+    assert!(!driver.state().first().reserved().is_empty());
 
     // Meanwhile the node has it after all.
     client
@@ -609,6 +631,7 @@ async fn a_submission_that_fails_loses_no_transaction() {
     let spent = ObservedBlock::from(&block).spent;
     assert!(driver
         .state()
+        .first()
         .reserved()
         .iter()
         .all(|input| spent.contains(input)));
@@ -619,7 +642,7 @@ async fn a_submission_that_fails_loses_no_transaction() {
         matches!(refused, Err(SubmitError::Refused(_))),
         "{refused:?}"
     );
-    assert_eq!(1, driver.state().transactions().len());
+    assert_eq!(1, driver.state().first().transactions().len());
     assert_eq!(None, last_outcome(&driver));
 
     let chain = RpcChain {
@@ -630,7 +653,7 @@ async fn a_submission_that_fails_loses_no_transaction() {
         .await
         .unwrap();
     assert_eq!(Some(Outcome::Confirmed), last_outcome(&driver));
-    assert!(driver.state().reserved().is_empty());
+    assert!(driver.state().first().reserved().is_empty());
 }
 
 /// If two copies of a wallet send a payment from the same inputs, the one
@@ -647,7 +670,10 @@ async fn two_copies_of_a_wallet_tell_their_transactions_apart() {
     let recipient = GenerationSpendingKey::derive_from_seed(rand::random());
     let (_, winning) = proven_send(&mut winner, &client, &recipient).await;
     let (_, losing) = proven_send(&mut loser, &client, &recipient).await;
-    assert_eq!(winner.state().reserved(), loser.state().reserved());
+    assert_eq!(
+        winner.state().first().reserved(),
+        loser.state().first().reserved()
+    );
 
     let unanswered = submit(&mut loser, losing, &unreachable_node(), |_| Ok(())).await;
     assert!(matches!(unanswered, Err(SubmitError::Unknown(_))));
@@ -798,7 +824,7 @@ async fn a_24_word_account_builds_valid_sends_and_consolidations() {
 
     let (seed_manager, public_keys) = account();
     let mut driver = Driver::new(
-        WalletState::new(Scanner::ml_dsa(seed_manager, public_keys, 5)),
+        Accounts::single(Scanner::ml_dsa(seed_manager, public_keys, 5)),
         10,
     );
     let chain = RpcChain {
@@ -808,7 +834,7 @@ async fn a_24_word_account_builds_valid_sends_and_consolidations() {
         .catch_up(BlockHeight::genesis(), &chain)
         .await
         .unwrap();
-    assert_eq!(2, driver.state().utxos().len());
+    assert_eq!(2, driver.state().first().utxos().len());
 
     let node = coin_type_node();
     let signer = Signer {
@@ -829,7 +855,7 @@ async fn a_24_word_account_builds_valid_sends_and_consolidations() {
 
     assert!(matches!(
         send(
-            driver.state_mut(),
+            driver.state_mut().first_mut(),
             None,
             &client,
             vec![payment()],
@@ -841,7 +867,7 @@ async fn a_24_word_account_builds_valid_sends_and_consolidations() {
     ));
 
     let witness = send(
-        driver.state_mut(),
+        driver.state_mut().first_mut(),
         Some(signer),
         &client,
         vec![payment()],
@@ -858,13 +884,29 @@ async fn a_24_word_account_builds_valid_sends_and_consolidations() {
     // The send reserved one of the two UTXOs, which leaves nothing to
     // consolidate until its reservation is released.
     assert!(matches!(
-        consolidate(driver.state_mut(), Some(signer), &client, None, NETWORK).await,
+        consolidate(
+            driver.state_mut().first_mut(),
+            Some(signer),
+            &client,
+            None,
+            NETWORK
+        )
+        .await,
         Err(BuildError::NothingToConsolidate)
     ));
-    driver.state_mut().release(transaction_id(&witness.kernel));
-    let witness = consolidate(driver.state_mut(), Some(signer), &client, None, NETWORK)
-        .await
-        .unwrap();
+    driver
+        .state_mut()
+        .first_mut()
+        .release(transaction_id(&witness.kernel));
+    let witness = consolidate(
+        driver.state_mut().first_mut(),
+        Some(signer),
+        &client,
+        None,
+        NETWORK,
+    )
+    .await
+    .unwrap();
     assert_eq!(2, witness.input_utxos.utxos.len());
     assert_eq!(vec![change_lock], output_locks(&witness));
 }
