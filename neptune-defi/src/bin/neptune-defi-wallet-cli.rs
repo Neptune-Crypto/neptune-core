@@ -38,6 +38,10 @@ struct Args {
     #[clap(long, default_value_t = api::DEFAULT_PORT)]
     port: u16,
 
+    /// The account that the command is about.
+    #[clap(long, default_value = "0", global = true)]
+    account: u32,
+
     #[clap(subcommand)]
     command: Command,
 }
@@ -46,6 +50,16 @@ struct Args {
 enum Command {
     /// Show whether the wallet has caught up with the chain.
     Status,
+
+    /// Show the accounts.
+    Accounts,
+
+    /// Create the next account. Only a 24-word phrase has more than one, and the
+    /// last one must have received something.
+    CreateAccount { label: String },
+
+    /// Name the account given with --account.
+    LabelAccount { label: String },
 
     /// Show the balance.
     Balance,
@@ -147,6 +161,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         &cookie_hex(&cookie),
     ));
     let fee = |fee: Option<NativeCurrencyAmount>| fee.map(RpcNativeCurrencyAmount::from);
+    let account = args.account;
 
     match args.command {
         Command::Status => {
@@ -163,8 +178,31 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
                 if status.is_synced { "yes" } else { "no" }
             );
         }
+        Command::Accounts => {
+            let accounts: Vec<api::Account> = client.call("defi_accounts", json!([])).await?;
+            for api::Account {
+                account,
+                label,
+                available,
+            } in accounts
+            {
+                let label = label.map_or_else(String::new, |label| format!(" ({label})"));
+                println!("{account}{label}: {}", npt(available));
+            }
+        }
+        Command::CreateAccount { label } => {
+            let request = api::CreateAccountRequest { label };
+            let created: api::CreatedAccount = client.call("defi_createAccount", request).await?;
+            println!("created account {}", created.account);
+        }
+        Command::LabelAccount { label } => {
+            let request = api::LabelAccountRequest { account, label };
+            let _: serde_json::Value = client.call("defi_labelAccount", request).await?;
+            println!("named account {account}");
+        }
         Command::Balance => {
-            let balance: api::Balance = client.call("defi_balance", json!([])).await?;
+            let request = api::AccountRequest { account };
+            let balance: api::Balance = client.call("defi_balance", request).await?;
             println!("available:   {}", npt(balance.available));
             println!("time-locked: {}", npt(balance.time_locked));
             println!("unconfirmed: {}", npt(balance.unconfirmed));
@@ -184,7 +222,9 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             }
         }
         Command::Receive => {
-            let receive: api::Receive = client.call("defi_receive", json!([])).await?;
+            let receive: api::Receive = client
+                .call("defi_receive", api::AccountRequest { account })
+                .await?;
             println!("{}", receive.address);
         }
         Command::Send {
@@ -198,12 +238,14 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
                     amount: amount.into(),
                 }],
                 fee: fee(typed_fee),
+                account,
             };
             print_sent(client.call("defi_send", request).await?);
         }
         Command::Consolidate { fee: typed_fee } => {
             let request = api::ConsolidateRequest {
                 fee: fee(typed_fee),
+                account,
             };
             print_sent(client.call("defi_consolidate", request).await?);
         }
@@ -214,7 +256,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             println!("cancelled");
         }
         Command::History { page } => {
-            let request = api::HistoryRequest { page };
+            let request = api::HistoryRequest { page, account };
             print_history(client.call("defi_history", request).await?);
         }
         Command::Rescan => {

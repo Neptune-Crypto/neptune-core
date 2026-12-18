@@ -2,17 +2,18 @@
 //! between runs.
 //!
 //! The state of one account is its UTXOs, spent and unspent, the transactions
-//! it sent and what became of them, its scanner's window, and the blocks its
-//! driver applied. [`save`] writes these to a file
-//! and [`load`] reads them back, so that a restarted wallet catches up from
-//! the block it applied last.
+//! it sent and what became of them, and its scanner's window. [`Accounts`] are
+//! the accounts of one phrase, which one driver keeps in step. [`save`] writes
+//! them and the blocks the driver applied to a file, and [`load`] reads them
+//! back, so that a restarted wallet catches up from the block it applied last.
 //!
-//! The file reveals the account's balance, which transactions spend its UTXOs,
-//! and whom the account paid, so only the user may read it, and when the key file is encrypted,
+//! The file reveals the accounts' balances, which transactions spend their UTXOs,
+//! and whom they paid, so only the user may read it, and when the key file is encrypted,
 //! the state file is encrypted too, under the key file's [`StateKey`].
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::fmt;
 use std::io;
 use std::io::Write;
 use std::path::Path;
@@ -36,6 +37,8 @@ use tasm_lib::prelude::Tip5;
 use tasm_lib::triton_vm::prelude::BFieldCodec;
 use zeroize::Zeroizing;
 
+use super::keys::CoinTypeNode;
+use super::keys::SeedManager;
 use super::keys::StateKey;
 use super::scan::FoundUtxo;
 use super::scan::Scanner;
@@ -294,6 +297,207 @@ impl WalletState {
     pub fn used(&self) -> &HashMap<KeyType, u64> {
         self.scanner.used()
     }
+
+    /// Whether a UTXO was found under one of the account's keys. A
+    /// reorganization that removes the UTXO does not change that.
+    pub fn has_history(&self) -> bool {
+        !self.used().is_empty()
+    }
+}
+
+/// Gives the scanner of an account, by the account's number.
+type OpenAccount = Box<dyn Fn(u32) -> Scanner + Send + Sync>;
+
+/// One account, and the name that the user gave it.
+#[derive(Debug)]
+struct Account {
+    label: Option<String>,
+    state: WalletState,
+}
+
+/// The accounts of a phrase, numbered from 0: one for an 18-word phrase, and
+/// any number for a 24-word phrase.
+///
+/// For a 24-word phrase the last account has no history, and every other one
+/// has. The last one is scanned so that a wallet restored from its phrase finds
+/// the accounts it had, and it is shown only once the user created it.
+pub struct Accounts {
+    accounts: Vec<Account>,
+
+    /// None for an 18-word phrase.
+    open: Option<OpenAccount>,
+}
+
+impl fmt::Debug for Accounts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Accounts")
+            .field("accounts", &self.accounts)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Accounts {
+    fn with(first: Scanner, open: Option<OpenAccount>) -> Self {
+        Self {
+            accounts: vec![Account {
+                label: None,
+                state: WalletState::new(first),
+            }],
+            open,
+        }
+    }
+
+    /// The single account whose UTXOs `scanner` finds, such as that of an
+    /// 18-word phrase.
+    pub fn single(scanner: Scanner) -> Self {
+        Self::with(scanner, None)
+    }
+
+    /// The accounts of the 24-word phrase with node `node`, each of which is
+    /// scanned `num_future_keys` indices ahead.
+    pub fn of_node(node: CoinTypeNode, num_future_keys: u64) -> Self {
+        const UNLIKELY: &str = "a BIP-32 derivation fails with probability below 2^-127";
+        let open: OpenAccount = Box::new(move |account| {
+            let entropy = node
+                .viewing_node(account)
+                .expect(UNLIKELY)
+                .viewing_entropy();
+            let node = node.clone();
+            let public_keys = Box::new(move |index: u64| {
+                let index = u32::try_from(index).expect("an account has fewer than 2^31 keys");
+                node.signing_key(account, index)
+                    .expect(UNLIKELY)
+                    .public_key()
+            });
+            Scanner::ml_dsa(SeedManager::viewing(entropy), public_keys, num_future_keys)
+        });
+        Self::with(open(0), Some(open))
+    }
+
+    /// The accounts that the user knows of, with their numbers and labels:
+    /// account 0, those with a history, and those the user created.
+    pub fn shown(&self) -> impl Iterator<Item = (u32, Option<&str>, &WalletState)> {
+        (0..)
+            .zip(&self.accounts)
+            .filter(|(number, account)| {
+                *number == 0 || account.label.is_some() || account.state.has_history()
+            })
+            .map(|(number, account)| (number, account.label.as_deref(), &account.state))
+    }
+
+    /// The state of the account `number`, if the user knows of it.
+    pub fn account(&self, number: u32) -> Option<&WalletState> {
+        self.shown()
+            .find(|(shown, ..)| *shown == number)
+            .map(|(.., state)| state)
+    }
+
+    /// The state of the account `number`, as [`Self::account`] gives it.
+    pub fn account_mut(&mut self, number: u32) -> Option<&mut WalletState> {
+        self.account(number)?;
+        Some(&mut self.accounts[number as usize].state)
+    }
+
+    /// The state of account 0.
+    pub fn first(&self) -> &WalletState {
+        &self.accounts[0].state
+    }
+
+    /// The state of account 0.
+    pub fn first_mut(&mut self) -> &mut WalletState {
+        &mut self.accounts[0].state
+    }
+
+    /// Create the next account, with label `label`, and give its number. None
+    /// if there can be none: an 18-word phrase has one account, and an account
+    /// is created only once the one before it has a history, since a restored
+    /// wallet would not look for it otherwise.
+    pub fn create(&mut self, label: String) -> Option<u32> {
+        let (number, _) = (0..).zip(&self.accounts).last()?;
+        if self.account(number).is_some() {
+            return None;
+        }
+        self.accounts[number as usize].label = Some(label);
+        Some(number)
+    }
+
+    /// Name the account `number`, and tell whether the user knows of it.
+    pub fn set_label(&mut self, number: u32, label: String) -> bool {
+        let is_shown = self.account(number).is_some();
+        if is_shown {
+            self.accounts[number as usize].label = Some(label);
+        }
+        is_shown
+    }
+
+    /// The transaction that `id` identifies, if an account has a record of it,
+    /// and the account's number.
+    pub fn transaction(&self, id: Digest) -> Option<(u32, &SentTransaction)> {
+        (0..)
+            .zip(&self.accounts)
+            .find_map(|(number, account)| Some((number, account.state.transaction(id)?)))
+    }
+
+    /// The record of the transaction with kernel `kernel`.
+    pub(super) fn transaction_mut(
+        &mut self,
+        kernel: &TransactionKernel,
+    ) -> Option<&mut SentTransaction> {
+        self.accounts
+            .iter_mut()
+            .find_map(|account| account.state.transaction_mut(kernel))
+    }
+
+    /// Forget the transaction that `id` identifies, as [`WalletState::release`]
+    /// does.
+    pub fn release(&mut self, id: Digest) {
+        for account in &mut self.accounts {
+            account.state.release(id);
+        }
+    }
+
+    /// Forget every block applied, as [`WalletState::forget_blocks`] does.
+    pub fn forget_blocks(&mut self) {
+        for account in &mut self.accounts {
+            account.state.forget_blocks();
+        }
+    }
+
+    /// Open the account after the last one, if that has a history.
+    fn open_next(&mut self) {
+        let has_history = self
+            .accounts
+            .last()
+            .is_some_and(|account| account.state.has_history());
+        if let Some(open) = self.open.as_ref().filter(|_| has_history) {
+            let number = u32::try_from(self.accounts.len()).expect("there are few accounts");
+            self.accounts.push(Account {
+                label: None,
+                state: WalletState::new(open(number)),
+            });
+        }
+    }
+}
+
+impl ChainState for Accounts {
+    /// An account that `block` gives a history is followed by another one, which
+    /// reads `block` too.
+    fn apply(&mut self, block: &ObservedBlock) {
+        let mut number = 0;
+        while let Some(account) = self.accounts.get_mut(number) {
+            account.state.apply(block);
+            number += 1;
+            if number == self.accounts.len() {
+                self.open_next();
+            }
+        }
+    }
+
+    fn roll_back_to(&mut self, ancestor: BlockId) {
+        for account in &mut self.accounts {
+            account.state.roll_back_to(ancestor);
+        }
+    }
 }
 
 /// What identifies the transaction with kernel `kernel`: the hash of its
@@ -377,13 +581,31 @@ impl ChainState for WalletState {
 #[derive(Serialize, Deserialize)]
 struct Saved {
     applied: Vec<BlockId>,
+    accounts: Vec<SavedAccount>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedAccount {
+    #[serde(default)]
+    label: Option<String>,
     used: Vec<(KeyType, u64)>,
     utxos: Vec<WalletUtxo>,
     transactions: Vec<SentTransaction>,
 }
 
-/// The only version of the state file.
-const STATE_FILE_VERSION: u8 = 1;
+/// What version 1 of the state file holds: account 0, without a label. Its
+/// fields are repeated here because `serde` cannot flatten a struct that holds
+/// a `u128`.
+#[derive(Deserialize)]
+struct SavedV1 {
+    applied: Vec<BlockId>,
+    used: Vec<(KeyType, u64)>,
+    utxos: Vec<WalletUtxo>,
+    transactions: Vec<SentTransaction>,
+}
+
+/// The version of the state file that [`save`] writes.
+const STATE_FILE_VERSION: u8 = 2;
 
 /// The state file's flag for JSON in plaintext.
 const STATE_FILE_PLAINTEXT: u8 = 0;
@@ -403,7 +625,7 @@ fn invalid(message: &str) -> io::Error {
 /// A transaction that was not submitted is left out: its proof is not saved, so
 /// it cannot be sent after a restart, and its inputs are spendable again.
 ///
-/// The file is a version byte, 1, and a flag byte. If the flag is 0, the
+/// The file is a version byte, 2, and a flag byte. If the flag is 0, the
 /// state follows as JSON. If it is 1, a random 12-byte nonce follows, and then
 /// the AES-256-GCM encryption of the JSON under `key`, with its tag, and with
 /// the version and flag bytes as associated data.
@@ -412,10 +634,9 @@ fn invalid(message: &str) -> io::Error {
 /// either the old state or the new one. On Unix, once this returns without an
 /// error, a power failure does not bring the old one back, and only the user
 /// may read or write it.
-pub fn save(driver: &Driver<WalletState>, path: &Path, key: Option<&StateKey>) -> io::Result<()> {
-    let state = driver.state();
-    let saved = Saved {
-        applied: driver.applied().collect(),
+pub fn save(driver: &Driver<Accounts>, path: &Path, key: Option<&StateKey>) -> io::Result<()> {
+    let save_account = |Account { label, state }: &Account| SavedAccount {
+        label: label.clone(),
         used: state.used().iter().map(|(&t, &n)| (t, n)).collect(),
         utxos: state.utxos.clone(),
         transactions: state
@@ -424,6 +645,10 @@ pub fn save(driver: &Driver<WalletState>, path: &Path, key: Option<&StateKey>) -
             .filter(|transaction| transaction.submitted)
             .cloned()
             .collect(),
+    };
+    let saved = Saved {
+        applied: driver.applied().collect(),
+        accounts: driver.state().accounts.iter().map(save_account).collect(),
     };
     let json = Zeroizing::new(serde_json::to_vec(&saved).map_err(io::Error::other)?);
 
@@ -478,20 +703,20 @@ pub fn save(driver: &Driver<WalletState>, path: &Path, key: Option<&StateKey>) -
     Ok(())
 }
 
-/// The driver whose state [`save`] wrote to `path`, with `scanner` to find
-/// further UTXOs, or `None` if there is no such file.
+/// The driver whose state [`save`] wrote to `path`, or `None` if there is no
+/// such file.
 ///
 /// `key` must be the one the file was saved under, or `None` if it was saved
 /// in plaintext; any other is refused, so that a state file is never read
 /// with the wrong key file or replaced by a plaintext one unnoticed.
-/// `scanner` must scan the keys of the account whose state was saved; it
-/// continues from the saved window.
+/// `accounts` must be those of the phrase whose state was saved, with no block
+/// applied; their scanners continue from the saved windows.
 pub fn load(
     path: &Path,
     key: Option<&StateKey>,
-    mut scanner: Scanner,
+    mut accounts: Accounts,
     depth: usize,
-) -> io::Result<Option<Driver<WalletState>>> {
+) -> io::Result<Option<Driver<Accounts>>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -499,10 +724,10 @@ pub fn load(
     };
 
     let json = match (bytes.as_slice(), key) {
-        ([STATE_FILE_VERSION, STATE_FILE_PLAINTEXT, json @ ..], None) => {
+        ([1 | STATE_FILE_VERSION, STATE_FILE_PLAINTEXT, json @ ..], None) => {
             Zeroizing::new(json.to_vec())
         }
-        ([STATE_FILE_VERSION, STATE_FILE_ENCRYPTED, rest @ ..], Some(key))
+        ([1 | STATE_FILE_VERSION, STATE_FILE_ENCRYPTED, rest @ ..], Some(key))
             if rest.len() >= STATE_FILE_NONCE_LEN =>
         {
             let (nonce, ciphertext) = rest.split_at(STATE_FILE_NONCE_LEN);
@@ -520,28 +745,49 @@ pub fn load(
                     })?,
             )
         }
-        ([STATE_FILE_VERSION, STATE_FILE_PLAINTEXT, ..], Some(_)) => {
+        ([1 | STATE_FILE_VERSION, STATE_FILE_PLAINTEXT, ..], Some(_)) => {
             return Err(invalid(
                 "the state file is not encrypted, but the key file is",
             ));
         }
-        ([STATE_FILE_VERSION, STATE_FILE_ENCRYPTED, ..], None) => {
+        ([1 | STATE_FILE_VERSION, STATE_FILE_ENCRYPTED, ..], None) => {
             return Err(invalid(
                 "the state file is encrypted, but the key file is not",
             ));
         }
         _ => return Err(invalid("not a state file of this wallet")),
     };
-    let saved: Saved = serde_json::from_slice(&json).map_err(io::Error::other)?;
-
-    scanner.resume(saved.used.into_iter().collect());
-    let state = WalletState {
-        scanner,
-        utxos: saved.utxos,
-        transactions: saved.transactions,
+    let saved = if bytes[0] == 1 {
+        let saved: SavedV1 = serde_json::from_slice(&json).map_err(io::Error::other)?;
+        Saved {
+            applied: saved.applied,
+            accounts: vec![SavedAccount {
+                label: None,
+                used: saved.used,
+                utxos: saved.utxos,
+                transactions: saved.transactions,
+            }],
+        }
+    } else {
+        serde_json::from_slice(&json).map_err(io::Error::other)?
     };
 
-    Ok(Some(Driver::resume(state, saved.applied, depth)))
+    for (number, saved) in saved.accounts.into_iter().enumerate() {
+        let account = accounts
+            .accounts
+            .get_mut(number)
+            .ok_or_else(|| invalid("the state file has more accounts than the phrase"))?;
+        account.label = saved.label;
+        account
+            .state
+            .scanner
+            .resume(saved.used.into_iter().collect());
+        account.state.utxos = saved.utxos;
+        account.state.transactions = saved.transactions;
+        accounts.open_next();
+    }
+
+    Ok(Some(Driver::resume(accounts, saved.applied, depth)))
 }
 
 #[cfg(test)]
@@ -552,6 +798,7 @@ mod tests {
     use crate::wallet::scan::tests::account;
     use crate::wallet::scan::tests::block;
     use crate::wallet::scan::tests::pay;
+    use crate::wallet::scan::tests::pay_account;
     use crate::wallet::scan::tests::PHRASE;
 
     fn state() -> WalletState {
@@ -853,15 +1100,25 @@ mod tests {
         assert_eq!(4, state.reserved().len());
 
         let path = saved_driver().1.join("account-0.json");
-        save(&Driver::new(state, 10), &path, None).unwrap();
-        let loaded = load(&path, None, scanner(), 10).unwrap().unwrap();
-        assert_eq!(transactions, loaded.state().transactions());
-        assert_eq!(2, loaded.state().reserved().len());
+        save(&Driver::new(single(state), 10), &path, None).unwrap();
+        let loaded = load(&path, None, Accounts::single(scanner()), 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(transactions, loaded.state().first().transactions());
+        assert_eq!(2, loaded.state().first().reserved().len());
     }
 
     fn scanner() -> Scanner {
         let (seed_manager, public_keys) = account();
         Scanner::ml_dsa(seed_manager, public_keys, 3)
+    }
+
+    /// The single account whose state is `state`.
+    fn single(state: WalletState) -> Accounts {
+        Accounts {
+            accounts: vec![Account { label: None, state }],
+            open: None,
+        }
     }
 
     /// The state key of the stored node of `phrase`, with `passphrase` the
@@ -876,13 +1133,13 @@ mod tests {
 
     /// A driver that applied a block creating a UTXO and one spending it, and
     /// a fresh directory.
-    fn saved_driver() -> (Driver<WalletState>, std::path::PathBuf) {
+    fn saved_driver() -> (Driver<Accounts>, std::path::PathBuf) {
         let mut state = state();
         let created = creating();
         state.apply(&created);
         let spending = spending(&state);
         state.apply(&spending);
-        let driver = Driver::resume(state, vec![created.id, spending.id], 10);
+        let driver = Driver::resume(single(state), vec![created.id, spending.id], 10);
 
         let directory = std::env::temp_dir()
             .join("neptune-defi-tests")
@@ -902,19 +1159,32 @@ mod tests {
             let path = directory.join("account-0.json");
             save(&driver, &path, key).unwrap();
 
-            let loaded = load(&path, key, scanner(), 10).unwrap().unwrap();
+            let loaded = load(&path, key, Accounts::single(scanner()), 10)
+                .unwrap()
+                .unwrap();
             assert_eq!(
                 driver.applied().collect::<Vec<_>>(),
                 loaded.applied().collect::<Vec<_>>()
             );
-            assert_eq!(driver.state().utxos(), loaded.state().utxos());
-            assert_eq!(driver.state().used(), loaded.state().used());
-            assert_eq!(Some(&3), loaded.state().used().get(&KeyType::Generation));
+            assert_eq!(
+                driver.state().first().utxos(),
+                loaded.state().first().utxos()
+            );
+            assert_eq!(driver.state().first().used(), loaded.state().first().used());
+            assert_eq!(
+                Some(&3),
+                loaded.state().first().used().get(&KeyType::Generation)
+            );
         }
 
-        assert!(load(&directory.join("none.json"), None, scanner(), 10)
-            .unwrap()
-            .is_none());
+        assert!(load(
+            &directory.join("none.json"),
+            None,
+            Accounts::single(scanner()),
+            10
+        )
+        .unwrap()
+        .is_none());
     }
 
     /// An encrypted state file shows none of the state, and loads only under
@@ -938,21 +1208,23 @@ mod tests {
         for wrong in [Some(&other), None] {
             assert_eq!(
                 io::ErrorKind::InvalidData,
-                load(&encrypted, wrong, scanner(), 10).unwrap_err().kind()
+                load(&encrypted, wrong, Accounts::single(scanner()), 10)
+                    .unwrap_err()
+                    .kind()
             );
         }
         for position in [1, 2, bytes.len() - 1] {
             let mut altered = bytes.clone();
             altered[position] ^= 1;
             std::fs::write(&encrypted, &altered).unwrap();
-            assert!(load(&encrypted, Some(&key), scanner(), 10).is_err());
+            assert!(load(&encrypted, Some(&key), Accounts::single(scanner()), 10).is_err());
         }
 
         let plaintext = directory.join("plaintext.json");
         save(&driver, &plaintext, None).unwrap();
         assert_eq!(
             io::ErrorKind::InvalidData,
-            load(&plaintext, Some(&key), scanner(), 10)
+            load(&plaintext, Some(&key), Accounts::single(scanner()), 10)
                 .unwrap_err()
                 .kind()
         );
@@ -964,6 +1236,162 @@ mod tests {
                 let mode = std::fs::metadata(path).unwrap().permissions().mode();
                 assert_eq!(0o600, mode & 0o777);
             }
+        }
+    }
+
+    fn accounts() -> Accounts {
+        let node = Phrase::parse(PHRASE).unwrap().coin_type_node("").unwrap();
+        Accounts::of_node(node, 3)
+    }
+
+    /// The number, label, window and UTXOs of every account shown.
+    type Shown = Vec<(u32, Option<String>, HashMap<KeyType, u64>, Vec<WalletUtxo>)>;
+
+    fn shown(accounts: &Accounts) -> Shown {
+        accounts
+            .shown()
+            .map(|(number, label, state)| {
+                let label = label.map(str::to_owned);
+                (number, label, state.used().clone(), state.utxos().to_vec())
+            })
+            .collect()
+    }
+
+    /// An account of a 24-word phrase is created only after the one before it
+    /// has a history. A wallet restored from the phrase finds the same accounts
+    /// in one pass, without their labels, also if one block gives two accounts
+    /// their first UTXOs, and a saved wallet loads with them. A reorganization
+    /// rolls every account back.
+    #[test]
+    fn a_restored_wallet_finds_the_accounts_it_had() {
+        let mut wallet = accounts();
+        let numbers = |accounts: &Accounts| -> Vec<_> {
+            accounts.shown().map(|(number, ..)| number).collect()
+        };
+        assert_eq!(vec![0], numbers(&wallet));
+        assert_eq!(None, wallet.create("early".to_owned()));
+        assert!(wallet.account(1).is_none() && !wallet.set_label(1, "early".to_owned()));
+
+        let first = creating();
+        wallet.apply(&first);
+        assert_eq!(vec![0], numbers(&wallet));
+        assert_eq!(Some(1), wallet.create("trading".to_owned()));
+        assert_eq!(vec![0, 1], numbers(&wallet));
+        assert_eq!(None, wallet.create("too early".to_owned()));
+
+        // Nobody can pay account 2 yet, so nothing shows that it is scanned.
+        let payments = vec![
+            pay_account(1, KeyType::Generation, 0),
+            pay_account(0, KeyType::ViewingAddress, 0),
+        ];
+        let second = block(2, 10, payments, vec![]);
+        wallet.apply(&second);
+        let third = block(
+            3,
+            20,
+            vec![
+                pay_account(2, KeyType::Generation, 1),
+                pay_account(3, KeyType::Generation, 0),
+            ],
+            vec![wallet.account(1).unwrap().utxos()[0].absolute_index_set],
+        );
+        wallet.apply(&third);
+        assert_eq!(vec![0, 1, 2, 3], numbers(&wallet));
+        let utxos = |accounts: &Accounts, number| {
+            let state = accounts.account(number).unwrap();
+            state
+                .utxos()
+                .iter()
+                .map(|utxo| utxo.aocl_leaf_index)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(vec![0, 11], utxos(&wallet, 0));
+        assert_eq!(vec![10], utxos(&wallet, 1));
+        assert_eq!(vec![20], utxos(&wallet, 2));
+        assert_eq!(vec![21], utxos(&wallet, 3));
+        assert_eq!(
+            Some(third.id),
+            wallet.account(1).unwrap().utxos()[0].spent_in
+        );
+
+        let mut restored = accounts();
+        for block in [&first, &second, &third] {
+            restored.apply(block);
+        }
+        let without_labels: Shown = shown(&wallet)
+            .into_iter()
+            .map(|(number, _, used, utxos)| (number, None, used, utxos))
+            .collect();
+        assert_eq!(without_labels, shown(&restored));
+
+        let path = std::env::temp_dir().join(format!("{:016x}", rand::random::<u64>()));
+        let applied = vec![first.id, second.id, third.id];
+        let driver = Driver::resume(wallet, applied, 10);
+        save(&driver, &path, None).unwrap();
+        let mut loaded = load(&path, None, accounts(), 10).unwrap().unwrap();
+        assert_eq!(shown(driver.state()), shown(loaded.state()));
+        assert_eq!(Some("trading"), loaded.state().shown().nth(1).unwrap().1);
+        assert_eq!(Some(4), loaded.state_mut().create("next".to_owned()));
+        // The state of several accounts is not that of an 18-word phrase.
+        assert!(load(&path, None, Accounts::single(scanner()), 10).is_err());
+        std::fs::remove_file(&path).unwrap();
+
+        let wallet = loaded.state_mut();
+        wallet.roll_back_to(first.id);
+        assert_eq!(vec![0], utxos(wallet, 0));
+        for number in 1..=3 {
+            assert!(utxos(wallet, number).is_empty());
+        }
+    }
+
+    /// An 18-word phrase has one account, whatever it received.
+    #[test]
+    fn an_18_word_phrase_has_one_account() {
+        let mut single = Accounts::single(scanner());
+        single.apply(&creating());
+        assert!(single.first().has_history());
+        assert_eq!(None, single.create("second".to_owned()));
+        assert_eq!(1, single.shown().count());
+    }
+
+    /// A state file of version 1, which held one account, loads as account 0,
+    /// in plaintext and encrypted alike.
+    #[test]
+    fn a_state_file_of_version_1_loads_as_account_0() {
+        let (driver, directory) = saved_driver();
+        let state = driver.state().first();
+        let applied: Vec<_> = driver.applied().collect();
+        let used: Vec<_> = state.used().iter().collect();
+        let json = serde_json::to_vec(&serde_json::json!({
+            "applied": applied,
+            "used": used,
+            "utxos": state.utxos(),
+            "transactions": [],
+        }))
+        .unwrap();
+
+        let key = state_key(PHRASE, "");
+        let header = [1, STATE_FILE_ENCRYPTED];
+        let nonce = [7; STATE_FILE_NONCE_LEN];
+        let payload = Payload {
+            msg: &json,
+            aad: &header,
+        };
+        let ciphertext = key
+            .cipher()
+            .encrypt(Nonce::from_slice(&nonce), payload)
+            .unwrap();
+        let encrypted = [&header[..], &nonce, &ciphertext].concat();
+        let plaintext = [&[1, STATE_FILE_PLAINTEXT][..], &json].concat();
+
+        let path = directory.join("version-1");
+        for (bytes, key) in [(plaintext, None), (encrypted, Some(&key))] {
+            std::fs::write(&path, bytes).unwrap();
+            let mut loaded = load(&path, key, accounts(), 10).unwrap().unwrap();
+            assert_eq!(applied, loaded.applied().collect::<Vec<_>>());
+            assert_eq!(state.utxos(), loaded.state().first().utxos());
+            assert_eq!(state.used(), loaded.state().first().used());
+            assert_eq!(Some(1), loaded.state_mut().create("second".to_owned()));
         }
     }
 }

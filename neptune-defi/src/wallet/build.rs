@@ -510,6 +510,24 @@ impl Draft {
                     BuildError::Invalid(format!("no witness for type script {}", hash.to_hex()))
                 })?;
         }
+        // Validation runs the lock scripts, and does not compare them with the
+        // inputs' lock script hashes.
+        let are_the_inputs_locks = self
+            .witness
+            .input_utxos
+            .utxos
+            .iter()
+            .map(Utxo::lock_script_hash)
+            .eq(self
+                .witness
+                .lock_scripts_and_witnesses
+                .iter()
+                .map(|lock| lock.program.hash()));
+        if !are_the_inputs_locks {
+            return Err(BuildError::Invalid(
+                "a lock script is not that of its input".to_owned(),
+            ));
+        }
         self.witness
             .validate()
             .await

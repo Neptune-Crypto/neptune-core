@@ -30,7 +30,7 @@ use neptune_defi::wallet::keys::StateKey;
 use neptune_defi::wallet::keys::StoredNode;
 use neptune_defi::wallet::scan::Scanner;
 use neptune_defi::wallet::state::load;
-use neptune_defi::wallet::state::WalletState;
+use neptune_defi::wallet::state::Accounts;
 use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::data_directory::DataDirectory;
 use neptune_primitives::network::Network;
@@ -172,27 +172,33 @@ fn import_phrase(args: &Args) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// The account whose coins the wallet holds.
-struct Account {
-    scanner: Scanner,
+/// The phrase whose coins the wallet holds.
+struct Opened {
+    accounts: Accounts,
+
+    /// What names the phrase in file names: the name of its account 0.
     name: String,
     signer: Option<CoinTypeNode>,
     state_key: Option<StateKey>,
 }
 
-/// Account 0 of the imported phrase, if there is one, or else the account of
+/// The accounts of the imported phrase, if there is one, or else the account of
 /// `neptune-core`'s wallet.
-fn open_account(
+fn open_accounts(
     data_directory: &DataDirectory,
     guesser_fraction: Option<f64>,
-) -> Result<Account, Box<dyn Error>> {
+) -> Result<Opened, Box<dyn Error>> {
     let num_future_keys = ScanModeConfiguration::default().num_future_keys() as u64;
     let path = key_path(&api::wallet_directory(data_directory));
     if !path.exists() {
         let seed_manager = SeedManager::from_wallet_dat(&data_directory.wallet_directory_path())?;
-        return Ok(Account {
+        return Ok(Opened {
             name: seed_manager.account_name(),
-            scanner: Scanner::new(seed_manager, num_future_keys, guesser_fraction),
+            accounts: Accounts::single(Scanner::new(
+                seed_manager,
+                num_future_keys,
+                guesser_fraction,
+            )),
             signer: None,
             state_key: None,
         });
@@ -207,18 +213,9 @@ fn open_account(
         return Err("hardware wallets are not supported yet".into());
     };
     let seed_manager = SeedManager::viewing(node.viewing_node(0)?.viewing_entropy());
-    let name = seed_manager.account_name();
-    let signing_node = node.clone();
-    let public_keys = Box::new(move |index: u64| {
-        let index = u32::try_from(index).expect("an account has fewer than 2^31 keys");
-        signing_node
-            .signing_key(0, index)
-            .expect("a BIP-32 derivation fails with probability below 2^-127")
-            .public_key()
-    });
-    Ok(Account {
-        scanner: Scanner::ml_dsa(seed_manager, public_keys, num_future_keys),
-        name,
+    Ok(Opened {
+        accounts: Accounts::of_node(node.clone(), num_future_keys),
+        name: seed_manager.account_name(),
         signer: Some(node),
         state_key,
     })
@@ -236,22 +233,22 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         return Err(format!("another wallet is using {}", directory.display()).into());
     }
 
-    let account = open_account(&data_directory, args.guesser_fraction)?;
-    let state_path = directory.join(format!("state-{}", account.name));
+    let opened = open_accounts(&data_directory, args.guesser_fraction)?;
+    let state_path = directory.join(format!("state-{}", opened.name));
     let depth = usize::try_from(args.depth)?;
-    // The scanner is consumed by loading, so whether there is a state is asked
+    // The accounts are consumed by loading, so whether there is a state is asked
     // first.
     let driver = if state_path.exists() {
         load(
             &state_path,
-            account.state_key.as_ref(),
-            account.scanner,
+            opened.state_key.as_ref(),
+            opened.accounts,
             depth,
         )
         .map_err(|error| format!("cannot read {}: {error}", state_path.display()))?
         .ok_or("the state file disappeared")?
     } else {
-        Driver::new(WalletState::new(account.scanner), depth)
+        Driver::new(opened.accounts, depth)
     };
 
     let mut connection = plugin::connect(
@@ -275,9 +272,9 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let settings = Settings {
         network: args.network,
         birthday: BlockHeight::from(args.birthday),
-        signer: account.signer,
+        signer: opened.signer,
         state_path,
-        state_key: account.state_key,
+        state_key: opened.state_key,
     };
     let client = HttpClient::new(format!("http://{}", connection.rpc()));
     let (wallet, jobs) = Wallet::new(settings, client, driver);

@@ -4,7 +4,8 @@
 //! The interface follows `neptune-core`'s: a method is called by a `POST` of a
 //! JSON-RPC request to `/`, its parameters are an array or an object, and an
 //! amount is a string that counts nau. Every request carries the wallet's
-//! cookie, in hex, as its bearer token.
+//! cookie, in hex, as its bearer token. Where a method takes an account, account 0
+//! is the default.
 
 use std::path::PathBuf;
 
@@ -55,6 +56,52 @@ pub struct Status {
     /// Whether the wallet has caught up with the node. While it has not, the
     /// balance is not up to date and the wallet builds no transaction.
     pub is_synced: bool,
+}
+
+/// One entry of the result of `defi_accounts`, the accounts that have a history
+/// or that the user created, and account 0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Account {
+    pub account: u32,
+
+    /// The name that the user gave the account. It is not on the chain, so a
+    /// wallet restored from its phrase does not have it.
+    pub label: Option<String>,
+
+    /// The NPT that transactions can spend now.
+    pub available: RpcNativeCurrencyAmount,
+}
+
+/// The parameters of `defi_createAccount`, whose result is a [`CreatedAccount`].
+/// It is refused for an 18-word phrase, which has one account, and until the
+/// last account has a history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateAccountRequest {
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedAccount {
+    pub account: u32,
+}
+
+/// The parameters of `defi_labelAccount`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LabelAccountRequest {
+    pub account: u32,
+    pub label: String,
+}
+
+/// The parameters of `defi_balance` and of `defi_receive`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AccountRequest {
+    #[serde(default)]
+    pub account: u32,
 }
 
 /// The result of `defi_balance`: what the unspent UTXOs hold. The NPT of each is
@@ -120,6 +167,10 @@ pub struct SendRequest {
     /// The fee, or none for the default one.
     #[serde(default)]
     pub fee: Option<RpcNativeCurrencyAmount>,
+
+    /// The account that pays, and receives the change.
+    #[serde(default)]
+    pub account: u32,
 }
 
 /// The parameters of `defi_consolidate`.
@@ -129,6 +180,9 @@ pub struct ConsolidateRequest {
     /// The fee, or none for the default one.
     #[serde(default)]
     pub fee: Option<RpcNativeCurrencyAmount>,
+
+    #[serde(default)]
+    pub account: u32,
 }
 
 /// The result of `defi_send` and of `defi_consolidate`: a transaction that the
@@ -158,6 +212,9 @@ pub struct HistoryRequest {
     /// Which [`PAGE_SIZE`] entries of either list to return; 0 for the newest.
     #[serde(default)]
     pub page: usize,
+
+    #[serde(default)]
+    pub account: u32,
 }
 
 /// The result of `defi_history`: two lists, each with the newest entry first.
