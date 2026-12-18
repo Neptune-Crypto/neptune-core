@@ -18,6 +18,7 @@
 
 use std::fmt;
 use std::fs;
+use std::io::IsTerminal;
 use std::io::Write;
 use std::path::Path;
 
@@ -794,6 +795,18 @@ fn key_file_cipher(passphrase: &str, salt: &[u8]) -> Aes256Gcm {
     );
 
     Aes256Gcm::new_from_slice(key.as_ref()).expect("AES-256 takes 32-byte keys")
+}
+
+/// Ask for a secret, without showing it if it is typed into a terminal. If the
+/// standard input is not a terminal, the secret is its next line.
+pub fn ask(prompt: &str) -> std::io::Result<Zeroizing<String>> {
+    if std::io::stdin().is_terminal() {
+        return rpassword::prompt_password(prompt).map(Zeroizing::new);
+    }
+    let mut line = Zeroizing::new(String::new());
+    std::io::stdin().read_line(&mut line)?;
+    let secret = line.trim_end_matches(['\r', '\n']);
+    Ok(Zeroizing::new(secret.to_owned()))
 }
 
 /// Write the key file at `path`, holding `stored` under `passphrase`, the

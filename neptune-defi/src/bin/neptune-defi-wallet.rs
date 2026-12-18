@@ -5,7 +5,6 @@
 //! 127.0.0.1.
 
 use std::error::Error;
-use std::io::IsTerminal;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -20,6 +19,8 @@ use neptune_defi::plugin::Kind;
 use neptune_defi::wallet::api;
 use neptune_defi::wallet::daemon::Settings;
 use neptune_defi::wallet::daemon::Wallet;
+use neptune_defi::wallet::daemon::APPROVAL_LIMIT;
+use neptune_defi::wallet::keys::ask;
 use neptune_defi::wallet::keys::read_key_file;
 use neptune_defi::wallet::keys::write_key_file;
 use neptune_defi::wallet::keys::CoinTypeNode;
@@ -37,7 +38,6 @@ use neptune_primitives::network::Network;
 use neptune_rpc_client::http::HttpClient;
 use neptune_wallet::scan_mode_configuration::ScanModeConfiguration;
 use tokio::net::TcpListener;
-use zeroize::Zeroizing;
 
 /// The wallet of neptune-defi.
 ///
@@ -131,18 +131,6 @@ fn create_directory(directory: &Path) -> Result<(), Box<dyn Error>> {
         .map_err(|error| format!("cannot create {}: {error}", directory.display()).into())
 }
 
-/// Ask for a secret, without showing it if it is typed into a terminal. If the
-/// standard input is not a terminal, the secret is its next line.
-fn ask(prompt: &str) -> std::io::Result<Zeroizing<String>> {
-    if std::io::stdin().is_terminal() {
-        return rpassword::prompt_password(prompt).map(Zeroizing::new);
-    }
-    let mut line = Zeroizing::new(String::new());
-    std::io::stdin().read_line(&mut line)?;
-    let secret = line.trim_end_matches(['\r', '\n']);
-    Ok(Zeroizing::new(secret.to_owned()))
-}
-
 fn import_phrase(args: &Args) -> Result<(), Box<dyn Error>> {
     let directory = api::wallet_directory(&data_directory(args)?);
     let path = key_path(&directory);
@@ -180,6 +168,9 @@ struct Opened {
     name: String,
     signer: Option<CoinTypeNode>,
     state_key: Option<StateKey>,
+
+    /// The key file, if it is encrypted.
+    encrypted_key: Option<PathBuf>,
 }
 
 /// The accounts of the imported phrase, if there is one, or else the account of
@@ -201,6 +192,7 @@ fn open_accounts(
             )),
             signer: None,
             state_key: None,
+            encrypted_key: None,
         });
     }
 
@@ -218,6 +210,7 @@ fn open_accounts(
         name: seed_manager.account_name(),
         signer: Some(node),
         state_key,
+        encrypted_key: is_encrypted.then_some(path),
     })
 }
 
@@ -275,6 +268,8 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         signer: opened.signer,
         state_path,
         state_key: opened.state_key,
+        encrypted_key: opened.encrypted_key,
+        approval_limit: APPROVAL_LIMIT,
     };
     let client = HttpClient::new(format!("http://{}", connection.rpc()));
     let (wallet, jobs) = Wallet::new(settings, client, driver);

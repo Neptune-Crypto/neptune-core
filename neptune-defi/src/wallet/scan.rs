@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use neptune_consensus::transaction::announcement::Announcement;
 use neptune_consensus::transaction::utxo::Utxo;
 use neptune_consensus::type_scripts::known_type_scripts::is_known_type_script;
 use neptune_mutator_set::addition_record::AdditionRecord;
@@ -309,6 +310,21 @@ impl Scanner {
             .or_insert_with(|| variant.lock().lock_script().hash());
 
         Some((variant.key().clone(), lock_script_hash))
+    }
+
+    /// The addition records among `outputs` of the UTXOs that the scanner would
+    /// find if a block contained `outputs` and `announcements`.
+    pub(super) fn would_find(
+        &self,
+        announcements: &[Announcement],
+        outputs: &[AdditionRecord],
+    ) -> HashSet<AdditionRecord> {
+        scan::utxos_announced_to_locked_keys(announcements, outputs, self.keys.iter().cloned())
+            .into_iter()
+            .map(|(.., incoming)| incoming)
+            .filter(|incoming| known_coins_are_valid(&incoming.utxo))
+            .map(|incoming| incoming.addition_record())
+            .collect()
     }
 
     /// The wallet's UTXOs that `block` creates, and those among `tracked`

@@ -97,6 +97,19 @@ Other programs reach the wallet as the client does: by JSON-RPC on
 `neptune-core`'s data directory, as the bearer token. `src/wallet/api.rs`
 documents the methods' parameters and results.
 
-A contract plugs into the wallet through the same interface, with
-`defi_register`, `defi_utxos`, `defi_transact` and `defi_prove`. It needs no
-server of its own, but may run one to describe its coins to the wallet.
+A contract is a program of its own that uses one account of the wallet.
+`connect <NAME>` connects it to the account that `--account` gives, and shows the
+file with the token that the contract needs. With that token it calls the
+methods `contract_*`, and can neither call the others nor see another account. It
+needs no server of its own, but may run one to describe its coins to the wallet.
+
+The wallet proves a contract's transaction only once you approve it. `pending`
+shows those that wait, `approve <ID>` approves one and `cancel <ID>` rejects it. One
+not approved within 30 minutes is dropped. `always-allow <NAME>` lets a contract
+spend without approval, which can cost all the NPT of its account, and
+`always-allow <NAME> --off` ends that.
+
+If the 24-word phrase has a passphrase, then sending, consolidating, approving and
+always allowing ask for it. A program that runs as your user of the operating
+system can still do much harm, so run a contract you do not trust as another user,
+and connect it to an account of a 24-word phrase that holds no more than it needs.

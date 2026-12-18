@@ -17,6 +17,7 @@
 //! that the next one spends others, until a block decides what became of the
 //! transaction, or the caller releases one it will not submit.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
 
@@ -30,6 +31,8 @@ use neptune_consensus::transaction::utxo::Utxo;
 use neptune_consensus::type_scripts::known_type_scripts::is_known_type_script;
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
 use neptune_consensus::type_scripts::TypeScriptAndWitness;
+use neptune_mutator_set::addition_record::AdditionRecord;
+use neptune_mutator_set::commit;
 use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
 use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
 use neptune_primitives::block_height::BlockHeight;
@@ -55,6 +58,7 @@ use tasm_lib::triton_vm::prelude::*;
 use super::address::LockScriptHashAddress;
 use super::address::HRP_PREFIX;
 use super::api;
+use super::daemon::by_type_script;
 use super::keys::CoinTypeNode;
 use super::scan::known_coins_are_valid;
 use super::scan::with_known_coins;
@@ -594,21 +598,23 @@ fn npt_in<'a>(
     Ok(total)
 }
 
-/// The transaction that the contract `request.contract`, whose type scripts are
+/// The transaction that the contract `contract`, whose type scripts are
 /// `type_scripts`, asks for, recorded in `state`.
 ///
 /// The wallet adds NPT inputs, the largest first, if those of the request do not
 /// cover its outputs and the fee, and pays the rest to the account's change
 /// key. It does not look at what the contract's own coins are worth: if their
-/// type script lets them, they can be lost.
+/// type script lets them, they can be lost. The summary returned shows which
+/// leave the account.
 pub async fn transact(
     state: &mut WalletState,
     signer: Option<Signer<'_>>,
     client: &impl RpcApi,
+    contract: String,
     request: api::TransactRequest,
     type_scripts: &HashSet<Digest>,
     network: Network,
-) -> Result<Draft, BuildError> {
+) -> Result<(Draft, api::Summary), BuildError> {
     let timestamp = Timestamp::now();
     let fee = request.fee.map(NativeCurrencyAmount::from);
     check_fee(fee)?;
@@ -656,6 +662,7 @@ pub async fn transact(
     }
 
     let mut payments = vec![];
+    let mut addresses = HashMap::new();
     let mut outputs = vec![];
     for requested in request.outputs {
         outputs.push(match requested {
@@ -663,6 +670,7 @@ pub async fn transact(
                 let recipient = Recipient::parse(&address, network).map_err(BuildError::Invalid)?;
                 let coins: Vec<Coin> = coins.into_iter().map(Into::into).collect();
                 let (output, announcement) = output(&recipient, coins);
+                addresses.insert(output.addition_record(), address.clone());
                 payments.push(Payment {
                     address,
                     amount: output.native_currency_amount(),
@@ -715,6 +723,7 @@ pub async fn transact(
         return Err(BuildError::Unpayable("a transaction needs an input"));
     }
 
+    let own: Vec<_> = named.iter().chain(&added).copied().collect();
     let inputs = named
         .into_iter()
         .map(|utxo| (utxo, None))
@@ -742,8 +751,92 @@ pub async fn transact(
         network,
     )
     .await?;
-    state.record(&draft.witness.kernel, payments, Some(request.contract));
-    Ok(draft)
+    let foreign: Vec<_> = foreign.iter().map(|(utxo, _)| utxo).collect();
+    let summary = summary(state.scanner(), &draft.witness, &own, &foreign, addresses);
+    state.record(&draft.witness.kernel, payments, Some(contract));
+    Ok((draft, summary))
+}
+
+/// What the transaction of `witness` does, which spends the account's UTXOs
+/// `own` and the UTXOs `foreign` of others, and pays the addresses of
+/// `addresses`, given by the addition records of their outputs.
+///
+/// An output returns to the account if and only if the account's scanner would
+/// find it in a block with the transaction. So an output that merely resembles
+/// the account's own, such as one that nobody notifies the account of, does not.
+fn summary(
+    scanner: &Scanner,
+    witness: &PrimitiveWitness,
+    own: &[&WalletUtxo],
+    foreign: &[&WalletUtxo],
+    mut addresses: HashMap<AdditionRecord, String>,
+) -> api::Summary {
+    let utxos = &witness.output_utxos.utxos;
+    let records: Vec<_> = utxos
+        .iter()
+        .zip(&witness.output_sender_randomnesses)
+        .zip(&witness.output_receiver_digests)
+        .map(|((utxo, randomness), digest)| commit(Tip5::hash(utxo), *randomness, *digest))
+        .collect();
+    let returning = scanner.would_find(&witness.kernel.announcements, &records);
+    let others = |utxo: &Utxo| -> Vec<Coin> {
+        let coins = utxo.coins().iter();
+        coins
+            .filter(|coin| !is_known_type_script(coin.type_script_hash))
+            .cloned()
+            .collect()
+    };
+
+    // Coins that the wallet cannot spend by itself at once do not count as NPT
+    // it has, be they time-locked or in a UTXO with a contract's coins.
+    let spendable = |utxo: &Utxo| {
+        if others(utxo).is_empty() && utxo.can_spend_at(witness.kernel.timestamp) {
+            utxo.get_native_currency_amount()
+        } else {
+            NativeCurrencyAmount::zero()
+        }
+    };
+    let spent: NativeCurrencyAmount = own.iter().map(|input| spendable(&input.utxo)).sum();
+    let returned: Vec<_> = utxos
+        .iter()
+        .zip(&records)
+        .filter(|(_, record)| returning.contains(record))
+        .map(|(utxo, _)| utxo)
+        .collect();
+    let gained: NativeCurrencyAmount = returned.iter().map(|utxo| spendable(utxo)).sum();
+
+    api::Summary {
+        // Either is at most the largest amount there can be, so the difference does
+        // not overflow. `checked_sub` refuses a negative one, which a withdrawal
+        // has.
+        net_npt: NativeCurrencyAmount::from_nau(spent.to_nau() - gained.to_nau()).into(),
+        fee: witness.kernel.fee.into(),
+        spent: by_type_script(own.iter().flat_map(|input| input.other_coins())),
+        returned: by_type_script(
+            &returned
+                .iter()
+                .flat_map(|utxo| others(utxo))
+                .collect::<Vec<_>>(),
+        ),
+        outputs: utxos
+            .iter()
+            .zip(&records)
+            .map(|(utxo, record)| api::SummaryOutput {
+                amount: utxo.get_native_currency_amount().into(),
+                other_coins: by_type_script(&others(utxo)),
+                address: addresses.remove(record),
+                release_date: utxo.release_date(),
+                returns: returning.contains(record),
+            })
+            .collect(),
+        foreign_inputs: foreign
+            .iter()
+            .map(|input| api::ForeignSpent {
+                amount: input.utxo.get_native_currency_amount().into(),
+                other_coins: by_type_script(input.other_coins()),
+            })
+            .collect(),
+    }
 }
 
 /// The UTXO that a contract gives as an input, and what unlocks it.
