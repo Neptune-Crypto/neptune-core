@@ -9,6 +9,9 @@ use neptune_rpc_api::model::json::JsonRequest;
 use neptune_rpc_api::model::json::JsonResponse;
 use neptune_rpc_api::model::json::JsonResult;
 use reqwest::Client;
+use reqwest::header::AUTHORIZATION;
+use reqwest::header::HeaderMap;
+use reqwest::header::HeaderValue;
 
 #[derive(Clone, Debug)]
 pub struct HttpClient {
@@ -23,6 +26,30 @@ impl HttpClient {
             url: url.into(),
             client: Client::new(),
             last_id: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// A client whose every request carries `token` as its bearer token.
+    ///
+    /// The client ignores the system's proxy settings, so that no proxy reads
+    /// the token.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `token` has characters that an HTTP header cannot carry.
+    pub fn with_bearer_token(url: impl Into<String>, token: &str) -> Self {
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
+            .expect("a token has only characters that a header can carry");
+        authorization.set_sensitive(true);
+        let client = Client::builder()
+            .no_proxy()
+            .default_headers(HeaderMap::from_iter([(AUTHORIZATION, authorization)]))
+            .build()
+            .expect("a client without special settings can be built");
+
+        Self {
+            client,
+            ..Self::new(url)
         }
     }
 }

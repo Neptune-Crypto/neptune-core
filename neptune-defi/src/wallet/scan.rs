@@ -15,6 +15,7 @@ use std::collections::HashSet;
 
 use neptune_mutator_set::addition_record::AdditionRecord;
 use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
+use neptune_primitives::network::Network;
 use neptune_wallet::address::KeyType;
 use neptune_wallet::address::SpendingKey;
 use neptune_wallet::incoming_utxo::IncomingUtxo;
@@ -223,6 +224,31 @@ impl Scanner {
                 index,
                 &public_keys(index),
             )),
+        }
+    }
+
+    /// The address that receives payments from others, encoded for `network`:
+    /// that of the receiving-address key at the first index at which no UTXO
+    /// was found, or of its ML-DSA variant for an account of a 24-word phrase.
+    // ponytail: the address changes only once a payment to it is confirmed, so
+    // two payers asked before then pay the same one, which links them. Count
+    // the addresses handed out in the state file if that privacy matters.
+    pub fn receiving_address(&self, network: Network) -> String {
+        let key_type = KeyType::Generation;
+        let index = self.used.get(&key_type).copied().unwrap_or(0);
+        match &self.public_keys {
+            None => self
+                .seed_manager
+                .spending_key(key_type, index)
+                .expect("the seed manager derives receiving-address keys")
+                .to_address()
+                .to_bech32m(network)
+                .expect("a receiving address has an encoding"),
+            Some(public_keys) => self
+                .seed_manager
+                .ml_dsa_key(key_type, index, &public_keys(index))
+                .to_address()
+                .to_bech32m(network),
         }
     }
 

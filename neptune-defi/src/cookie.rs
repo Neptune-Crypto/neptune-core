@@ -1,24 +1,26 @@
-//! The plugin cookie: a secret only the user who started `neptune-defi` can
-//! read, which a plugin sends to prove it runs as that user.
+//! A cookie: a secret that only the user who started a program can read, which a
+//! client sends to prove it runs as that user. `neptune-defi` writes one for its
+//! plugins, and `neptune-defi-wallet` one for the clients of its JSON-RPC
+//! interface.
 
 use std::fs;
 use std::io;
 use std::io::Write;
 use std::path::Path;
 
-use neptune_defi::plugin::COOKIE_LENGTH;
+use crate::plugin::COOKIE_LENGTH;
 
-/// A plugin cookie.
-pub(crate) type Cookie = [u8; COOKIE_LENGTH];
+/// A cookie.
+pub type Cookie = [u8; COOKIE_LENGTH];
 
 /// Write a new random cookie to `path`, and return it.
 ///
 /// This follows `neptune-core`'s RPC cookie. On Unix the file can be read and
 /// written by its owner alone, and a directory the call creates can be entered
 /// by its owner alone; elsewhere both get the permissions of the user's data
-/// directory. The file is replaced by a rename, so a plugin never reads a
+/// directory. The file is replaced by a rename, so a client never reads a
 /// partly written cookie.
-pub(crate) fn write(path: &Path) -> io::Result<Cookie> {
+pub fn write(path: &Path) -> io::Result<Cookie> {
     let cookie: Cookie = rand::random();
 
     if let Some(parent) = path.parent() {

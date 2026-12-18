@@ -42,6 +42,7 @@ use tasm_lib::prelude::Digest;
 use tasm_lib::prelude::Tip5;
 use tasm_lib::twenty_first::prelude::Mmr;
 
+use super::state::transaction_id;
 use super::state::WalletState;
 use crate::driver::Chain;
 use crate::driver::ChainError;
@@ -276,7 +277,7 @@ pub async fn submit(
     let transaction = match transaction.try_into() {
         Ok(transaction) => transaction,
         Err(error) => {
-            driver.state_mut().release(&kernel);
+            driver.state_mut().release(transaction_id(&kernel));
             return Err(SubmitError::NotProven(error));
         }
     };
@@ -303,7 +304,7 @@ pub async fn submit(
         record.submitted = submitted_before;
     }
     if !matches!(result, Err(SubmitError::NotSaved(_))) {
-        driver.state_mut().release(&kernel);
+        driver.state_mut().release(transaction_id(&kernel));
     }
     result
 }

@@ -100,6 +100,10 @@ const KEY_FILE_COIN_TYPE_NODE: u8 = 0;
 /// wallet paired with a hardware wallet writes.
 const KEY_FILE_VIEWING_NODE: u8 = 1;
 
+/// The flag under which [`SeedManager::account_name`] hashes the entropy. No
+/// key type has it.
+const ACCOUNT_NAME_FLAG: BFieldElement = BFieldElement::new(u32::MAX as u64);
+
 /// The length of a BIP-32 node, its key followed by its chain code.
 const NODE_LEN: usize = 64;
 
@@ -536,6 +540,14 @@ impl SeedManager {
         key_seed(&self.encoding(), flag, index)
     }
 
+    /// A name for the account in file names, the same at every start. It is a
+    /// hash of the entropy that no key is derived from, so it reveals no key
+    /// and cannot be linked to the account's UTXOs.
+    pub fn account_name(&self) -> String {
+        let hash = self.key_seed(ACCOUNT_NAME_FLAG, 0);
+        hash.to_hex()[..16].to_owned()
+    }
+
     /// The ML-DSA variant of the key of type `key_type` at `index`, whose lock
     /// script asks for a signature under `public_key`: the key that
     /// `WalletEntropy`'s formulas derive from the entropy, with the ML-DSA-44
@@ -852,6 +864,22 @@ mod tests {
             .unwrap()
             .viewing_entropy();
         SeedManager::viewing(entropy)
+    }
+
+    /// An account keeps its name, so that its state file is found again, and
+    /// another account has another one, so that it never reads that file.
+    #[test]
+    fn an_account_has_a_name_of_its_own() {
+        let names = [
+            SeedManager::legacy(secret_key_material([1, 2, 3])).account_name(),
+            SeedManager::legacy(secret_key_material([1, 2, 4])).account_name(),
+            account("", 0).account_name(),
+            account("", 1).account_name(),
+            account("passphrase", 0).account_name(),
+        ];
+        assert_eq!(names[2], account("", 0).account_name());
+        let distinct: std::collections::HashSet<_> = names.iter().collect();
+        assert_eq!(names.len(), distinct.len());
     }
 
     /// The bytes that the Base58Check string `encoded` encodes, after

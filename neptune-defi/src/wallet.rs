@@ -1,7 +1,9 @@
 //! The defi wallet, `neptune-defi-wallet`, as `wallet-design.md` describes it.
 
 pub mod address;
+pub mod api;
 pub mod build;
+pub mod daemon;
 pub mod keys;
 pub mod prove;
 pub mod scan;

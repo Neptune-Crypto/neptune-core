@@ -30,6 +30,8 @@ use neptune_wallet::address::KeyType;
 use serde::Deserialize;
 use serde::Serialize;
 use tasm_lib::prelude::Digest;
+use tasm_lib::prelude::Tip5;
+use tasm_lib::triton_vm::prelude::BFieldCodec;
 use zeroize::Zeroizing;
 
 use super::keys::StateKey;
@@ -122,11 +124,9 @@ pub struct SentTransaction {
 }
 
 impl SentTransaction {
-    /// Whether this is the record of the transaction with kernel `kernel`,
-    /// whichever mutator set it was updated to: that changes neither the
-    /// absolute index sets of its inputs nor its announcements.
-    fn is_of(&self, kernel: &TransactionKernel) -> bool {
-        self.inputs == inputs_of(kernel) && self.announcements == kernel.announcements
+    /// What identifies the transaction, as [`transaction_id`] gives it.
+    pub fn id(&self) -> Digest {
+        id_of(&self.inputs, &self.announcements)
     }
 
     /// What `block` makes of this transaction, if it decides it.
@@ -185,6 +185,13 @@ impl WalletState {
         &self.transactions
     }
 
+    /// The transaction that `id` identifies, if the wallet has a record of it.
+    pub fn transaction(&self, id: Digest) -> Option<&SentTransaction> {
+        self.transactions
+            .iter()
+            .find(|transaction| transaction.id() == id)
+    }
+
     /// The absolute index sets of the inputs of the transactions without an
     /// outcome, which no other transaction may spend.
     pub fn reserved(&self) -> HashSet<AbsoluteIndexSet> {
@@ -215,22 +222,23 @@ impl WalletState {
         &mut self,
         kernel: &TransactionKernel,
     ) -> Option<&mut SentTransaction> {
+        let id = transaction_id(kernel);
         self.transactions
             .iter_mut()
-            .find(|transaction| transaction.is_of(kernel))
+            .find(|transaction| transaction.id() == id)
     }
 
-    /// Forget the transaction with kernel `kernel`, which the wallet built
+    /// Forget the transaction that `id` identifies, which the wallet built
     /// and will not send, so that others may spend its inputs. A transaction
     /// that a node may have is kept, since it may still be confirmed.
-    pub fn release(&mut self, kernel: &TransactionKernel) {
+    pub fn release(&mut self, id: Digest) {
         self.transactions
-            .retain(|transaction| transaction.submitted || !transaction.is_of(kernel));
+            .retain(|transaction| transaction.submitted || transaction.id() != id);
     }
 
     /// Forget every block applied, but not the transactions sent, whose
     /// outcomes the blocks give again. After a reorganization deeper than the
-    /// driver follows, a new driver with this state scans the chain again.
+    /// driver follows, the driver restarts and scans the chain again.
     pub fn forget_blocks(&mut self) {
         self.utxos.clear();
         for transaction in &mut self.transactions {
@@ -253,6 +261,17 @@ impl WalletState {
     pub fn used(&self) -> &HashMap<KeyType, u64> {
         self.scanner.used()
     }
+}
+
+/// What identifies the transaction with kernel `kernel`: the hash of its
+/// inputs' absolute index sets and its announcements. Updating the transaction
+/// to another mutator set changes neither.
+pub fn transaction_id(kernel: &TransactionKernel) -> Digest {
+    id_of(&inputs_of(kernel), &kernel.announcements)
+}
+
+fn id_of(inputs: &Vec<AbsoluteIndexSet>, announcements: &Vec<Announcement>) -> Digest {
+    Tip5::hash_varlen(&[inputs.encode(), announcements.encode()].concat())
 }
 
 /// The absolute index sets of the inputs of `transaction`.
@@ -770,14 +789,16 @@ mod tests {
 
         let mut driver = Driver::new(state, 10);
         driver.state_mut().forget_blocks();
-        let mut state = driver.into_state();
+        driver.restart();
+        assert_eq!(None, driver.tip());
+        let state = driver.state_mut();
         assert!(state.utxos().is_empty());
         assert_eq!(transactions, state.transactions());
 
         state.apply(&created);
         state.apply(&deciding(2, &transactions[0], Outcome::Confirmed));
         assert_eq!(1, state.utxos().len());
-        assert_eq!(vec![Some(Outcome::Confirmed), None, None], outcomes(&state));
+        assert_eq!(vec![Some(Outcome::Confirmed), None, None], outcomes(state));
     }
 
     /// The state file keeps every submitted transaction as it was, whatever

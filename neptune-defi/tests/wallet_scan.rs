@@ -44,6 +44,7 @@ use neptune_defi::wallet::scan::Scanner;
 use neptune_defi::wallet::signing::MlDsaKey;
 use neptune_defi::wallet::state::load;
 use neptune_defi::wallet::state::save;
+use neptune_defi::wallet::state::transaction_id;
 use neptune_defi::wallet::state::Outcome;
 use neptune_defi::wallet::state::Payment;
 use neptune_defi::wallet::state::WalletState;
@@ -373,7 +374,7 @@ async fn an_18_word_wallet_builds_valid_sends_and_consolidations() {
         driver.state().reserved()
     );
 
-    driver.state_mut().release(&sent.kernel);
+    driver.state_mut().release(transaction_id(&sent.kernel));
     assert_eq!(inputs(&consolidated), driver.state().reserved());
 }
 
@@ -575,7 +576,7 @@ async fn a_submission_that_fails_loses_no_transaction() {
     )
     .await;
     assert!(matches!(unanswered, Err(SubmitError::Unknown(_))));
-    driver.state_mut().release(&kernel);
+    driver.state_mut().release(transaction_id(&kernel));
     assert_eq!(1, driver.state().transactions().len());
 
     // The wallet stops; what it saved before sending has the transaction.
@@ -859,7 +860,7 @@ async fn a_24_word_account_builds_valid_sends_and_consolidations() {
         consolidate(driver.state_mut(), Some(signer), &client, None, NETWORK).await,
         Err(BuildError::NothingToConsolidate)
     ));
-    driver.state_mut().release(&witness.kernel);
+    driver.state_mut().release(transaction_id(&witness.kernel));
     let witness = consolidate(driver.state_mut(), Some(signer), &client, None, NETWORK)
         .await
         .unwrap();
