@@ -1,6 +1,8 @@
 # The defi wallet, `neptune-defi-wallet`
 
-Status: steps 1 to 9 of the implementation plan (§8) are implemented, in
+Status: steps 1 to 9 of the implementation plan (§8) are implemented. Steps 10
+and 11, accounts and the user's approval, are designed and not implemented: the
+daemon has one account, and a contract uses the user's cookie. The code is in
 `neptune-wallet`, `neptune-defi/src/chain.rs` and `neptune-defi/src/wallet/`.
 Last updated: 2026-12-18.
 
@@ -16,10 +18,10 @@ plugin does, builds its own transactions, proves them with a single proof, and
 submits them to `neptune-core` over JSON-RPC.
 
 It reads `neptune-core` through namespaces that a node does not expose to the
-internet: the archival namespace, and the unrestricted limits of
-`--unsafe-rpc` (§3.3, §3.6). So it runs on the same host as `neptune-core`. It holds no user
-interface of its own: graphical wallets talk to it over a JSON-RPC interface
-of the kind through which they talk to `neptune-core` today (§6).
+internet: the archival namespace, and the unrestricted limits of `--unsafe-rpc`
+(§3.3, §3.6). So it runs on the same host as `neptune-core`. It holds no user
+interface of its own: graphical wallets talk to it over a JSON-RPC interface of
+the kind through which they talk to `neptune-core` today (§6).
 
 Its seed is a phrase of 18 or of 24 BIP-39 words, and it is defined by two
 requirements, one for each length.
@@ -119,10 +121,9 @@ as a sequence of base-field elements, and `flag_t` for the flag of key type
   elliptic-curve hybrid and viewing keys.
 
 These are `WalletEntropy`'s formulas. The key types that `neptune-core` does not
-know, the SOFuN order key among them, take flags of their own and the same
-formulas. The seed manager lives in `neptune-defi`; `WalletEntropy` is not
-changed. The scanning and spending code of §3 and §5, which takes keys and not
-entropy, runs on either.
+know take flags of their own. Those of contracts are in §4.5. The seed manager
+lives in `neptune-defi`; `WalletEntropy` is not changed. The scanning and
+spending code of §3 and §5, which takes keys and not entropy, runs on either.
 
 ### 2.1 Eighteen words: `neptune-core`'s seed
 
@@ -142,6 +143,11 @@ others it applies the formulas above to the `SecretKeyMaterial`'s encoding.
 
 Receiving-address key 0 receives `neptune-core`'s composer and guesser
 rewards, which is why §3.1 recovers those rewards for an 18-word phrase only.
+
+**An 18-word phrase has one account, account 0,** which is `neptune-core`'s
+wallet. Further accounts would hold coins that `neptune-core` does not find from
+the same phrase, against what the phrase is for. Accounts (§2.6) are BIP-44's, so
+they take a 24-word phrase.
 
 **An 18-word phrase takes no passphrase,** as in `neptune-core`, so that it
 alone restores everything.
@@ -293,12 +299,7 @@ secret, `0'` for signing keys, `1'` for the viewing node and `2'` for hash-lock
 secrets. A signing key's index follows directly, and a hash-lock secret's
 follows the hash function and the purpose.
 
-The wallet uses account 0 only. The account number stays in the path, and the
-wallet's state is kept per account (§3.5), so that further accounts can be
-added later without changing what exists: they would add discovery, scanning
-account `a + 1` once account `a` has a history, and an account option to the
-client's commands. UTXOs sent meanwhile to another account are announced on
-chain, so a rescan finds them once accounts are added.
+§2.6 says which accounts the wallet has.
 
 The viewing entropy is a `Digest` and not a `SecretKeyMaterial` so that it
 keeps the node's 256 bits: a `SecretKeyMaterial` holds about 192 (§2.5).
@@ -392,6 +393,42 @@ wallet is safer left there, and the wallet needs only the viewing node and the
 signatures from it. And a 24-word phrase carries 256 bits, the usual width for
 128 bits of security against a quantum computer; 192 bits give about 96.
 
+### 2.6 Accounts
+
+A 24-word phrase has several accounts, and an 18-word phrase has account 0 only
+(§2.1). An *account* is a number `a` from 0, with an entropy of its own (§2.2), and
+so with keys, UTXOs and transactions of its own. Every transaction spends the
+UTXOs of one account, and its change goes to the same account. A payment from one
+account to another is an ordinary send, and links the two on chain.
+
+An account *has a history* if a UTXO was found under one of its keys. For a
+24-word phrase the wallet has the accounts from 0 to `n`, where `n` is the larger of
+
+- one more than the highest account that has a history, and
+- the highest account that the user created.
+
+The user may create account `a + 1` only if account `a` has a history. The wallet
+scans all the accounts it has. So restoring a phrase finds every account with a
+history in one pass: account `a + 1` received nothing before account `a` did,
+because it was not created before. The exception is a reorganization that undoes
+account `a`'s first UTXO after account `a + 1` was paid; a rescan from the
+birthday after the restore finds what that missed.
+
+The wallet shows the accounts that the user created and those with a history. An
+account has a *label*, a text that the user gives it.
+
+A restored wallet recovers every account's funds from the phrase and the chain,
+except those notified off-chain (§3.1). What is kept only in the state may be
+lost: labels, the records of transactions sent, and connections with their
+settings (§4.2).
+
+Accounts separate coins, so that a contract reaches only those of the account it
+was connected to (§4). They are not needed for unlinkable addresses, since every
+account has as many as it needs.
+
+A hardware wallet hands out one viewing node per account, so creating an account
+asks for the device.
+
 ## 3. What the wallet tracks
 
 ### 3.1 UTXOs it can spend
@@ -482,8 +519,7 @@ network, which only the user may enter. One daemon at a time uses the directory,
 which a lock on a file in it ensures. The wallet finds `wallet.dat` in
 `neptune-core`'s data directory for the same network
 (`DataDirectory::wallet_directory_path`). UTXOs and indices are kept per
-account and key type, an 18-word phrase having one account, so that adding
-accounts (§2.2) needs no migration.
+account and key type.
 
 An 18-word phrase is read from `wallet.dat` at every start (§2.1). A 24-word
 phrase is not stored. For a phrase typed in, the wallet stores instead the
@@ -520,15 +556,18 @@ The phrase, the passphrase, the BIP-39 seed, every BIP-32 node, the stored
 one included, the signing keys and the viewing entropy are zeroized when
 dropped, as `WalletEntropy`'s secret is.
 
-Each account's state is kept in a *state file*, readable only by the user. The
-file's name ends in a hash of the account's entropy, under a flag that no key
-type has, so an account never reads another one's state, such as after
-`wallet.dat` was replaced, and the name cannot be linked to a UTXO. The file
-shows the account's balance and which transactions spend its UTXOs, and for
+The state of all accounts is kept in one *state file*, readable only by the user,
+since one driver follows the chain for all of them and rolls them back together.
+The file's name ends in a hash of account 0's entropy, under a flag that no key
+type has, so a phrase never reads another one's state, such as after `wallet.dat`
+was replaced, and the name cannot be linked to a UTXO. The file holds, per
+account, its label, UTXOs, transactions and indices, and the contracts connected
+to it (§4.2) with the hashes of their tokens. It shows the balances and which
+transactions spend the UTXOs, and for
 an 18-word phrase it holds the receiver preimages that unlock guesser-fee
 UTXOs, so it is encrypted whenever the key file is. It is, byte for byte:
 
-- a version byte, 1;
+- a version byte, 2; version 1 held one account, and is read as account 0;
 - a flag byte, 0 for plaintext and 1 for encrypted;
 - if encrypted, a random 12-byte nonce;
 - the state as JSON, or its AES-256-GCM ciphertext and 16-byte tag, with the
@@ -577,45 +616,193 @@ first.
 Every smart contract is a process of its own, as `neptune-sofun` is, that plugs
 into the defi wallet over its JSON-RPC interface (§6), and may also follow the
 chain as a plugin of `neptune-defi`. `neptune-sofun` is the first: it holds
-vaults (§4.1) and SOFuN's orders. The token contracts of third parties plug in
+vaults (§4.7) and SOFuN's orders. The token contracts of third parties plug in
 the same way. The wallet holds their coins and keys and proves and submits their
 transactions; the contract knows what its coins mean, and what its transactions
 must contain. Placing a SOFuN order, for instance, deposits NPT for the vNPT the
-order offers, and the order's key is a key type of its own, which the seed
-manager derives (§2). Without a defi wallet there are no SOFuN trades.
+order offers, and the order's secrets are the contract's own (§4.5). Without a
+defi wallet there are no SOFuN trades.
 
-A contract registers its name and its type scripts. It can then ask for the
-wallet's UTXOs that carry their coins, and for transactions made of the inputs
-and outputs it names, to which the wallet adds NPT inputs, NPT change and the fee,
-and which it proves and submits. §6 lists the methods.
+### 4.1 Two kinds of caller
+
+The *user's client*, such as a graphical wallet, sends the wallet's cookie and
+calls the methods of the namespace `defi`. A *contract* sends a token of its own
+and calls the methods of the namespace `contract`. Neither credential opens the
+other namespace. §6 lists the methods.
+
+### 4.2 Connections
+
+A *connection* is a triple of a contract's name, an account, and a random 32-byte
+token. A token names one connection, so every request that carries it concerns
+that contract in that account, and no other.
+
+Only the user's client makes a connection, with `defi_connect`. The wallet writes
+the token to the file `contracts/<account>-<name>` in its directory, readable only
+by the user, and returns the path. A contract reads that file; if there is none,
+it tells the user the command that connects it. A contract therefore never asks to
+be connected, and nothing but the user's client can open one. `defi_disconnect`
+ends a connection, deletes the file, and drops the connection's transactions that
+were not submitted. Connections outlive a restart.
+
+The name is the one the contract's documentation gives, of lowercase letters,
+digits and hyphens. Keys are derived from it (§4.5), so a contract connected under
+another name would not find its own orders after a restore. `contract_register`
+therefore states the contract's name, and the wallet refuses it under a
+connection of another name. Connections are not derived from the phrase; after a
+restore the user connects the contracts again, and the keys are the same.
+
+With `contract_register` a contract also names its type scripts. Within an account
+a type script belongs to the one contract that registered it first, until that one
+is disconnected.
+
+### 4.3 A contract's transaction
 
 Every transaction with a contract's coins is asked for by that contract, sends
-included, so the wallet never asks a contract for a witness. Instead a
-transaction takes two requests. The first fixes the kernel and the salted UTXOs,
-reserves the inputs, and returns them. The contract computes the witnesses of
-its type scripts from these, and the second request hands them in. The wallet
-validates the transaction before it queues it. So a contract needs no server,
-and its coins cannot be spent while it is not running.
+included, so the wallet never asks a contract for a witness. A contract's
+transaction goes through four steps.
 
-A contract may run a JSON-RPC server on 127.0.0.1, and register its port and a
-bearer token for it. The wallet then asks it to describe its coins, as in
-"12.5 vNPT", for the balance and the history. Without a server, or if the server
-does not answer within two seconds, the wallet shows the coins' states.
+1. **Draft.** The contract names inputs and outputs in `contract_transact`. The
+   wallet adds NPT inputs from the connection's account, NPT change and the fee,
+   reserves the inputs, and returns the kernel and the salted UTXOs.
+2. **Witnesses.** The contract computes the witnesses of its type scripts from
+   these and hands them in with `contract_prove`. The wallet validates the
+   transaction.
+3. **Approval.** The user's client shows the transaction, and the user approves or
+   rejects it, unless the user always allows this connection (§4.4).
+4. **Proof.** The wallet proves and submits it, as it does a send.
 
-The wallet refuses a contract's transaction that has a coin of a type script
-that the contract did not register, since the wallet could not tell whether the
-coin is lost. It does not check that the contract's own coins are kept: that is
-for their type script and the contract. The registration is kept in memory, so a
-contract registers again after the wallet restarts.
+A contract's transaction that is not approved within 30 minutes of its draft is
+dropped, and its inputs are available again. So a contract that stops halfway
+holds no coins for long. The limit also leaves at least 85 of the 115 minutes
+after which a node no longer admits the transaction (§5.1) for proving it.
 
-A contract holds the wallet's cookie, so it can do all that the wallet's client
-can, and is trusted as much. It learns the inputs and outputs of its
-transactions, and no key.
+The wallet refuses a contract's transaction that has a coin of a type script that
+the contract did not register in this account, since it could not tell whether the
+coin is lost. It does not check that the contract's own coins are kept; the
+approval shows those that leave.
 
-Keys of a contract's own key type, which SOFuN's orders need, come with SOFuN
-(§8). vNPT needs none: it is paid to the wallet's own addresses.
+A contract needs no server, and its coins cannot be spent while it is not running.
+It may run a JSON-RPC server on 127.0.0.1, and register its port and a bearer
+token for it. The wallet then asks it to describe its coins, as in "12.5 vNPT".
+Without a server, or if the server does not answer within two seconds, the wallet
+shows the coins' states.
 
-### 4.1 Vaults, in `neptune-sofun`
+### 4.4 Approval
+
+**No transaction of a contract is proven unless the user approved it, or always
+allows the connection it came from.**
+A transaction that the user's client asks for itself, with `defi_send` or
+`defi_consolidate`, needs no second approval, but takes the passphrase as an
+approval does.
+
+The wallet computes what the user is shown from the transaction, not from what the
+contract says about it:
+
+- the contract and the account;
+- the fee;
+- the *net NPT*, the NPT of the account's inputs less that of the outputs that
+  return to the account, so that it includes the fee; it is negative if the
+  account gains, as in a withdrawal;
+- for each other type script, the account's coins that are spent and those that
+  return;
+- every output that does not return to the account: its coins and, if the wallet
+  made it from an address, the address;
+- the inputs that are not the account's.
+
+An output *returns to the account* if and only if its lock script and its receiver
+digest are those of a key of the account, and the wallet made its notification. An
+output whose notification the contract would have to make does not count, since the
+account might never find it.
+
+Two further texts come from the contract, and are shown as its claims: the
+descriptions of its coins, and a note in which it says what the transaction is
+for.
+
+**An approval names the kernel's MAST hash,** besides the transaction's id. The id
+commits to the inputs and the announcements but not to the outputs, so without the
+hash a contract could cancel a transaction that the user is reading and draft
+another one with the same id. The MAST hash commits to the whole kernel, and the
+kernel to every output. The wallet refuses an approval whose hash is not that of
+the waiting transaction.
+
+**Approving takes the passphrase** under which the key file is encrypted (§3.5),
+and so do `defi_send` and `defi_consolidate`, so that the cookie alone spends nothing.
+The wallet checks it by decrypting the key file, and keeps no copy. If the key
+file is not encrypted, or the phrase is neptune-core's 18-word phrase, there is no
+passphrase to ask for. Rejecting takes none.
+
+**Always allowing** is a setting of a connection, and so of one contract in one
+account. It is off when the connection is made. Only the user's client can change
+it, with `defi_alwaysAllow`, and no method of the namespace `contract` reads or
+changes it. Turning it on takes the passphrase, as an approval does, and turning it
+off does not. While it is on, a transaction of the connection is proven as soon as
+its witnesses are valid, and the history shows it as any other. It has no limit on
+the amount: the contract can spend all the NPT of its account. Turning it on
+approves none of the transactions that already wait. It is kept in the state, so
+it outlives a restart, and is off after a restore.
+
+### 4.5 Secrets
+
+A contract gets no key that the wallet's UTXOs are locked under, no entropy and no
+phrase. It gets secrets of its own, from the entropy `e` of the connection's
+account and the connection's name `P`. `enc(P)` is the encoding of §2.2, the length
+of `P` followed by its bytes in groups of three, as base-field elements.
+
+- The *contract key* at index `i` is the `Digest`
+  `H(e ‖ flag_contract ‖ enc(P) ‖ i)`, where `flag_contract` is one flag for all
+  contracts, which no key type has. A contract derives from it what is its own,
+  such as the randomness of an order and the receiver preimage of its reward.
+- The *hash-lock secret* at index `j` for a hash function with code `h` is 32
+  bytes. For a 24-word phrase it is that of §2.2. For an 18-word phrase it is the
+  first 32 bytes of `H(e ‖ flag_hash_lock ‖ h ‖ enc(P) ‖ j)`, its elements as
+  little-endian `u64`s.
+
+The encoding is injective and `H` is one-way and collision resistant, so a
+contract's secrets reveal nothing about those of another contract, of another
+account, or about the wallet's keys. The contract key authorizes nothing in the
+wallet. A hash-lock secret opens what the contract locked under it. A contract asks
+for the image of the secret to make the lock, and for the secret itself only to
+open it; a hardware wallet reveals the secret then.
+
+For an 18-word phrase too, a hash-lock secret does not follow from the contract
+key, so a contract that leaks an order's key does not leak the power to cancel the
+order. `sofun-design.md` still derives it from the order key, and changes with
+step 14.
+
+The contract keeps count of its indices. After a restore it derives its secrets in
+order and looks for them on the chain, up to a lookahead past the last one found.
+
+### 4.6 What this protects against
+
+A contract that keeps to the interface can neither spend without the user's
+approval, unless the user always allows it, nor see another account. It learns its own coins, its account's receiving
+address, and the inputs and outputs of its own transactions, which include the
+amounts of the NPT inputs that the wallet adds.
+
+These limits bind a program only if it cannot get around the interface, and one
+that runs as the same user of the operating system can, in two ways.
+
+- It can read the user's files, the wallet's cookie and an 18-word phrase's
+  `wallet.dat` among them. An encrypted key file resists this. The cookie does
+  not, but its reader can neither approve nor send without the passphrase, if
+  there is one.
+- It can call `neptune-core`'s JSON-RPC, which asks for no credential, and in which
+  `neptune-defi` turns on `personal_send`. That spends the coins of account 0 of an
+  18-word phrase. The server does not check a request's origin or content type
+  either, so a web page that the user visits can send such a request too, though
+  it cannot read the answer, unless the browser keeps pages from reaching
+  127.0.0.1.
+
+So a contract that the user does not trust runs as another user of the operating
+system, or in a container, with access to its token file, to the wallet's port and,
+if it follows the chain, to `neptune-defi`. The second way is open even then, and to
+anything that can reach the port. `neptune-core`'s JSON-RPC stays as it is, so
+approval protects the coins of a 24-word phrase, which `neptune-core` cannot spend,
+and not those of an 18-word phrase from a program that calls `neptune-core`
+directly. Third-party contracts belong with a 24-word phrase, in an account that
+holds no more than they need.
+
+### 4.7 Vaults, in `neptune-sofun`
 
 Vaults are more general than SOFuN, but SOFuN is for now their only user, so
 `neptune-sofun` holds them. It holds the vault type scripts,
@@ -653,7 +840,7 @@ The wallet builds a primitive witness with
 a placeholder stands for the witness of each of the contract's type scripts until
 the contract hands it in (§4). Lock scripts are the standard ones of each key
 type. Inputs are chosen among the tracked UTXOs, besides those a contract names,
-such as the vault of a withdrawal (§4.1). The wallet validates the primitive
+such as the vault of a withdrawal (§4.7). The wallet validates the primitive
 witness before proving it.
 
 The fee is the `--fee` given to the command or, by default,
@@ -817,44 +1004,64 @@ A transaction retires before the mempool's age limit of 10 hours.
 - Send NPT to any address.
 - Send the coins of a registered type script, such as vNPT, to any address.
 - Build, prove and submit a contract's transaction, such as a deposit into a
-  vault or a withdrawal from one (§4.1).
+  vault or a withdrawal from one (§4.7).
 - Consolidate small UTXOs into one (§5.1).
 
 ## 6. Interface
 
 The wallet daemon serves a JSON-RPC interface built like `neptune-core`'s, with
 `neptune-rpc`'s transport and its convention of namespaced methods, on a port of
-its configuration on 127.0.0.1, authenticated by a cookie in the wallet's
-directory that only the user can read, as plugins authenticate to
-`neptune-defi`. Graphical wallets are its clients, as they are `neptune-core`'s
-today; `neptune-defi-wallet-cli` is one more.
+its configuration on 127.0.0.1. The user's client authenticates with a cookie in
+the wallet's directory that only the user can read, as plugins authenticate to
+`neptune-defi`, and a contract with its token (§4.2). Graphical wallets are its
+clients, as they are `neptune-core`'s today; `neptune-defi-wallet-cli` is one
+more.
 
-The methods are in the namespace `defi`. An amount is a string that counts nau, as in `neptune-core`'s interface.
+An amount is a string that counts nau, as in `neptune-core`'s interface. Where a
+method takes an account, 0 is the default. The user's client calls these:
 
 | Method | Takes | Returns |
 |---|---|---|
 | `defi_status` | | the network, the block applied last, the node's height, and whether the wallet has caught up |
-| `defi_balance` | | the NPT that is available, that is time-locked, that unconfirmed transactions hold, and that shares a UTXO with other coins; and the other coins by type script (§3.4) |
-| `defi_receive` | | an address to receive a payment |
-| `defi_send` | payments, each an address and an amount, and optionally a fee | the transaction's id, its fee and when it retires |
-| `defi_consolidate` | optionally a fee | as `defi_send` |
+| `defi_accounts` | | the accounts, each with its label and its available NPT |
+| `defi_createAccount` | a label | the account's number |
+| `defi_labelAccount` | an account and a label | |
+| `defi_balance` | an account | the NPT that is available, that is time-locked, that unconfirmed transactions hold, and that shares a UTXO with other coins; and the other coins by type script (§3.4) |
+| `defi_receive` | an account | an address to receive a payment |
+| `defi_send` | an account; payments, each an address and an amount; optionally a fee; the passphrase | the transaction's id, its fee and when it retires |
+| `defi_consolidate` | an account; optionally a fee; the passphrase | as `defi_send` |
 | `defi_cancel` | an id | |
-| `defi_history` | optionally a page, of 100 entries of each list | the UTXOs received, and the transactions, each with its state |
+| `defi_history` | an account; optionally a page, of 100 entries of each list | the UTXOs received, and the transactions, each with its state |
 | `defi_rescan` | | |
+| `defi_connect` | a contract's name and an account | the path of the token file |
+| `defi_disconnect` | a contract's name and an account | |
+| `defi_alwaysAllow` | a contract's name, an account, whether to allow, and to turn it on the passphrase | |
+| `defi_connections` | | the connections, each with its type scripts and whether it is always allowed |
+| `defi_pending` | | the transactions that wait for approval, each as §4.4 describes, with its MAST hash |
+| `defi_approve` | an id, a MAST hash and the passphrase | as `defi_send` |
 
-Contracts (§4) use these too:
+A contract calls these, for its connection's account:
 
 | Method | Takes | Returns |
 |---|---|---|
-| `defi_register` | a name, type scripts, and optionally the port and token of the contract's server | |
-| `defi_utxos` | the contract's name | the wallet's UTXOs that the contract can spend now, each with an id and its coins |
-| `defi_transact` | the contract's name; the ids of inputs; inputs that are not the wallet's, with what unlocks them; outputs; announcements; optionally a fee | an id, the kernel, and the salted inputs and outputs |
-| `defi_prove` | the id, and the witnesses of the contract's type scripts | as `defi_send` |
+| `contract_register` | its name, its type scripts, and optionally the port and token of its server | the account and the network |
+| `contract_address` | | an address of the account |
+| `contract_utxos` | | the account's UTXOs that the contract can spend now, each with an id and its coins |
+| `contract_transact` | the ids of inputs; inputs that are not the account's, with what unlocks them; outputs; announcements; optionally a fee and a note | an id, the kernel, and the salted inputs and outputs |
+| `contract_prove` | the id, and the witnesses of its type scripts | |
+| `contract_transaction` | the id of one of its transactions | its state |
+| `contract_cancel` | the id of one of its transactions | |
+| `contract_key` | an index | the contract key (§4.5) |
+| `contract_hashLock` | a hash function's code and an index | the image of the hash-lock secret |
+| `contract_hashLockSecret` | a hash function's code and an index | the hash-lock secret |
 
-An output goes to an address, goes back to the wallet, or is a UTXO that the
-contract gives in full. A contract's server answers one method,
-`contract_describe`, which takes a list of coins, grouped by type script, and
-returns a text for each group.
+An output goes to an address, goes back to the account, or is a UTXO that the
+contract gives in full. A contract's server answers one method, `describe`, which
+takes a list of coins, grouped by type script, and returns a text for each group.
+
+The user rejects a contract's transaction with `defi_cancel`. The command-line
+client shows a waiting transaction in full and asks for the passphrase to approve
+it.
 
 `defi_send` and `defi_consolidate` build the transaction, which reserves its
 inputs, and return before it is proven, since proving takes minutes. They are
@@ -863,9 +1070,9 @@ may be spent. The wallet proves one transaction at a time, because one proof can
 take 50 GiB, and the others wait in a queue. A transaction's id is the hash of
 its inputs' absolute index sets and its announcements, which updating, merging
 and chaining keep (§5.1). Its state is drafted, while it waits for its
-contract's witnesses, queued, proving, submitted, confirmed, conflicted, retired,
-or failed with a reason. `defi_cancel` drops one that is drafted, queued or being
-proven, and is refused once it was submitted. A restart drops those not
+contract's witnesses, waiting for approval, queued, proving, submitted,
+confirmed, conflicted, retired, or failed with a reason. `defi_cancel` drops one
+that was not submitted, and is refused after that. A restart drops those not
 submitted, and forgets those that failed.
 
 `defi_receive` gives the receiving address at the first index at which no UTXO
@@ -880,7 +1087,7 @@ Importing UTXOs notified off-chain (§3.1) is left for later. Until then the
 balance for an 18-word phrase may be lower than `neptune-core`'s.
 
 Depositing into a vault and withdrawing from one are `neptune-sofun`'s
-operations (§4.1), not the wallet's; how a graphical wallet reaches a contract's
+operations (§4.7), not the wallet's; how a graphical wallet reaches a contract's
 operations is open (§9). The daemon itself takes `--guesser-fraction`, the
 fraction of a composed block's reward that the user's composer gave the guesser,
 for recovering composer rewards (§3.1).
@@ -890,8 +1097,8 @@ hands out no seed. A wallet with a 24-word phrase is created either by pairing
 with a hardware wallet, which hands it the viewing node and signs for it, or by
 typing the phrase and its passphrase into the terminal, at
 `neptune-defi-wallet --import-phrase`, after which the passphrase is typed at
-every start (§2.2). The daemon holds account 0 of the phrase that was typed in,
-if there is one, and otherwise the coins of `neptune-core`'s phrase.
+every start (§2.2). The daemon holds the accounts of the phrase that was typed in,
+if there is one, and otherwise those of `neptune-core`'s phrase.
 
 ## 7. Plugins asking each other, and SOFuN
 
@@ -1009,13 +1216,37 @@ Each phase ends with its tests passing and is committed separately.
    chain again; the files of a phrase with a passphrase open only with it; a
    second daemon on the same directory is refused.
 9. **Plugging in.** The methods of §4, without a contract's key type,
-   which comes with step 12. Tests, with a test contract on RegTest that uses
+   which comes with step 14. Steps 10 and 11 change the methods' names and who
+   may call them. Tests, with a test contract on RegTest that uses
    vNPT: a deposit, a send and a withdrawal from a vault are confirmed; the
    contract works without a server, and the wallet shows its descriptions once it
    has one; coins and type scripts that are not the contract's, malformed NPT,
    a spent or unknown input, and a transaction that the type script rejects are
    refused and reserve nothing.
-10. **Vaults in `neptune-sofun`** (§4.1). Vault tracking, catching up with
+10. **Accounts.** Those of §2.6, one driver over all accounts, the state
+   file's version 2, and the account parameter of the methods and the client.
+   Tests: an 18-word phrase has account 0 only, and creating another is refused;
+   the accounts of a 24-word phrase have distinct keys; one pass over the chain after a
+   restore finds the same accounts, UTXOs and indices as following it did; an
+   account is created only after the one before it has a history; a send spends
+   one account's UTXOs and returns its change there; a
+   reorganization rolls all accounts back; a state file of version 1 is read as
+   account 0.
+11. **Connections and approval.** The two namespaces, tokens, `defi_connect` and
+   what follows from it, the summary of §4.4, approval and the time limit. Tests:
+   each credential is refused in the other's namespace; a disconnected token is
+   refused and its waiting transactions are dropped; a contract sees and spends
+   nothing of another account or another contract; nothing is proven before
+   approval; an approval without the passphrase or with a wrong one is refused,
+   and so are a send, a consolidation and turning on always allowing; a connection that is always allowed
+   needs no approval, the same contract in another account does, and so does
+   the first one once the setting is off again; the contract's token cannot
+   change the setting; an approval with another MAST hash is refused, such as after the
+   contract drafted another transaction under the same id; the summary of a
+   deposit, a send, a withdrawal, and an output that only looks like change is
+   right; a transaction not approved in time is dropped and its inputs are
+   available again; connections outlive a restart.
+12. **Vaults in `neptune-sofun`** (§4.7). Vault tracking, catching up with
    `Driver::catch_up`, the random choice of vault, deposits,
    withdrawals and vNPT sends. Tests: every kind validates as a primitive
    witness; a partial withdrawal outputs a vault with the rest; a withdrawal
@@ -1023,15 +1254,18 @@ Each phase ends with its tests passing and is committed separately.
    catching up finds exactly the vaults that following the chain finds; on
    RegTest with `--tx-proof-upgrading`, a deposit and a withdrawal are
    confirmed.
-11. **Requests between plugins.** The handshake's list of requests a plugin
+13. **Requests between plugins.** The handshake's list of requests a plugin
     answers, and `neptune-defi` relaying a request and its response. Tests: a
     request reaches the plugin that answers it and the response returns; a
     request to a name no plugin answers is refused; a plugin that disconnects
     mid-request yields an error, not a hang.
-12. **SOFuN.** `neptune-sofun` asks the wallet for its address, and the SOFuN
+14. **SOFuN.** `neptune-sofun` asks the wallet for its address, and the SOFuN
     proposer plugs into the wallet (§4), which takes the proposer side of
-    `sofun-design.md` (its progress phase 3).
-13. **Coin type.** Freeze `C` at the coin type the SLIP-44 registry assigns.
+    `sofun-design.md` (its progress phase 3), and the secrets of §4.5. Tests: the
+    secrets of distinct contracts, accounts, hash functions and indices are
+    distinct, and equal fixed vectors; a contract gets those of its own connection
+    only.
+15. **Coin type.** Freeze `C` at the coin type the SLIP-44 registry assigns.
 
 ## 9. Open questions
 
