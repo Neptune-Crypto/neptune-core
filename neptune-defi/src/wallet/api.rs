@@ -3,10 +3,14 @@
 //!
 //! The interface follows `neptune-core`'s: a method is called by a `POST` of a
 //! JSON-RPC request to `/`, its parameters are an array or an object, and an
-//! amount is a string that counts nau. Every request carries the wallet's
-//! cookie, in hex, as its bearer token. Where a method takes an account, account 0
-//! is the default.
+//! amount is a string that counts nau. Every request carries a bearer token. With
+//! the wallet's cookie, in hex, the user's client calls the methods `defi_*`. With
+//! the token of its connection, in hex, a contract calls the methods `contract_*`,
+//! which concern the connection's account. Where a method takes an account,
+//! account 0 is the default.
 
+use std::fmt;
+use std::path::Path;
 use std::path::PathBuf;
 
 use neptune_primitives::data_directory::DataDirectory;
@@ -19,6 +23,7 @@ use neptune_rpc_api::model::wallet::transaction::RpcUtxo;
 use serde::Deserialize;
 use serde::Serialize;
 use tasm_lib::prelude::Digest;
+use zeroize::Zeroize;
 
 use crate::chain::BlockId;
 
@@ -41,6 +46,33 @@ pub fn cookie_path(data_directory: &DataDirectory) -> PathBuf {
     wallet_directory(data_directory).join(".cookie")
 }
 
+/// The file that holds the token of the contract `contract` connected to the
+/// account `account`, as 32 bytes, in the wallet's directory `directory`. Only
+/// the user can read it.
+pub fn token_path(directory: &Path, contract: &str, account: u32) -> PathBuf {
+    directory
+        .join("contracts")
+        .join(format!("{account}-{contract}"))
+}
+
+/// The passphrase that the key file is encrypted under.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Passphrase(pub String);
+
+impl fmt::Debug for Passphrase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Passphrase(..)")
+    }
+}
+
+// ponytail: the request's text and its parsed JSON are not wiped from memory.
+impl Drop for Passphrase {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 /// The result of `defi_status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +88,10 @@ pub struct Status {
     /// Whether the wallet has caught up with the node. While it has not, the
     /// balance is not up to date and the wallet builds no transaction.
     pub is_synced: bool,
+
+    /// Whether sending, approving and always allowing take the passphrase.
+    /// They do if and only if the key file is encrypted.
+    pub needs_passphrase: bool,
 }
 
 /// One entry of the result of `defi_accounts`, the accounts that have a history
@@ -171,10 +207,13 @@ pub struct SendRequest {
     /// The account that pays, and receives the change.
     #[serde(default)]
     pub account: u32,
+
+    #[serde(default)]
+    pub passphrase: Option<Passphrase>,
 }
 
 /// The parameters of `defi_consolidate`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConsolidateRequest {
     /// The fee, or none for the default one.
@@ -183,10 +222,13 @@ pub struct ConsolidateRequest {
 
     #[serde(default)]
     pub account: u32,
+
+    #[serde(default)]
+    pub passphrase: Option<Passphrase>,
 }
 
-/// The result of `defi_send` and of `defi_consolidate`: a transaction that the
-/// wallet built, and will prove and submit.
+/// The result of `defi_send`, of `defi_consolidate` and of `defi_approve`: a
+/// transaction that the wallet built, and will prove and submit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Sent {
@@ -198,10 +240,12 @@ pub struct Sent {
     pub retirement: Option<Timestamp>,
 }
 
-/// The parameters of `defi_cancel`.
+/// The parameters of `defi_cancel` and of `contract_cancel`, and of
+/// `contract_transaction`, whose result is a [`TransactionStatus`]. A contract
+/// names one of its own transactions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CancelRequest {
+pub struct IdRequest {
     pub id: Digest,
 }
 
@@ -284,6 +328,9 @@ pub enum TransactionStatus {
     /// It waits for the witnesses of its contract's type scripts.
     Drafted,
 
+    /// It waits for the user to approve it.
+    WaitingForApproval,
+
     /// It waits until the transactions before it are proven.
     Queued,
 
@@ -307,15 +354,141 @@ pub enum TransactionStatus {
     Failed { reason: String },
 }
 
-/// The parameters of `defi_register`, with which a contract plugs into the
-/// wallet, and which replaces what the contract registered before.
+/// The parameters of `defi_connect` and of `defi_disconnect`.
 ///
-/// The wallet forgets it when it stops, so a contract registers again whenever
-/// the wallet says that the contract is not registered.
+/// Disconnecting deletes the contract's token, and drops those of its
+/// transactions that were not submitted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConnectionRequest {
+    /// The contract's name, as its documentation gives it, of lowercase letters,
+    /// digits and hyphens.
+    pub contract: String,
+
+    /// The account that the contract may use.
+    #[serde(default)]
+    pub account: u32,
+}
+
+/// The result of `defi_connect`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Connected {
+    /// The file that holds the contract's token, as [`token_path`] gives it.
+    pub token_file: PathBuf,
+}
+
+/// The parameters of `defi_alwaysAllow`, which says whether the wallet proves a
+/// contract's transactions without the user's approval. Transactions that wait
+/// for approval already go on waiting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AlwaysAllowRequest {
+    pub contract: String,
+    pub account: u32,
+    pub allow: bool,
+
+    /// Needed only to allow.
+    #[serde(default)]
+    pub passphrase: Option<Passphrase>,
+}
+
+/// One entry of the result of `defi_connections`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectedContract {
+    pub contract: String,
+    pub account: u32,
+    pub type_scripts: Vec<Digest>,
+    pub always_allowed: bool,
+}
+
+/// One entry of the result of `defi_pending`, the contracts' transactions that
+/// wait for the user's approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pending {
+    pub id: Digest,
+
+    /// The MAST hash of the transaction's kernel, which an approval names.
+    pub mast_hash: Digest,
+    pub contract: String,
+    pub account: u32,
+
+    /// When the wallet drops the transaction.
+    pub expires: Timestamp,
+
+    /// What the transaction does, which the wallet computed.
+    pub summary: Summary,
+
+    /// What the contract says the transaction is for. The wallet cannot check
+    /// it.
+    pub note: Option<String>,
+}
+
+/// What a transaction does to an account. The descriptions of coins in it are in
+/// the words of the contract that registered their type scripts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Summary {
+    /// By how much the transaction lowers the NPT that the account can spend,
+    /// the fee included. It is negative if the account gains.
+    pub net_npt: RpcNativeCurrencyAmount,
+    pub fee: RpcNativeCurrencyAmount,
+
+    /// The account's coins besides NPT that are spent, and those that return.
+    pub spent: Vec<OtherCoins>,
+    pub returned: Vec<OtherCoins>,
+
+    pub outputs: Vec<SummaryOutput>,
+
+    /// The inputs that are not the account's.
+    pub foreign_inputs: Vec<ForeignSpent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SummaryOutput {
+    pub amount: RpcNativeCurrencyAmount,
+    pub other_coins: Vec<OtherCoins>,
+
+    /// The address the output pays, if the wallet made it from one.
+    pub address: Option<String>,
+    pub release_date: Option<Timestamp>,
+
+    /// Whether the account will find the output.
+    pub returns: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForeignSpent {
+    pub amount: RpcNativeCurrencyAmount,
+    pub other_coins: Vec<OtherCoins>,
+}
+
+/// The parameters of `defi_approve`, whose result is a [`Sent`]. The user rejects
+/// a transaction with `defi_cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApproveRequest {
+    pub id: Digest,
+
+    /// The MAST hash of the transaction the user saw. Two transactions with the
+    /// same id can differ in their outputs, but not if they have the same MAST
+    /// hash.
+    pub mast_hash: Digest,
+
+    #[serde(default)]
+    pub passphrase: Option<Passphrase>,
+}
+
+/// The parameters of `contract_register`, which replaces what the contract
+/// registered before under its connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RegisterRequest {
-    /// The contract's name, which the history shows.
+    /// The contract's name, which must be the one it was connected under.
     pub contract: String,
 
     /// The type scripts whose coins are the contract's.
@@ -324,6 +497,14 @@ pub struct RegisterRequest {
     /// Where the contract answers requests, if it does.
     #[serde(default)]
     pub server: Option<ContractServer>,
+}
+
+/// The result of `contract_register`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Registered {
+    pub account: u32,
+    pub network: Network,
 }
 
 /// A JSON-RPC server of a contract's, on 127.0.0.1. It answers
@@ -338,14 +519,7 @@ pub struct ContractServer {
     pub token: String,
 }
 
-/// The parameters of `defi_utxos`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct UtxosRequest {
-    pub contract: String,
-}
-
-/// One entry of the result of `defi_utxos`, the UTXOs that the contract can
+/// One entry of the result of `contract_utxos`, the UTXOs that the contract can
 /// spend now: those that carry coins of type scripts that it registered, and of
 /// no other contract's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -357,14 +531,12 @@ pub struct ContractUtxo {
     pub coins: Vec<RpcCoin>,
 }
 
-/// The parameters of `defi_transact`: a transaction to which the wallet adds
+/// The parameters of `contract_transact`: a transaction to which the wallet adds
 /// NPT inputs, if it needs any, and the rest of the NPT as an output to itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TransactRequest {
-    pub contract: String,
-
-    /// The wallet's UTXOs to spend, by the ids that `defi_utxos` gives.
+    /// The wallet's UTXOs to spend, by the ids that `contract_utxos` gives.
     #[serde(default)]
     pub inputs: Vec<Digest>,
 
@@ -383,6 +555,10 @@ pub struct TransactRequest {
     /// The fee, or none for the default one.
     #[serde(default)]
     pub fee: Option<RpcNativeCurrencyAmount>,
+
+    /// What the transaction is for, shown to the user as the contract's claim.
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 /// A UTXO that is not the wallet's, and what spending it takes.
@@ -424,10 +600,10 @@ pub enum Output {
     },
 }
 
-/// The result of `defi_transact`: a transaction whose inputs are reserved, and
+/// The result of `contract_transact`: a transaction whose inputs are reserved, and
 /// which lacks the witnesses of the contract's type scripts. The contract
-/// computes them from the fields below and sends them with `defi_prove`, or
-/// gives the transaction up with `defi_cancel`.
+/// computes them from the fields below and sends them with `contract_prove`, or
+/// gives the transaction up with `contract_cancel`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Drafted {
@@ -441,7 +617,8 @@ pub struct Drafted {
     pub salted_outputs: RpcBFieldElements,
 }
 
-/// The parameters of `defi_prove`, whose result is a [`Sent`].
+/// The parameters of `contract_prove`. The transaction then waits for the user's
+/// approval, unless the user always allows the contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProveRequest {

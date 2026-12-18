@@ -18,6 +18,7 @@ use neptune_consensus::transaction::lock_script::LockScriptAndWitness;
 use neptune_consensus::transaction::primitive_witness::SaltedUtxos;
 use neptune_consensus::transaction::transaction_kernel::TransactionKernel;
 use neptune_consensus::transaction::utxo::Coin;
+use neptune_consensus::transaction::utxo::Utxo;
 use neptune_consensus::type_scripts::native_currency::NativeCurrency;
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
 use neptune_defi::chain::BlockId;
@@ -25,6 +26,7 @@ use neptune_defi::chain::ObservedBlock;
 use neptune_defi::cookie;
 use neptune_defi::driver::Driver;
 use neptune_defi::plugin;
+use neptune_defi::plugin::cookie_hex;
 use neptune_defi::plugin::Kind;
 use neptune_defi::plugin::Notification;
 use neptune_defi::plugin::ToPlugin;
@@ -33,24 +35,32 @@ use neptune_defi::vault::vault_lock_script;
 use neptune_defi::vault::Vault;
 use neptune_defi::vault::VaultAnnouncement;
 use neptune_defi::vault::VaultState;
+use neptune_defi::wallet::address::LockScriptHashAddress;
 use neptune_defi::wallet::api;
 use neptune_defi::wallet::api::TransactionStatus;
 use neptune_defi::wallet::daemon::Job;
 use neptune_defi::wallet::daemon::Settings;
 use neptune_defi::wallet::daemon::Wallet;
+use neptune_defi::wallet::daemon::APPROVAL_LIMIT;
+use neptune_defi::wallet::keys::write_key_file;
 use neptune_defi::wallet::keys::CoinTypeNode;
 use neptune_defi::wallet::keys::Phrase;
 use neptune_defi::wallet::keys::SeedManager;
+use neptune_defi::wallet::keys::StoredNode;
 use neptune_defi::wallet::scan::Scanner;
+use neptune_defi::wallet::state::load;
 use neptune_defi::wallet::state::Accounts;
 use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::data_directory::DataDirectory;
+use neptune_primitives::mast_hash::MastHash;
+use neptune_primitives::timestamp::Timestamp;
 use neptune_rpc_api::api::client::transport::Transport;
 use neptune_rpc_api::model::common::RpcBFieldElements;
 use neptune_rpc_api::model::json::JsonError;
 use neptune_rpc_api::model::wallet::transaction::RpcCoin;
 use neptune_rpc_client::http::HttpClient;
 use neptune_wallet::address::generation_address::GenerationSpendingKey;
+use num_traits::CheckedSub;
 use serde_json::json;
 use serde_json::Value;
 use tasm_lib::prelude::Digest;
@@ -292,6 +302,20 @@ impl<'a> Programs<'a> {
         result(output)
     }
 
+    /// Run the client, type `input`, and return whether it succeeded and what it
+    /// said.
+    async fn cli_typing(&self, args: &[&str], input: &str) -> (bool, String) {
+        let mut child = self
+            .command(env!("CARGO_BIN_EXE_neptune-defi-wallet-cli"))
+            .args(args)
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.as_bytes()).await.unwrap();
+        drop(stdin);
+        result(child.wait_with_output().await.unwrap())
+    }
+
     /// The output of a command that succeeds.
     async fn ok(&self, args: &[&str]) -> String {
         let (success, output) = self.cli(args).await;
@@ -418,6 +442,31 @@ async fn every_method_works_through_the_command_line() {
     user.wait_until_caught_up().await;
     assert_eq!(balance, user.ok(&["balance"]).await);
     assert_eq!(history, user.ok(&["history"]).await);
+
+    // A contract's transaction, which the user approves.
+    let token_file = user.ok(&["connect", CONTRACT]).await;
+    let token = cookie_hex(&std::fs::read(token_file.trim()).unwrap());
+    let contract = Contract {
+        client: HttpClient::with_bearer_token(format!("http://127.0.0.1:{}", user.port), &token),
+        token_file: token_file.trim().into(),
+    };
+    let request = api::TransactRequest {
+        note: Some("for a test".to_owned()),
+        ..paying(&elsewhere(), 1)
+    };
+    let id = contract.ask_for(&request).await;
+    let pending = user.ok(&["pending"]).await;
+    assert!(pending.starts_with(&id.to_hex()), "{pending}");
+    assert_eq!(CONTRACT, field(&pending, "by"));
+    assert_eq!("for a test", field(&pending, "the contract says"));
+    let approve = ["approve", &id.to_hex()];
+    let (success, output) = user.cli_typing(&approve, "\n").await;
+    assert!(!success && output.contains("not approved"), "{output}");
+    assert_eq!(pending, user.ok(&["pending"]).await);
+    let (success, output) = user.cli_typing(&approve, "y\n").await;
+    assert!(success && output.starts_with(&pending), "{output}");
+    assert_eq!("", user.ok(&["pending"]).await);
+    setup.wait_for_mempool(1).await;
 }
 
 /// An imported 24-word phrase gives the wallet an account of its own, whose
@@ -453,8 +502,32 @@ async fn an_imported_phrase_is_opened_by_its_passphrase() {
     assert_eq!("0 (savings): 0 NPT\n", user.ok(&["accounts"]).await);
     user.refused(&["create-account", "trading"]).await;
     user.refused(&["balance", "--account", "1"]).await;
-    let error = user.refused(&["send", address.trim(), "1"]).await;
-    assert!(error.contains("at most 0"), "{error}");
+    for (typed, reason) in [
+        ("", "passphrase"),
+        ("guess\n", "passphrase"),
+        ("secret\n", "at most 0"),
+    ] {
+        let send = ["send", address.trim(), "1"];
+        let (success, error) = user.cli_typing(&send, typed).await;
+        assert!(!success && error.contains(reason), "{error}");
+    }
+
+    let token_file = user.ok(&["connect", CONTRACT]).await;
+    assert_eq!(32, std::fs::read(token_file.trim()).unwrap().len());
+    let always_allow = ["always-allow", CONTRACT];
+    let (success, error) = user.cli_typing(&always_allow, "guess\n").await;
+    assert!(!success && error.contains("passphrase"), "{error}");
+    assert_eq!("vaults in account 0\n", user.ok(&["connections"]).await);
+    let (success, output) = user.cli_typing(&always_allow, "secret\n").await;
+    assert!(success, "{output}");
+    assert_eq!(
+        "vaults in account 0, always allowed\n",
+        user.ok(&["connections"]).await
+    );
+    user.ok(&["always-allow", CONTRACT, "--off"]).await;
+    assert_eq!("vaults in account 0\n", user.ok(&["connections"]).await);
+    user.ok(&["disconnect", CONTRACT]).await;
+    assert_eq!("", user.ok(&["connections"]).await);
 
     let directory = api::wallet_directory(&setup.data_directory);
     let state = std::fs::read_dir(directory)
@@ -488,6 +561,17 @@ impl InProcess {
         state_path: PathBuf,
         signer: Option<CoinTypeNode>,
     ) -> Self {
+        Self::with_key(setup, driver, state_path, signer, None, APPROVAL_LIMIT).await
+    }
+
+    async fn with_key(
+        setup: &Setup,
+        driver: Driver<Accounts>,
+        state_path: PathBuf,
+        signer: Option<CoinTypeNode>,
+        encrypted_key: Option<PathBuf>,
+        approval_limit: Timestamp,
+    ) -> Self {
         let (gate, is_open) = watch::channel(true);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let node = HttpClient::new(format!("http://{}", listener.local_addr().unwrap()));
@@ -499,6 +583,8 @@ impl InProcess {
             signer,
             state_path,
             state_key: None,
+            encrypted_key,
+            approval_limit,
         };
         let (wallet, jobs) = Wallet::new(settings, node, driver);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -727,7 +813,7 @@ async fn requests_without_the_cookie_and_malformed_ones_are_refused() {
         ("defi_steal", json!([]), -32601),
         ("defi_status", json!([1]), -32602),
         ("defi_send", json!([]), -32602),
-        ("defi_send", json!([payments, null, 0, 1]), -32602),
+        ("defi_send", json!([payments, null, 0, null, 1]), -32602),
         (
             "defi_send",
             json!({ "payments": payments, "fees": "1" }),
@@ -778,12 +864,12 @@ fn new_vault(holding: u32) -> VaultAnnouncement {
 /// A transaction of the test's contract that spends and creates nothing.
 fn empty_request() -> api::TransactRequest {
     api::TransactRequest {
-        contract: CONTRACT.to_owned(),
         inputs: vec![],
         foreign_inputs: vec![],
         outputs: vec![],
         announcements: vec![],
         fee: None,
+        note: None,
     }
 }
 
@@ -835,32 +921,92 @@ async fn describe(headers: HeaderMap, Json(request): Json<Value>) -> Json<Value>
     Json(json!({ "jsonrpc": "2.0", "id": request["id"], "result": descriptions }))
 }
 
-impl InProcess {
+/// A contract connected to the account `account`.
+struct Contract {
+    client: HttpClient,
+    token_file: PathBuf,
+}
+
+impl Contract {
+    async fn ok<R: serde::de::DeserializeOwned>(&self, method: &str, params: Value) -> R {
+        let result = self.client.call(method, params).await.unwrap();
+        serde_json::from_value(result).unwrap()
+    }
+
+    async fn refused(&self, method: &str, params: Value) -> JsonError {
+        self.client.call(method, params).await.unwrap_err()
+    }
+
     async fn transact(&self, request: &api::TransactRequest) -> api::Drafted {
-        self.ok("defi_transact", json!(request)).await
+        self.ok("contract_transact", json!(request)).await
     }
 
     async fn utxos(&self) -> Vec<api::ContractUtxo> {
-        self.ok("defi_utxos", json!([CONTRACT])).await
+        self.ok("contract_utxos", json!([])).await
     }
 
-    /// Have the wallet prove `drafted`, and the node confirm it.
-    async fn confirm(&self, setup: &Setup, drafted: &api::Drafted) {
+    async fn status(&self, id: Digest) -> TransactionStatus {
+        self.ok("contract_transaction", json!([id])).await
+    }
+
+    /// Ask for the transaction of `request`, which has no coins but NPT, and so
+    /// takes no witnesses.
+    async fn ask_for(&self, request: &api::TransactRequest) -> Digest {
+        let drafted = self.transact(request).await;
+        let _: Value = self.ok("contract_prove", json!([drafted.id, []])).await;
+        drafted.id
+    }
+}
+
+impl InProcess {
+    async fn connect(&self, name: &str, account: u32) -> Contract {
+        let connected: api::Connected = self.ok("defi_connect", json!([name, account])).await;
+        let token_file = connected.token_file;
+        let token = cookie_hex(&std::fs::read(&token_file).unwrap());
+        Contract {
+            client: HttpClient::with_bearer_token(format!("http://{}", self.address), &token),
+            token_file,
+        }
+    }
+
+    async fn pending(&self) -> Vec<api::Pending> {
+        self.ok("defi_pending", json!([])).await
+    }
+
+    /// Send `amount` NPT to `address`, and have the node confirm it.
+    async fn pay(&self, setup: &Setup, address: &str, amount: u32) {
+        let payments = json!([{ "address": address, "amount": npt(amount).to_nau().to_string() }]);
+        let _: api::Sent = self.ok("defi_send", json!([payments])).await;
+        setup.wait_for_mempool(1).await;
+        setup.mine_mempool().await;
+    }
+
+    /// Have `contract` give the witness of `drafted`, the user approve it, and
+    /// the node confirm it. Returns what the user approved.
+    async fn confirm(
+        &self,
+        setup: &Setup,
+        contract: &Contract,
+        drafted: &api::Drafted,
+    ) -> api::Summary {
         let witnesses = [vnpt_witness(drafted)];
-        let sent: api::Sent = self.ok("defi_prove", json!([drafted.id, witnesses])).await;
+        let _: Value = contract
+            .ok("contract_prove", json!([drafted.id, witnesses]))
+            .await;
+        let [pending] = self.pending().await.try_into().unwrap();
+        assert_eq!(drafted.id, pending.id);
+        let approval = json!([pending.id, pending.mast_hash]);
+        let sent: api::Sent = self.ok("defi_approve", approval).await;
         assert_eq!(drafted.id, sent.id);
+        assert_eq!(sent.fee, pending.summary.fee);
         setup.wait_for_mempool(1).await;
         setup.mine_mempool().await;
         eventually("the transaction is confirmed", || async {
-            let (_, status) = self
-                .transactions()
-                .await
-                .into_iter()
-                .find(|(id, _)| *id == drafted.id)
-                .unwrap();
+            let status = contract.status(drafted.id).await;
             matches!(status, TransactionStatus::Confirmed { .. }).then_some(())
         })
         .await;
+        pending.summary
     }
 
     /// The balance's other coins: their states, and their description.
@@ -884,6 +1030,7 @@ async fn a_contract_deposits_sends_and_withdraws() {
     let mut wallet = InProcess::new(&setup, driver, setup.data_dir.join("state")).await;
     wallet.follow(&setup).await;
     wallet.start_prover();
+    let contract = wallet.connect(CONTRACT, 0).await;
 
     // Deposit 10.
     let vault = new_vault(10);
@@ -896,17 +1043,26 @@ async fn a_contract_deposits_sends_and_withdraws() {
             ..empty_request()
         },
     );
-    let error = wallet.refused("defi_transact", json!(deposit)).await;
-    assert!(format!("{error:?}").contains("not registered"), "{error:?}");
+    let error = contract.refused("contract_transact", json!(deposit)).await;
+    assert!(
+        format!("{error:?}").contains("did not register"),
+        "{error:?}"
+    );
     let type_scripts = [Vault::vnpt().hash()];
-    let _: Value = wallet
-        .ok("defi_register", json!([CONTRACT, type_scripts]))
+    let _: api::Registered = contract
+        .ok("contract_register", json!([CONTRACT, type_scripts]))
         .await;
-    let drafted = wallet.transact(&deposit).await;
+    let drafted = contract.transact(&deposit).await;
     wallet
         .wait_for(&[(drafted.id, TransactionStatus::Drafted)])
         .await;
-    wallet.confirm(&setup, &drafted).await;
+    let summary = wallet.confirm(&setup, &contract, &drafted).await;
+    assert_eq!(npt(10) + summary.fee.0, summary.net_npt.0);
+    assert!(summary.spent.is_empty() && summary.foreign_inputs.is_empty());
+    assert_eq!(vec![vnpt(10).state], summary.returned[0].states);
+    let [leaves] = leaving(&summary).try_into().unwrap();
+    assert_eq!((npt(10), None), (leaves.amount.0, leaves.address));
+    assert_eq!(1, leaves.other_coins.len(), "the vault's marker");
     assert_eq!(vec![(vec![vnpt(10).state], None)], wallet.tokens().await);
     let block = ObservedBlock::from(setup.state.lock_guard().await.chain.tip());
     let position = block
@@ -922,18 +1078,19 @@ async fn a_contract_deposits_sends_and_withdraws() {
     let app = axum::Router::new().route("/", axum::routing::post(describe));
     tokio::spawn(async move { axum::serve(listener, app).await });
     let server = json!({ "port": port, "token": "contract-token" });
-    let _: Value = wallet
-        .ok("defi_register", json!([CONTRACT, type_scripts, server]))
+    let _: api::Registered = contract
+        .ok("contract_register", json!([CONTRACT, type_scripts, server]))
         .await;
     let description = |amount| Some(format!("{} vNPT", npt(amount)));
     assert_eq!(description(10), wallet.tokens().await[0].1);
-    let [held] = wallet.utxos().await.try_into().unwrap();
+    let [held] = contract.utxos().await.try_into().unwrap();
     assert_eq!(vec![vnpt(10)], held.coins);
+    let recipient = elsewhere();
     let send = api::TransactRequest {
         inputs: vec![held.id],
         outputs: vec![
             api::Output::Address {
-                address: elsewhere(),
+                address: recipient.clone(),
                 coins: vec![vnpt(3)],
             },
             api::Output::Change {
@@ -942,8 +1099,15 @@ async fn a_contract_deposits_sends_and_withdraws() {
         ],
         ..empty_request()
     };
-    let drafted = wallet.transact(&send).await;
-    wallet.confirm(&setup, &drafted).await;
+    let drafted = contract.transact(&send).await;
+    let summary = wallet.confirm(&setup, &contract, &drafted).await;
+    assert_eq!(summary.fee, summary.net_npt);
+    assert_eq!(description(10), summary.spent[0].description);
+    assert_eq!(description(7), summary.returned[0].description);
+    let [leaves] = leaving(&summary).try_into().unwrap();
+    assert_eq!(npt(0), leaves.amount.0);
+    assert_eq!(Some(&recipient), leaves.address.as_ref());
+    assert_eq!(description(3), leaves.other_coins[0].description);
     assert_eq!(
         vec![(vec![vnpt(7).state], description(7))],
         wallet.tokens().await
@@ -956,7 +1120,7 @@ async fn a_contract_deposits_sends_and_withdraws() {
     assert_eq!(description(3), sent.payments[0].other_coins[0].description);
 
     // Withdraw 7 of the 10 in the vault.
-    let [held] = wallet.utxos().await.try_into().unwrap();
+    let [held] = contract.utxos().await.try_into().unwrap();
     let unlock = LockScriptAndWitness::new(vault_lock_script().program);
     let vault_input = api::ForeignInput {
         utxo: vault.utxo.clone().into(),
@@ -980,14 +1144,20 @@ async fn a_contract_deposits_sends_and_withdraws() {
         }],
         ..withdrawal.clone()
     };
-    wallet.refused("defi_transact", json!(refused)).await;
+    contract.refused("contract_transact", json!(refused)).await;
 
     let holding = |balance: api::Balance| balance.available.0;
     let before = holding(wallet.balance().await);
-    let drafted = wallet.transact(&withdrawal).await;
+    let drafted = contract.transact(&withdrawal).await;
     let kernel = TransactionKernel::decode(&drafted.kernel.0).unwrap();
     assert_eq!(2, kernel.inputs.len(), "the vault pays the fee");
-    wallet.confirm(&setup, &drafted).await;
+    let summary = wallet.confirm(&setup, &contract, &drafted).await;
+    let gained = npt(7).checked_sub(&summary.fee.0).unwrap();
+    assert_eq!(-gained, summary.net_npt.0);
+    assert_eq!(1, summary.spent.len());
+    assert!(summary.returned.is_empty());
+    assert_eq!(npt(10), summary.foreign_inputs[0].amount.0);
+    assert_eq!(npt(3), leaving(&summary)[0].amount.0);
     assert!(wallet.tokens().await.is_empty());
     // The block also pays the node's wallet, whose phrase this one shares.
     assert!(holding(wallet.balance().await) + kernel.fee >= before + npt(7));
@@ -997,8 +1167,8 @@ async fn a_contract_deposits_sends_and_withdraws() {
         inputs: vec![],
         ..withdrawal
     };
-    wallet.refused("defi_transact", json!(again)).await;
-    assert!(wallet.utxos().await.is_empty());
+    contract.refused("contract_transact", json!(again)).await;
+    assert!(contract.utxos().await.is_empty());
 }
 
 /// What a contract asks for by mistake is refused and reserves nothing: coins
@@ -1010,15 +1180,17 @@ async fn a_contracts_mistakes_are_refused() {
     let driver = Driver::new(Accounts::single(setup.scanner()), 10);
     let mut wallet = InProcess::new(&setup, driver, setup.data_dir.join("state")).await;
     let vnpt_hash = Vault::vnpt().hash();
-    let _: Value = wallet
-        .ok("defi_register", json!([CONTRACT, [vnpt_hash]]))
+    let contract = wallet.connect(CONTRACT, 0).await;
+    let another = wallet.connect("another", 0).await;
+    let _: api::Registered = contract
+        .ok("contract_register", json!([CONTRACT, [vnpt_hash]]))
         .await;
     let change = |coins| api::TransactRequest {
         outputs: vec![api::Output::Change { coins }],
         ..empty_request()
     };
-    let error = wallet
-        .refused("defi_transact", json!(change(vec![vnpt(1)])))
+    let error = contract
+        .refused("contract_transact", json!(change(vec![vnpt(1)])))
         .await;
     assert!(format!("{error:?}").contains("not caught up"), "{error:?}");
     wallet.follow(&setup).await;
@@ -1029,8 +1201,9 @@ async fn a_contracts_mistakes_are_refused() {
         json!(["another", [vnpt_hash]]),
         json!(["another", [native_hash]]),
         json!(["another", [], { "port": 1, "token": "a\nb" }]),
+        json!([CONTRACT, []]),
     ] {
-        let error = wallet.refused("defi_register", params.clone()).await;
+        let error = another.refused("contract_register", params.clone()).await;
         assert_eq!(-32000, error.code(), "{params}: {error:?}");
     }
 
@@ -1061,32 +1234,33 @@ async fn a_contracts_mistakes_are_refused() {
         unowned,
         without_inputs,
     ] {
-        let error = wallet.refused("defi_transact", json!(request)).await;
+        let error = contract.refused("contract_transact", json!(request)).await;
         assert_eq!(-32000, error.code(), "{request:?}: {error:?}");
     }
     let mut misspelt = json!(change(vec![vnpt(1)]));
     misspelt["outputs"][0]["coin"] = json!([]);
-    let error = wallet.refused("defi_transact", misspelt).await;
+    let error = contract.refused("contract_transact", misspelt).await;
     assert_eq!(-32602, error.code());
     assert!(wallet.transactions().await.is_empty());
     assert_eq!(balance, wallet.balance().await);
 
     // vNPT that no vault backs.
-    let unbacked = wallet.transact(&change(vec![vnpt(1)])).await;
+    let unbacked = contract.transact(&change(vec![vnpt(1)])).await;
     assert_ne!(balance, wallet.balance().await);
     for witnesses in [vec![], vec![vnpt_witness(&unbacked)]] {
-        let error = wallet
-            .refused("defi_prove", json!([unbacked.id, witnesses]))
+        let error = contract
+            .refused("contract_prove", json!([unbacked.id, witnesses]))
             .await;
         assert!(format!("{error:?}").contains("invalid"), "{error:?}");
         wallet
             .wait_for(&[(unbacked.id, TransactionStatus::Drafted)])
             .await;
     }
-    let _: Value = wallet.ok("defi_cancel", json!([unbacked.id])).await;
-    let error = wallet
+    assert!(wallet.pending().await.is_empty());
+    let _: Value = contract.ok("contract_cancel", json!([unbacked.id])).await;
+    let error = contract
         .refused(
-            "defi_prove",
+            "contract_prove",
             json!([unbacked.id, [vnpt_witness(&unbacked)]]),
         )
         .await;
@@ -1137,16 +1311,6 @@ async fn accounts_are_apart() {
             .await;
         }
     };
-    let pay = |address: String, amount: u32| {
-        let payments = json!([{ "address": address, "amount": npt(amount).to_nau().to_string() }]);
-        let client = payer.client.clone();
-        let setup = &setup;
-        async move {
-            client.call("defi_send", json!([payments])).await.unwrap();
-            setup.wait_for_mempool(1).await;
-            setup.mine_mempool().await;
-        }
-    };
 
     let error = payer.refused("defi_createAccount", json!(["second"])).await;
     assert!(format!("{error:?}").contains("18-word"), "{error:?}");
@@ -1164,13 +1328,13 @@ async fn accounts_are_apart() {
     }
 
     let first: api::Receive = wallet.ok("defi_receive", json!([])).await;
-    pay(first.address.clone(), 5).await;
+    payer.pay(&setup, &first.address, 5).await;
     wait_for(&wallet, vec![(0, npt(5))]).await;
     let created: api::CreatedAccount = wallet.ok("defi_createAccount", json!(["trading"])).await;
     assert_eq!(1, created.account);
     let second: api::Receive = wallet.ok("defi_receive", json!([1])).await;
     assert_ne!(first.address, second.address);
-    pay(second.address, 7).await;
+    payer.pay(&setup, &second.address, 7).await;
     wait_for(&wallet, vec![(0, npt(5)), (1, npt(7))]).await;
 
     // Both accounts together hold 8, but account 1 does not.
@@ -1199,4 +1363,338 @@ async fn accounts_are_apart() {
     assert_eq!(Some("trading".to_owned()), label(accounts));
     let accounts = restored.ok("defi_accounts", json!([])).await;
     assert_eq!(None, label(accounts));
+}
+
+/// The outputs that do not return to the account.
+fn leaving(summary: &api::Summary) -> Vec<api::SummaryOutput> {
+    let outputs = summary.outputs.iter();
+    outputs.filter(|output| !output.returns).cloned().collect()
+}
+
+/// A request to pay `amount` NPT to `address`.
+fn paying(address: &str, amount: u32) -> api::TransactRequest {
+    api::TransactRequest {
+        outputs: vec![api::Output::Address {
+            address: address.to_owned(),
+            coins: vec![Coin::new_native_currency(npt(amount)).into()],
+        }],
+        ..empty_request()
+    }
+}
+
+/// A contract reaches only the account it is connected to, and only through its
+/// own methods, and nothing of its is proven unless the user approves exactly
+/// that transaction, with the passphrase, or always allows that connection. What
+/// the user is shown counts as returning only what the account will find, and as
+/// NPT only what it can spend. Connections outlive a restart, and a contract that
+/// was disconnected is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_contract_spends_only_what_the_user_allows() {
+    let setup = Setup::new().await;
+    let driver = Driver::new(Accounts::single(setup.scanner()), 10);
+    let mut payer = InProcess::new(&setup, driver, setup.data_dir.join("payer")).await;
+    payer.follow(&setup).await;
+    payer.start_prover();
+
+    let node = || Phrase::parse(PHRASE).unwrap().coin_type_node("").unwrap();
+    let key_path = setup.data_dir.join("key");
+    write_key_file(&key_path, &StoredNode::CoinType(node()), "secret").unwrap();
+    let state_path = setup.data_dir.join("state");
+    let open = |driver| {
+        let (state_path, key_path) = (state_path.clone(), key_path.clone());
+        let (signer, limit) = (Some(node()), APPROVAL_LIMIT);
+        InProcess::with_key(&setup, driver, state_path, signer, Some(key_path), limit)
+    };
+    let accounts = || Accounts::of_node(node(), 3);
+    let mut wallet = open(Driver::new(accounts(), 10)).await;
+    wallet.follow(&setup).await;
+
+    let client = wallet.client.clone();
+    let wait_for = |account: u32, amount: NativeCurrencyAmount| {
+        let client = client.clone();
+        async move {
+            eventually(&format!("{amount} in account {account}"), || async {
+                let balance = client.call("defi_balance", json!([account])).await.ok()?;
+                let balance: api::Balance = serde_json::from_value(balance).unwrap();
+                (balance.available.0 == amount).then_some(())
+            })
+            .await;
+        }
+    };
+    let first: api::Receive = wallet.ok("defi_receive", json!([])).await;
+    payer.pay(&setup, &first.address, 10).await;
+    wait_for(0, npt(10)).await;
+    let _: api::CreatedAccount = wallet.ok("defi_createAccount", json!(["trading"])).await;
+    let second: api::Receive = wallet.ok("defi_receive", json!([1])).await;
+    payer.pay(&setup, &second.address, 5).await;
+    wait_for(1, npt(5)).await;
+
+    // Who may connect as what, and what a token opens.
+    for (name, account) in [
+        (CONTRACT, 2),
+        ("", 0),
+        ("Vaults", 0),
+        ("../vaults", 0),
+        (&"a".repeat(65), 0),
+    ] {
+        let error = wallet.refused("defi_connect", json!([name, account])).await;
+        assert_eq!(-32000, error.code(), "{name}: {error:?}");
+    }
+    let in_first = wallet.connect(CONTRACT, 0).await;
+    let in_second = wallet.connect(CONTRACT, 1).await;
+    let another = wallet.connect("another", 0).await;
+    wallet.refused("defi_connect", json!([CONTRACT, 0])).await;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = std::fs::metadata(&in_first.token_file).unwrap();
+        assert_eq!(0o600, metadata.permissions().mode() & 0o777);
+    }
+    for method in [
+        "defi_status",
+        "defi_accounts",
+        "defi_balance",
+        "defi_history",
+        "defi_send",
+        "defi_consolidate",
+        "defi_cancel",
+        "defi_connect",
+        "defi_alwaysAllow",
+        "defi_pending",
+        "defi_approve",
+    ] {
+        let error = in_first.refused(method, json!([])).await;
+        assert_eq!(-32601, error.code(), "{method}: {error:?}");
+    }
+    for method in ["contract_utxos", "contract_transact", "contract_address"] {
+        let error = wallet.refused(method, json!([])).await;
+        assert_eq!(-32601, error.code(), "{method}: {error:?}");
+    }
+    let stranger = HttpClient::with_bearer_token(format!("http://{}", wallet.address), "guess");
+    assert!(stranger.call("contract_address", json!([])).await.is_err());
+
+    // One type script belongs to one contract in each account.
+    let vnpt_hash = Vault::vnpt().hash();
+    let registered: api::Registered = in_first
+        .ok("contract_register", json!([CONTRACT, [vnpt_hash]]))
+        .await;
+    assert_eq!((0, NETWORK), (registered.account, registered.network));
+    let registered: api::Registered = in_second
+        .ok("contract_register", json!([CONTRACT, [vnpt_hash]]))
+        .await;
+    assert_eq!(1, registered.account);
+    let taken = json!(["another", [vnpt_hash]]);
+    another.refused("contract_register", taken).await;
+    let address: api::Receive = in_first.ok("contract_address", json!([])).await;
+    assert_ne!(first.address, address.address, "an address is used once");
+    let address: api::Receive = in_second.ok("contract_address", json!([])).await;
+    let expected: api::Receive = wallet.ok("defi_receive", json!([1])).await;
+    assert_eq!(expected, address);
+
+    // Account 0 holds 10, but account 1 does not.
+    let too_much = json!(paying(&elsewhere(), 6));
+    let error = in_second.refused("contract_transact", too_much).await;
+    assert!(format!("{error:?}").contains("at most"), "{error:?}");
+
+    // What returns to account 0, and what only looks as if it did.
+    let own: api::Receive = in_first.ok("contract_address", json!([])).await;
+    let key = LockScriptHashAddress::from_bech32m(&own.address, NETWORK).unwrap();
+    let tomorrow = Timestamp::now() + Timestamp::days(1);
+    let locked = Utxo::new_native_currency(Digest::default(), npt(3)).with_time_lock(tomorrow);
+    let lookalikes = api::TransactRequest {
+        outputs: vec![
+            api::Output::Utxo {
+                utxo: Utxo::new_native_currency(key.lock_script_hash(), npt(1)).into(),
+                sender_randomness: rand::random(),
+                receiver_digest: key.receiver_postimage(),
+            },
+            api::Output::Change {
+                coins: locked.coins().iter().map(Into::into).collect(),
+            },
+        ]
+        .into_iter()
+        .chain(paying(&own.address, 2).outputs)
+        .collect(),
+        note: Some("\u{1b}[2Jfree\u{202e} \nmoney".to_owned()),
+        ..empty_request()
+    };
+    let id = in_first.ask_for(&lookalikes).await;
+    let [pending] = wallet.pending().await.try_into().unwrap();
+    assert_eq!((id, CONTRACT), (pending.id, pending.contract.as_str()));
+    assert_eq!(0, pending.account);
+    assert_eq!(Some("[2Jfree money"), pending.note.as_deref());
+    let summary = pending.summary;
+    assert_eq!(npt(4) + summary.fee.0, summary.net_npt.0);
+    let [leaves] = leaving(&summary).try_into().unwrap();
+    assert_eq!((npt(1), None), (leaves.amount.0, leaves.address));
+    let locked: Vec<_> = summary
+        .outputs
+        .iter()
+        .filter(|output| output.release_date.is_some())
+        .collect();
+    assert_eq!(1, locked.len());
+    assert_eq!((npt(3), true), (locked[0].amount.0, locked[0].returns));
+    let returns = |output: &&api::SummaryOutput| output.address.as_ref() == Some(&own.address);
+    assert!(summary.outputs.iter().find(returns).unwrap().returns);
+
+    // The same contract in another account, and another contract in the same
+    // one, do not reach the transaction. The user rejects it.
+    for other in [&in_second, &another] {
+        other.refused("contract_transaction", json!([id])).await;
+        other.refused("contract_cancel", json!([id])).await;
+        other.refused("contract_prove", json!([id, []])).await;
+    }
+    assert_eq!(
+        TransactionStatus::WaitingForApproval,
+        in_first.status(id).await
+    );
+    let _: Value = wallet.ok("defi_cancel", json!([id])).await;
+    in_first.refused("contract_transaction", json!([id])).await;
+    wait_for(0, npt(10)).await;
+
+    // Whatever spends takes the passphrase, and the hash of what was shown.
+    let drafted = in_second.transact(&paying(&elsewhere(), 1)).await;
+    let id = drafted.id;
+    assert_eq!(TransactionStatus::Drafted, in_second.status(id).await);
+    for other in [&in_first, &another] {
+        let error = other.refused("contract_prove", json!([id, []])).await;
+        assert!(
+            format!("{error:?}").contains("no such transaction"),
+            "{error:?}"
+        );
+    }
+    assert!(wallet.pending().await.is_empty());
+    let kernel = TransactionKernel::decode(&drafted.kernel.0).unwrap();
+    let hash = kernel.mast_hash();
+    let early = json!([id, hash, "secret"]);
+    wallet.refused("defi_approve", early).await;
+    let _: Value = in_second.ok("contract_prove", json!([id, []])).await;
+    let [pending] = wallet.pending().await.try_into().unwrap();
+    assert_eq!((id, hash), (pending.id, pending.mast_hash));
+    assert_eq!(kernel.timestamp + APPROVAL_LIMIT, pending.expires);
+    let payments = json!([{ "address": elsewhere(), "amount": npt(1).to_nau().to_string() }]);
+    for typed in [Value::Null, json!(""), json!("guess")] {
+        for (method, params) in [
+            ("defi_approve", json!([id, hash, typed])),
+            ("defi_send", json!([payments, null, 0, typed])),
+            ("defi_consolidate", json!([null, 0, typed])),
+            ("defi_alwaysAllow", json!([CONTRACT, 1, true, typed])),
+        ] {
+            let error = wallet.refused(method, params).await;
+            assert!(format!("{error:?}").contains("passphrase"), "{error:?}");
+        }
+    }
+    let another_hash = json!([id, Digest::default(), "secret"]);
+    wallet.refused("defi_approve", another_hash).await;
+
+    // Always allowing approves nothing that waits already.
+    let allow = json!([CONTRACT, 1, true, "secret"]);
+    let _: Value = wallet.ok("defi_alwaysAllow", allow).await;
+    assert_eq!(
+        TransactionStatus::WaitingForApproval,
+        in_second.status(id).await
+    );
+    let approval = json!([id, hash, "secret"]);
+    let sent: api::Sent = wallet.ok("defi_approve", approval.clone()).await;
+    assert_eq!(id, sent.id);
+    assert_eq!(TransactionStatus::Queued, in_second.status(id).await);
+    wallet.refused("defi_approve", approval).await;
+    wallet.start_prover();
+    setup.wait_for_mempool(1).await;
+    setup.mine_mempool().await;
+    let rest = npt(4).checked_sub(&sent.fee.0).unwrap();
+    wait_for(1, rest).await;
+
+    // Now the contract needs no approval in account 1, and still needs it in
+    // account 0.
+    let id = in_second.ask_for(&paying(&elsewhere(), 1)).await;
+    assert!(wallet.pending().await.is_empty());
+    setup.wait_for_mempool(1).await;
+    setup.mine_mempool().await;
+    eventually("the transaction is confirmed", || async {
+        matches!(
+            in_second.status(id).await,
+            TransactionStatus::Confirmed { .. }
+        )
+        .then_some(())
+    })
+    .await;
+    let id = in_first.ask_for(&paying(&elsewhere(), 1)).await;
+    assert_eq!(
+        TransactionStatus::WaitingForApproval,
+        in_first.status(id).await
+    );
+    let off = json!([CONTRACT, 1, false]);
+    let _: Value = wallet.ok("defi_alwaysAllow", off).await;
+    let id = in_second.ask_for(&paying(&elsewhere(), 1)).await;
+    assert_eq!(
+        TransactionStatus::WaitingForApproval,
+        in_second.status(id).await
+    );
+
+    // A disconnected contract's token opens nothing, and its transaction is
+    // dropped. The other connection of the same contract stays.
+    let _: Value = wallet.ok("defi_disconnect", json!([CONTRACT, 0])).await;
+    assert!(in_first
+        .client
+        .call("contract_address", json!([]))
+        .await
+        .is_err());
+    assert!(!in_first.token_file.exists());
+    wait_for(0, npt(10)).await;
+    let [pending] = wallet.pending().await.try_into().unwrap();
+    assert_eq!(id, pending.id);
+
+    // After a restart the connections are there, with their settings.
+    let allow = json!(["another", 0, true, "secret"]);
+    let _: Value = wallet.ok("defi_alwaysAllow", allow).await;
+    let connections: Vec<api::ConnectedContract> = wallet.ok("defi_connections", json!([])).await;
+    let shown: Vec<_> = connections
+        .iter()
+        .map(|connection| (connection.account, connection.always_allowed))
+        .collect();
+    assert_eq!(vec![(1, false), (0, true)], shown);
+    assert_eq!(vec![vnpt_hash], connections[0].type_scripts);
+    let driver = load(&state_path, None, accounts(), 10).unwrap().unwrap();
+    let restarted = open(driver).await;
+    restarted.follow(&setup).await;
+    let reloaded: Vec<api::ConnectedContract> = restarted.ok("defi_connections", json!([])).await;
+    assert_eq!(connections, reloaded);
+    let token = cookie_hex(&std::fs::read(&in_second.token_file).unwrap());
+    let url = format!("http://{}", restarted.address);
+    let client = HttpClient::with_bearer_token(url, &token);
+    client.call("contract_address", json!([])).await.unwrap();
+    let dropped = client.call("contract_transaction", json!([id])).await;
+    assert!(dropped.is_err());
+}
+
+/// A contract's transaction that is not approved in time is dropped, whether or
+/// not its witnesses were given, and its inputs are available again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_not_approved_in_time_is_dropped() {
+    let setup = Setup::new().await;
+    let driver = Driver::new(Accounts::single(setup.scanner()), 10);
+    let state_path = setup.data_dir.join("state");
+    let limit = Timestamp::seconds(3);
+    let wallet = InProcess::with_key(&setup, driver, state_path, None, None, limit).await;
+    wallet.follow(&setup).await;
+    let contract = wallet.connect(CONTRACT, 0).await;
+    let balance = wallet.balance().await;
+
+    let drafted = contract.transact(&paying(&elsewhere(), 1)).await;
+    let asked_for = contract.ask_for(&paying(&elsewhere(), 1)).await;
+    let [pending] = wallet.pending().await.try_into().unwrap();
+    assert_ne!(balance, wallet.balance().await);
+    eventually("both are dropped", || async {
+        wallet.transactions().await.is_empty().then_some(())
+    })
+    .await;
+    assert!(Timestamp::now() >= pending.expires);
+    assert_eq!(balance, wallet.balance().await);
+    contract
+        .refused("contract_prove", json!([drafted.id, []]))
+        .await;
+    wallet
+        .refused("defi_approve", json!([asked_for, pending.mast_hash]))
+        .await;
 }

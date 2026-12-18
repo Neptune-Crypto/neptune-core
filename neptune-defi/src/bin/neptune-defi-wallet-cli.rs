@@ -10,6 +10,7 @@ use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmoun
 use neptune_defi::plugin::cookie_hex;
 use neptune_defi::wallet::api;
 use neptune_defi::wallet::api::TransactionStatus;
+use neptune_defi::wallet::keys::ask;
 use neptune_primitives::data_directory::DataDirectory;
 use neptune_primitives::network::Network;
 use neptune_primitives::timestamp::Timestamp;
@@ -103,6 +104,35 @@ enum Command {
 
     /// Scan the chain again.
     Rescan,
+
+    /// Let a contract use the account given with --account, and show the file
+    /// with the token it needs. Its transactions wait for approval.
+    Connect { contract: String },
+
+    /// End a contract's connection to the account given with --account.
+    Disconnect { contract: String },
+
+    /// Let a contract spend all the NPT of the account given with --account
+    /// without approval.
+    AlwaysAllow {
+        contract: String,
+
+        /// Ask for approval again.
+        #[clap(long)]
+        off: bool,
+    },
+
+    /// Show the contracts connected.
+    Connections,
+
+    /// Show the contracts' transactions that wait for approval.
+    Pending,
+
+    /// Show a contract's transaction, and approve it. `cancel` rejects it.
+    Approve {
+        #[clap(value_parser = parse_id)]
+        id: Digest,
+    },
 }
 
 fn parse_amount(typed: &str) -> Result<NativeCurrencyAmount, String> {
@@ -130,6 +160,16 @@ async fn main() -> ExitCode {
 struct Client(HttpClient);
 
 impl Client {
+    /// The passphrase, if the wallet has one, which the user types.
+    async fn passphrase(&self) -> Result<Option<api::Passphrase>, Box<dyn Error>> {
+        let status: api::Status = self.call("defi_status", json!([])).await?;
+        if !status.needs_passphrase {
+            return Ok(None);
+        }
+        let typed = ask("Passphrase: ")?;
+        Ok(Some(api::Passphrase(typed.to_string())))
+    }
+
     async fn call<R: DeserializeOwned>(
         &self,
         method: &str,
@@ -239,6 +279,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
                 }],
                 fee: fee(typed_fee),
                 account,
+                passphrase: client.passphrase().await?,
             };
             print_sent(client.call("defi_send", request).await?);
         }
@@ -246,13 +287,12 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             let request = api::ConsolidateRequest {
                 fee: fee(typed_fee),
                 account,
+                passphrase: client.passphrase().await?,
             };
             print_sent(client.call("defi_consolidate", request).await?);
         }
         Command::Cancel { id } => {
-            let _: serde_json::Value = client
-                .call("defi_cancel", api::CancelRequest { id })
-                .await?;
+            let _: serde_json::Value = client.call("defi_cancel", api::IdRequest { id }).await?;
             println!("cancelled");
         }
         Command::History { page } => {
@@ -262,6 +302,82 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         Command::Rescan => {
             let _: serde_json::Value = client.call("defi_rescan", json!([])).await?;
             println!("scanning the chain again; `status` shows how far the wallet is");
+        }
+        Command::Connect { contract } => {
+            let request = api::ConnectionRequest { contract, account };
+            let connected: api::Connected = client.call("defi_connect", request).await?;
+            println!("{}", connected.token_file.display());
+        }
+        Command::Disconnect { contract } => {
+            let request = api::ConnectionRequest { contract, account };
+            let _: serde_json::Value = client.call("defi_disconnect", request).await?;
+            println!("disconnected");
+        }
+        Command::AlwaysAllow { contract, off } => {
+            let passphrase = if off {
+                None
+            } else {
+                client.passphrase().await?
+            };
+            let request = api::AlwaysAllowRequest {
+                contract,
+                account,
+                allow: !off,
+                passphrase,
+            };
+            let _: serde_json::Value = client.call("defi_alwaysAllow", request).await?;
+            println!(
+                "its transactions {}",
+                if off {
+                    "wait for approval"
+                } else {
+                    "need no approval"
+                }
+            );
+        }
+        Command::Connections => {
+            let connections: Vec<api::ConnectedContract> =
+                client.call("defi_connections", json!([])).await?;
+            for connection in connections {
+                let note = if connection.always_allowed {
+                    ", always allowed"
+                } else {
+                    ""
+                };
+                println!(
+                    "{} in account {}{note}",
+                    connection.contract, connection.account
+                );
+            }
+        }
+        Command::Pending => {
+            let pending: Vec<api::Pending> = client.call("defi_pending", json!([])).await?;
+            for pending in pending {
+                print_pending(&pending);
+            }
+        }
+        Command::Approve { id } => {
+            let pending: Vec<api::Pending> = client.call("defi_pending", json!([])).await?;
+            let pending = pending
+                .into_iter()
+                .find(|pending| pending.id == id)
+                .ok_or("no such transaction waits for approval")?;
+            print_pending(&pending);
+            let passphrase = client.passphrase().await?;
+            if passphrase.is_none() {
+                println!("Approve? [y/N]");
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if answer.trim() != "y" {
+                    return Err("not approved; `cancel` rejects the transaction".into());
+                }
+            }
+            let request = api::ApproveRequest {
+                id,
+                mast_hash: pending.mast_hash,
+                passphrase,
+            };
+            print_sent(client.call("defi_approve", request).await?);
         }
     }
     Ok(())
@@ -295,6 +411,57 @@ fn others(coins: &[api::OtherCoins]) -> String {
         .collect()
 }
 
+/// What a contract's transaction does. Only the last line and the descriptions of
+/// coins are the contract's words.
+fn print_pending(pending: &api::Pending) {
+    let summary = &pending.summary;
+    println!("{}", pending.id.to_hex());
+    println!("  by:       {}", pending.contract);
+    println!("  account:  {}", pending.account);
+    println!("  expires:  {}", date(Some(pending.expires)));
+    println!("  costs:    {}", npt(summary.net_npt));
+    println!("  fee:      {}", npt(summary.fee));
+    if !summary.spent.is_empty() {
+        println!(
+            "  spends:   {}",
+            others(&summary.spent).trim_start_matches(", ")
+        );
+    }
+    if !summary.returned.is_empty() {
+        println!(
+            "  returns:  {}",
+            others(&summary.returned).trim_start_matches(", ")
+        );
+    }
+    for input in &summary.foreign_inputs {
+        println!(
+            "  spends what is not yours: {}{}",
+            npt(input.amount),
+            others(&input.other_coins)
+        );
+    }
+    for output in &summary.outputs {
+        let whither = match (&output.address, output.returns) {
+            (_, true) => "to this account".to_owned(),
+            (Some(address), false) => format!("to {address}"),
+            (None, false) => "leaves this account".to_owned(),
+        };
+        let lock = output
+            .release_date
+            .map_or_else(String::new, |release_date| {
+                format!(", locked until {}", release_date.standard_format())
+            });
+        println!(
+            "  output:   {}{}{lock}, {whither}",
+            npt(output.amount),
+            others(&output.other_coins)
+        );
+    }
+    if let Some(note) = &pending.note {
+        println!("  the contract says: {note}");
+    }
+}
+
 fn print_history(history: api::History) {
     println!("Received:");
     for received in history.received {
@@ -320,6 +487,7 @@ fn print_history(history: api::History) {
     for transaction in history.transactions {
         let status = match transaction.status {
             TransactionStatus::Drafted => "waiting for its contract".to_owned(),
+            TransactionStatus::WaitingForApproval => "waiting for approval".to_owned(),
             TransactionStatus::Queued => "queued".to_owned(),
             TransactionStatus::Proving => "proving".to_owned(),
             TransactionStatus::Submitted => {

@@ -37,6 +37,7 @@ use tasm_lib::prelude::Tip5;
 use tasm_lib::triton_vm::prelude::BFieldCodec;
 use zeroize::Zeroizing;
 
+use super::api::ContractServer;
 use super::keys::CoinTypeNode;
 use super::keys::SeedManager;
 use super::keys::StateKey;
@@ -326,6 +327,29 @@ pub struct Accounts {
 
     /// None for an 18-word phrase.
     open: Option<OpenAccount>,
+
+    /// The contracts that the user connected.
+    pub connections: Vec<Connection>,
+}
+
+/// A contract that the user connected to an account. No two have the same name
+/// and account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Connection {
+    pub contract: String,
+    pub account: u32,
+
+    /// The hash of the contract's token.
+    pub token_hash: Digest,
+
+    /// The type scripts that the contract registered.
+    pub type_scripts: Vec<Digest>,
+
+    /// Where the contract answers requests, if it does.
+    pub server: Option<ContractServer>,
+
+    /// Whether the contract's transactions need no approval.
+    pub always_allowed: bool,
 }
 
 impl fmt::Debug for Accounts {
@@ -344,6 +368,7 @@ impl Accounts {
                 state: WalletState::new(first),
             }],
             open,
+            connections: vec![],
         }
     }
 
@@ -582,6 +607,8 @@ impl ChainState for WalletState {
 struct Saved {
     applied: Vec<BlockId>,
     accounts: Vec<SavedAccount>,
+    #[serde(default)]
+    connections: Vec<Connection>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -649,6 +676,7 @@ pub fn save(driver: &Driver<Accounts>, path: &Path, key: Option<&StateKey>) -> i
     let saved = Saved {
         applied: driver.applied().collect(),
         accounts: driver.state().accounts.iter().map(save_account).collect(),
+        connections: driver.state().connections.clone(),
     };
     let json = Zeroizing::new(serde_json::to_vec(&saved).map_err(io::Error::other)?);
 
@@ -767,6 +795,7 @@ pub fn load(
                 utxos: saved.utxos,
                 transactions: saved.transactions,
             }],
+            connections: vec![],
         }
     } else {
         serde_json::from_slice(&json).map_err(io::Error::other)?
@@ -786,6 +815,8 @@ pub fn load(
         account.state.transactions = saved.transactions;
         accounts.open_next();
     }
+
+    accounts.connections = saved.connections;
 
     Ok(Some(Driver::resume(accounts, saved.applied, depth)))
 }
@@ -1118,6 +1149,7 @@ mod tests {
         Accounts {
             accounts: vec![Account { label: None, state }],
             open: None,
+            connections: vec![],
         }
     }
 

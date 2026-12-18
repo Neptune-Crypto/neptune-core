@@ -1,9 +1,7 @@
 # The defi wallet, `neptune-defi-wallet`
 
-Status: steps 1 to 9 of the implementation plan (§8) are implemented. Steps 10
-and 11, accounts and the user's approval, are designed and not implemented: the
-daemon has one account, and a contract uses the user's cookie. The code is in
-`neptune-wallet`, `neptune-defi/src/chain.rs` and `neptune-defi/src/wallet/`.
+Status: steps 1 to 11 of the implementation plan (§8) are implemented. The
+code is in `neptune-wallet`, `neptune-defi/src/chain.rs` and `neptune-defi/src/wallet/`.
 Last updated: 2026-12-18.
 
 ---
@@ -702,21 +700,25 @@ contract says about it:
 - the fee;
 - the *net NPT*, the NPT of the account's inputs less that of the outputs that
   return to the account, so that it includes the fee; it is negative if the
-  account gains, as in a withdrawal;
+  account gains, as in a withdrawal. Of either, only the NPT counts that the
+  wallet can spend by itself at once, so neither what is time-locked nor what
+  shares a UTXO with other coins;
 - for each other type script, the account's coins that are spent and those that
   return;
-- every output that does not return to the account: its coins and, if the wallet
-  made it from an address, the address;
+- every output: its coins, its release date if it is time-locked, whether it
+  returns to the account and, if the wallet made it from an address, the address;
 - the inputs that are not the account's.
 
-An output *returns to the account* if and only if its lock script and its receiver
-digest are those of a key of the account, and the wallet made its notification. An
-output whose notification the contract would have to make does not count, since the
-account might never find it.
+An output *returns to the account* if and only if the account's scanner finds it
+from the transaction's announcements, as it will once the transaction is
+confirmed. An output that is locked under a key of the account, but of which no
+announcement notifies it, does not return.
 
 Two further texts come from the contract, and are shown as its claims: the
 descriptions of its coins, and a note in which it says what the transaction is
-for.
+for. The wallet removes control characters and those that reorder text from
+both, and cuts them to 200 characters, so that neither passes for the wallet's own
+output.
 
 **An approval names the kernel's MAST hash,** besides the transaction's id. The id
 commits to the inputs and the announcements but not to the outputs, so without the
