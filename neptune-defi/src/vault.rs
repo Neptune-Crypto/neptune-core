@@ -293,9 +293,13 @@ impl Vault {
     }
 }
 
-/// The lock script of every vault, which halts on every input.
+/// The lock script of every vault, which reads the transaction kernel's MAST
+/// hash and halts whatever it is.
+///
+/// A proof is valid only if the program read all of its input. So a vault
+/// under a lock script that halts without reading could never be spent.
 pub fn vault_lock_script() -> LockScript {
-    LockScript::new(triton_program!(halt))
+    LockScript::anyone_can_spend()
 }
 
 /// The announcement that makes a vault spendable by anyone: its UTXO and both
@@ -1031,6 +1035,27 @@ mod tests {
             ),
             "{rejection:?}"
         );
+    }
+
+    /// A real proof that the lock script halts is valid for any kernel. Running
+    /// the lock script, as validation does, would not notice that it reads too
+    /// little of its input for that.
+    #[test]
+    fn a_vaults_lock_script_can_be_proven() {
+        let program = vault_lock_script().program;
+        let kernel_mast_hash: Digest = rand::random();
+        let input = kernel_mast_hash.reversed().values().to_vec();
+        let claim = Claim::about_program(&program).with_input(input);
+        let stark = Stark::default();
+        let proof = stark
+            .prove(
+                &claim,
+                &VM::trace_execution(program, (&claim.input[..]).into(), [].into())
+                    .unwrap()
+                    .0,
+            )
+            .unwrap();
+        assert!(stark.verify(&claim, &proof).is_ok());
     }
 
     #[test]
