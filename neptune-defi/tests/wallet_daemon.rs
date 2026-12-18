@@ -31,6 +31,8 @@ use neptune_defi::plugin::Kind;
 use neptune_defi::plugin::Notification;
 use neptune_defi::plugin::ToPlugin;
 use neptune_defi::plugin::Welcome;
+use neptune_defi::vault::service;
+use neptune_defi::vault::service::VaultService;
 use neptune_defi::vault::vault_lock_script;
 use neptune_defi::vault::Vault;
 use neptune_defi::vault::VaultAnnouncement;
@@ -1697,4 +1699,208 @@ async fn a_transaction_not_approved_in_time_is_dropped() {
     wallet
         .refused("defi_approve", json!([asked_for, pending.mast_hash]))
         .await;
+}
+
+/// The vault service, connected to the wallet, deposits NPT, sends some of the
+/// vNPT and withdraws some, each once the user approves it, and the wallet shows
+/// vNPT by its amount. Two withdrawals made at once spend different vaults, and
+/// what cannot be done is refused and asks the wallet for nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_vault_service_deposits_sends_and_withdraws() {
+    let setup = Setup::new().await;
+    let driver = Driver::new(Accounts::single(setup.scanner()), 10);
+    let mut wallet = InProcess::new(&setup, driver, setup.data_dir.join("state")).await;
+    wallet.follow(&setup).await;
+    wallet.start_prover();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let settings = service::Settings {
+        wallet_url: format!("http://{}", wallet.address),
+        wallet_directory: setup.data_dir.clone(),
+        server: api::ContractServer {
+            port: address.port(),
+            token: "service-token".to_owned(),
+        },
+        birthday: BlockHeight::genesis(),
+        depth: 10,
+    };
+    let vaults = VaultService::new(settings, HttpClient::new(format!("http://{}", setup.rpc)));
+    tokio::spawn(vaults.clone().serve(listener));
+    let url = format!("http://{address}");
+    let client = HttpClient::with_bearer_token(url.clone(), "service-token");
+    let stranger = HttpClient::with_bearer_token(url, "guess");
+
+    let nau = |amount| npt(amount).to_nau().to_string();
+    let ask = |method: &'static str, params: Value| {
+        let client = client.clone();
+        async move {
+            let asked = client.call(method, params).await?;
+            Ok::<_, JsonError>(serde_json::from_value::<service::Asked>(asked).unwrap().id)
+        }
+    };
+    // The user approves what waits, and the node confirms it.
+    let approve = || async {
+        for pending in wallet.pending().await {
+            let approval = json!([pending.id, pending.mast_hash]);
+            let _: api::Sent = wallet.ok("defi_approve", approval).await;
+            setup.wait_for_mempool(1).await;
+            setup.mine_mempool().await;
+            vaults.notify();
+            eventually("the transaction is confirmed", || async {
+                let transactions = wallet.transactions().await;
+                let is_confirmed = |(id, status): &(Digest, TransactionStatus)| {
+                    *id == pending.id && matches!(status, TransactionStatus::Confirmed { .. })
+                };
+                transactions.iter().any(is_confirmed).then_some(())
+            })
+            .await;
+        }
+    };
+    let holds = |available: u32, largest_vault: u32| {
+        let client = client.clone();
+        async move {
+            let expected = service::Balance {
+                available: npt(available).into(),
+                largest_vault: npt(largest_vault).into(),
+            };
+            eventually(&format!("{expected:?}"), || async {
+                let balance = client.call("vault_balance", json!([])).await.unwrap();
+                let balance: service::Balance = serde_json::from_value(balance).unwrap();
+                (balance == expected).then_some(())
+            })
+            .await;
+        }
+    };
+
+    let error = ask("vault_deposit", json!([nau(1)])).await.unwrap_err();
+    assert!(format!("{error:?}").contains("connect sofun"), "{error:?}");
+    let _: api::Connected = wallet.ok("defi_connect", json!(["sofun", 0])).await;
+    for amount in ["0", "-1"] {
+        ask("vault_deposit", json!([amount])).await.unwrap_err();
+    }
+    let error = ask("vault_withdraw", json!([nau(1)])).await.unwrap_err();
+    assert!(format!("{error:?}").contains("only 0 vNPT"), "{error:?}");
+    assert!(wallet.pending().await.is_empty());
+
+    // Two vaults, of 10 and 6.
+    ask("vault_deposit", json!([nau(10)])).await.unwrap();
+    let [pending] = wallet.pending().await.try_into().unwrap();
+    let returned = pending.summary.returned[0].description.clone();
+    assert_eq!(Some("10 vNPT".to_owned()), returned);
+    let [leaves] = leaving(&pending.summary).try_into().unwrap();
+    let left = leaves.other_coins[0].description.as_deref();
+    assert_eq!(Some("a vault"), left);
+    approve().await;
+
+    // The service withdraws only once it has read the chain, on which it then
+    // finds the vault created before.
+    let error = ask("vault_withdraw", json!([nau(1)])).await.unwrap_err();
+    assert!(format!("{error:?}").contains("still looking"), "{error:?}");
+    let following = vaults.clone();
+    tokio::spawn(async move { following.follow().await });
+    holds(10, 10).await;
+    assert!(stranger.call("vault_balance", json!([])).await.is_err());
+    ask("vault_deposit", json!([nau(6)])).await.unwrap();
+    approve().await;
+    holds(16, 10).await;
+
+    let send = json!([elsewhere(), nau(2)]);
+    ask("vault_send", send).await.unwrap();
+    approve().await;
+    holds(14, 10).await;
+    let error = ask("vault_withdraw", json!([nau(11)])).await.unwrap_err();
+    assert!(format!("{error:?}").contains("no vault"), "{error:?}");
+    let error = ask("vault_withdraw", json!([nau(15)])).await.unwrap_err();
+    assert!(format!("{error:?}").contains("only 14 vNPT"), "{error:?}");
+    assert!(wallet.pending().await.is_empty());
+
+    // Only the vault of 10 holds 7. While a withdrawal spends it, every other
+    // one takes the vault of 6, of which a withdrawal of 6 leaves nothing. Once
+    // the user rejects the first, another one may spend the vault of 10.
+    let first = ask("vault_withdraw", json!([nau(7)])).await.unwrap();
+    for _ in 0..10 {
+        let second = ask("vault_withdraw", json!([nau(6)])).await.unwrap();
+        let pending = wallet.pending().await;
+        let pending = pending.iter().find(|pending| pending.id == second).unwrap();
+        assert!(leaving(&pending.summary).is_empty());
+        let _: Value = wallet.ok("defi_cancel", json!([second])).await;
+    }
+    let _: Value = wallet.ok("defi_cancel", json!([first])).await;
+    ask("vault_withdraw", json!([nau(7)])).await.unwrap();
+    approve().await;
+    // The vaults now hold 3 and 6. A withdrawal of all that one holds leaves
+    // no vault behind.
+    holds(7, 6).await;
+    ask("vault_withdraw", json!([nau(6)])).await.unwrap();
+    let [pending] = wallet.pending().await.try_into().unwrap();
+    assert!(leaving(&pending.summary).is_empty());
+    approve().await;
+    holds(1, 3).await;
+}
+
+/// `neptune-sofun` and its client deposit and withdraw with the wallet's
+/// programs, as the README says.
+#[tokio::test(flavor = "multi_thread")]
+async fn neptune_sofun_works_through_the_command_line() {
+    let setup = Setup::new().await;
+    let user = Programs::new(&setup).await;
+    let _wallet = user.start_wallet("").await;
+    let port = free_port().await;
+    let command = |program: &str| {
+        let mut command = Command::new(program);
+        command
+            .args(["--network", "regtest", "--data-dir"])
+            .arg(&setup.data_dir)
+            .arg(format!("--port={port}"))
+            .kill_on_drop(true);
+        command
+    };
+    let _sofun = command(env!("CARGO_BIN_EXE_neptune-sofun"))
+        .arg(format!("--plugin-address={}", setup.defi))
+        .arg(format!("--wallet-port={}", user.port))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let sofun = |args: &'static [&'static str]| {
+        let mut command = command(env!("CARGO_BIN_EXE_neptune-sofun-cli"));
+        async move { result(command.args(args).output().await.unwrap()) }
+    };
+
+    eventually("neptune-sofun says that it is not connected", || async {
+        let (success, output) = sofun(&["balance"]).await;
+        assert!(!success, "{output}");
+        output.contains("connect sofun").then_some(())
+    })
+    .await;
+    user.ok(&["connect", "sofun"]).await;
+    let (success, error) = sofun(&["deposit", "."]).await;
+    assert!(!success && error.contains("not an amount"), "{error}");
+
+    for (args, height, available, largest) in [
+        (&["deposit", "2.5"], 5, "2.5 vNPT", "2.5 NPT"),
+        (&["withdraw", "1"], 6, "1.5 vNPT", "1.5 NPT"),
+    ] {
+        let (success, output) = sofun(args).await;
+        assert!(success, "{output}");
+        // The last line is the command that approves the transaction.
+        let approval = output.lines().last().unwrap();
+        let approval = approval.strip_prefix("neptune-defi-wallet-cli ").unwrap();
+        let approval: Vec<_> = approval.split(' ').collect();
+        let (success, output) = user.cli_typing(&approval, "y\n").await;
+        assert!(success, "{output}");
+        setup.wait_for_mempool(1).await;
+        setup.mine_mempool().await;
+        user.wait_for_history(&format!("status: confirmed in block {height}"))
+            .await;
+        eventually("the balance changes", || async {
+            let (success, balance) = sofun(&["balance"]).await;
+            assert!(success, "{balance}");
+            (field(&balance, "available") == available
+                && field(&balance, "most in one withdrawal") == largest)
+                .then_some(())
+        })
+        .await;
+    }
 }

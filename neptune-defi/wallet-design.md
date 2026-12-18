@@ -1,7 +1,9 @@
 # The defi wallet, `neptune-defi-wallet`
 
-Status: steps 1 to 11 of the implementation plan (§8) are implemented. The
-code is in `neptune-wallet`, `neptune-defi/src/chain.rs` and `neptune-defi/src/wallet/`.
+Status: steps 1 to 12 of the implementation plan (§8) are implemented, but for
+what step 12 says is missing. The code is in `neptune-wallet`,
+`neptune-defi/src/chain.rs`, `neptune-defi/src/wallet/` and
+`neptune-defi/src/vault/`.
 Last updated: 2026-12-18.
 
 ---
@@ -833,6 +835,18 @@ type script's rules. So a withdrawal of less than the chosen vault holds
 outputs a new vault with the rest, announced like every vault, and a
 withdrawal of more than any one vault holds takes several transactions.
 
+The user asks for deposits, withdrawals and vNPT sends with
+`neptune-sofun-cli`, which calls the methods `vault_*` that `neptune-sofun`
+serves as JSON-RPC on 127.0.0.1:9804, with a cookie of its own. The same server
+describes vNPT and vaults to the wallet. The user approves the transactions in
+the wallet.
+
+`neptune-sofun` keeps the vaults only in memory. At every start it reads the
+chain again, from a height the user can give, and withdraws nothing until it
+reached the tip. It also forgets which vaults its unconfirmed transactions
+spend, so a withdrawal after a restart may choose such a vault, and then only
+one of the two transactions can be confirmed.
+
 ## 5. Transactions
 
 ### 5.1 Building
@@ -985,6 +999,20 @@ proofs were made by `neptune-prover`, one process per proof, and the run had
 `RAYON_NUM_THREADS=10` and `TVM_LDE_TRACE=no_cache`. `Advance` was not
 measured. At the target block interval of 588 seconds, 23 minutes is 2.4 blocks
 on average, so a transaction of 10 such inputs is usually advanced once.
+
+Measured on 2026-12-18 in the same way, by the ignored test
+`vault_pipeline_cost` in `vault.rs`:
+
+| | Deposit | Withdrawal that leaves a rest |
+|---|---|---|
+| Inputs | NPT | NPT, vNPT, the vault |
+| Outputs | NPT, vNPT, the vault | NPT twice, vNPT, the vault |
+| Forge in all | 219 s | 435 s |
+| `Fix` | 61 s | 42 s |
+| In all | 4 minutes 40 s | 7 minutes 59 s |
+| Peak memory | 12.6 GiB | 24.8 GiB |
+
+The NPT and vNPT inputs are under the ML-DSA-44 lock script.
 
 Once the node has the transaction, it is the node's. It admits it at
 `UpgradePriority::Critical`, as it does every transaction submitted over RPC,
@@ -1255,7 +1283,8 @@ Each phase ends with its tests passing and is committed separately.
    never chooses a vault that an unconfirmed transaction of its own spends;
    catching up finds exactly the vaults that following the chain finds; on
    RegTest with `--tx-proof-upgrading`, a deposit and a withdrawal are
-   confirmed.
+   confirmed. *Missing:* the RegTest run uses mock proofs. That both kinds can be
+   proven is shown apart from a node, by `vault_pipeline_cost`.
 13. **Requests between plugins.** The handshake's list of requests a plugin
     answers, and `neptune-defi` relaying a request and its response. Tests: a
     request reaches the plugin that answers it and the response returns; a

@@ -74,18 +74,18 @@ enum Command {
         address: String,
 
         /// The amount, in NPT.
-        #[clap(value_parser = parse_amount)]
+        #[clap(value_parser = api::parse_amount)]
         amount: NativeCurrencyAmount,
 
         /// The fee, in NPT, instead of the default one.
-        #[clap(long, value_parser = parse_amount)]
+        #[clap(long, value_parser = api::parse_amount)]
         fee: Option<NativeCurrencyAmount>,
     },
 
     /// Merge the smallest UTXOs into one, so that one transaction can pay more.
     Consolidate {
         /// The fee, in NPT, instead of the default one.
-        #[clap(long, value_parser = parse_amount)]
+        #[clap(long, value_parser = api::parse_amount)]
         fee: Option<NativeCurrencyAmount>,
     },
 
@@ -133,13 +133,6 @@ enum Command {
         #[clap(value_parser = parse_id)]
         id: Digest,
     },
-}
-
-fn parse_amount(typed: &str) -> Result<NativeCurrencyAmount, String> {
-    if !typed.contains(|character: char| character.is_ascii_digit()) {
-        return Err("not an amount".to_owned());
-    }
-    NativeCurrencyAmount::coins_from_str(typed).map_err(|error| error.to_string())
 }
 
 fn parse_id(typed: &str) -> Result<Digest, String> {
@@ -385,9 +378,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
 
 /// `amount` in NPT, exact to the last nau, without trailing zeros.
 fn npt(amount: RpcNativeCurrencyAmount) -> String {
-    let digits = amount.0.display_lossless();
-    let digits = digits.trim_end_matches('0').trim_end_matches('.');
-    format!("{digits} NPT")
+    format!("{} NPT", api::exact(amount.0))
 }
 
 fn date(timestamp: Option<Timestamp>) -> String {

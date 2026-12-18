@@ -5,6 +5,8 @@
 //! coins are tokens, each of which can be redeemed against any vault. Vaulted
 //! NPT is [`Vault::vnpt`].
 
+pub mod open;
+pub mod service;
 mod tasm;
 
 use std::sync::OnceLock;
@@ -357,14 +359,20 @@ impl VaultAnnouncement {
 
 #[cfg(test)]
 mod tests {
+    use neptune_consensus::chaintx::forge::forge;
+    use neptune_consensus::consensus_rule_set::ConsensusRuleSet;
+    use neptune_consensus::proof_abstractions::triton_vm_job_queue::vm_job_queue;
     use neptune_consensus::transaction::lock_script::LockScriptAndWitness;
     use neptune_consensus::transaction::primitive_witness::PrimitiveWitness;
     use neptune_consensus::transaction::primitive_witness::UnknownTypeScript;
     use neptune_consensus::transaction::primitive_witness::WitnessValidationError;
     use neptune_consensus::transaction::transaction_kernel::TransactionKernelModifier;
     use neptune_consensus::transaction::transaction_kernel::TransactionKernelProxy;
+    use neptune_consensus::transaction::validity::single_proof::fix_link_tx;
+    use neptune_consensus::transaction::validity::single_proof::SingleProof;
     use neptune_mutator_set::msa_and_records::MsaAndRecords;
     use neptune_primitives::mast_hash::MastHash;
+    use neptune_primitives::network::Network;
     use neptune_primitives::timestamp::Timestamp;
     use proptest::collection::vec;
     use proptest::prelude::*;
@@ -374,6 +382,9 @@ mod tests {
     use test_strategy::proptest;
 
     use super::*;
+    use crate::wallet::prove::link_primitive_witness;
+    use crate::wallet::prove::proof_job_options;
+    use crate::wallet::signing::SigningKey;
 
     /// The largest amount, which is also the largest a vault may hold.
     const MAX: i128 = NativeCurrencyAmount::MAX_NAU;
@@ -1035,6 +1046,73 @@ mod tests {
             ),
             "{rejection:?}"
         );
+    }
+
+    /// The time that proving a deposit, or a withdrawal if the environment
+    /// variable `WITHDRAW` is set, takes through the chain pipeline, by
+    /// `neptune-prover`. Every input but the vault is under the ML-DSA-44 lock
+    /// script, as those of a 24-word phrase are.
+    ///
+    /// Build `neptune-prover` in release mode first, and run this in release
+    /// mode, with `--ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a measurement, not an assertion"]
+    async fn vault_pipeline_cost() {
+        let rules = ConsensusRuleSet::HardforkDelta;
+        let key = SigningKey::from_seed(&rand::random());
+        let lock = key.public_key().lock_script();
+        let locked = |coin: Coin| Utxo::new(lock.lock_script().hash(), vec![coin]);
+        let npt = |amount| locked(Coin::new_native_currency(nau(amount)));
+        let token = |amount| locked(Vault::vnpt().token(nau(amount)));
+        let (inputs, outputs) = if std::env::var_os("WITHDRAW").is_some() {
+            (
+                vec![npt(5), token(8), vault(10)],
+                vec![npt(5), npt(7), token(1), vault(3)],
+            )
+        } else {
+            (vec![npt(15)], vec![npt(5), token(10), vault(10)])
+        };
+        let kind = format!("{} inputs, {} outputs", inputs.len(), outputs.len());
+
+        let mut witness = primitive_witness(inputs, outputs, vnpt_witness).unwrap();
+        let signature = key.sign(witness.kernel.mast_hash());
+        let signed = lock.unlock(&key.public_key(), &signature).unwrap();
+        let vault_lock = vault_lock_script().hash();
+        for (utxo, unlock) in witness
+            .input_utxos
+            .utxos
+            .iter()
+            .zip(&mut witness.lock_scripts_and_witnesses)
+        {
+            if utxo.lock_script_hash() != vault_lock {
+                *unlock = signed.clone();
+            }
+        }
+        witness.validate().await.unwrap();
+
+        let start = std::time::Instant::now();
+        let link_tx = forge(
+            &link_primitive_witness(witness),
+            SingleProof::new(rules).hash(),
+            rules,
+            vm_job_queue(),
+            proof_job_options(Network::Main),
+        )
+        .await
+        .unwrap();
+        println!("{kind}: forged in {:?}", start.elapsed());
+
+        let start = std::time::Instant::now();
+        let transaction = fix_link_tx(
+            link_tx,
+            rules,
+            vm_job_queue(),
+            proof_job_options(Network::Main),
+        )
+        .await
+        .unwrap();
+        println!("{kind}: fixed in {:?}", start.elapsed());
+        assert!(transaction.is_valid(Network::Main, rules).await);
     }
 
     /// A real proof that the lock script halts is valid for any kernel. Running
