@@ -13,6 +13,8 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use neptune_consensus::transaction::utxo::Utxo;
+use neptune_consensus::type_scripts::known_type_scripts::is_known_type_script;
 use neptune_mutator_set::addition_record::AdditionRecord;
 use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
 use neptune_primitives::network::Network;
@@ -43,6 +45,18 @@ const ML_DSA_KEY_TYPES: [KeyType; 2] = [KeyType::Generation, KeyType::ViewingAdd
 
 /// The public key of an account's signing key at an index.
 pub type PublicKeys = Box<dyn Fn(u64) -> PublicKey + Send + Sync>;
+
+/// Whether the coins of `utxo` of type scripts that `neptune-core` knows have
+/// valid states.
+fn known_coins_are_valid(utxo: &Utxo) -> bool {
+    let known = utxo
+        .coins()
+        .iter()
+        .filter(|coin| is_known_type_script(coin.type_script_hash))
+        .cloned()
+        .collect();
+    Utxo::new(utxo.lock_script_hash(), known).all_type_script_states_are_valid()
+}
 
 /// The key that receives a transaction's change.
 #[derive(Debug, Clone)]
@@ -338,15 +352,18 @@ impl Scanner {
             .unwrap_or_default();
         self.derive_keys();
 
-        // As in `neptune-core`'s wallet, a UTXO whose type scripts' states
-        // are invalid is not the wallet's, and every leaf whose addition
-        // record is that of a UTXO found is one.
+        // A UTXO with an invalid coin of a type script that `neptune-core`
+        // knows can never be spent, so it is not the wallet's, as in
+        // `neptune-core`'s wallet. Whether a coin of another type script is
+        // valid, only its contract can tell, so a UTXO that carries one is
+        // kept. Every leaf whose addition record is that of a UTXO found is
+        // one.
         let incoming: HashMap<AdditionRecord, IncomingUtxo> = announced
             .into_iter()
             .map(|(_, _, incoming)| incoming)
             .chain(guessed)
             .chain(composed)
-            .filter(|incoming| incoming.utxo.all_type_script_states_are_valid())
+            .filter(|incoming| known_coins_are_valid(&incoming.utxo))
             .map(|incoming| (incoming.addition_record(), incoming))
             .collect();
         let leafs = (block.first_leaf_index..)
@@ -381,7 +398,7 @@ impl Scanner {
 pub(crate) mod tests {
     use neptune_consensus::block::guesser_receiver_data::GuesserReceiverData;
     use neptune_consensus::transaction::announcement::Announcement;
-    use neptune_consensus::transaction::utxo::Utxo;
+    use neptune_consensus::transaction::utxo::Coin;
     use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
     use neptune_mutator_set::commit;
     use neptune_primitives::block_height::BlockHeight;
@@ -419,6 +436,17 @@ pub(crate) mod tests {
         index: u64,
         variant: bool,
     ) -> (AdditionRecord, Announcement) {
+        let coin = Coin::new_native_currency(NativeCurrencyAmount::coins(1));
+        pay_coins(key_type, index, variant, vec![coin])
+    }
+
+    /// A UTXO of `coins`, paid as [`pay`] pays.
+    pub(crate) fn pay_coins(
+        key_type: KeyType,
+        index: u64,
+        variant: bool,
+        coins: Vec<Coin>,
+    ) -> (AdditionRecord, Announcement) {
         let (seed_manager, public_keys) = account();
         let ml_dsa_key = seed_manager.ml_dsa_key(key_type, index, &public_keys(index));
         let lock_script_hash = if variant {
@@ -426,7 +454,7 @@ pub(crate) mod tests {
         } else {
             ml_dsa_key.key().lock_script_hash()
         };
-        let utxo = Utxo::new_native_currency(lock_script_hash, NativeCurrencyAmount::coins(1));
+        let utxo = Utxo::new(lock_script_hash, coins);
         let payload = UtxoNotificationPayload::new(utxo.clone(), rand::random());
         let address = ml_dsa_key.key().to_address();
 

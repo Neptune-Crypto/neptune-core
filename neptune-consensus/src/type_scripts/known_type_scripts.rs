@@ -30,7 +30,9 @@ pub fn match_type_script_and_generate_witness(
     Some(type_script_and_witness)
 }
 
-pub(crate) fn is_known_type_script(type_script_hash: Digest) -> bool {
+/// Whether the type script is one that this crate defines: the native
+/// currency's or the time lock's.
+pub fn is_known_type_script(type_script_hash: Digest) -> bool {
     type_script_hash == NativeCurrency.hash() || type_script_hash == TimeLock.hash()
 }
 

@@ -439,8 +439,9 @@ UTXOs notified off-chain cannot be recovered from a phrase by either wallet.
 `neptune-core` keeps their randomness in `incoming_randomness.dat`; this wallet
 imports that file on request.
 
-The wallet accepts a UTXO whose coins are NPT, `NativeCurrency` and
-`TimeLock`, or of a type script that a plugged-in contract registered (§3.4).
+The wallet keeps every UTXO paid to its keys, whatever coins it carries (§3.4),
+unless a coin of `NativeCurrency` or `TimeLock` in it has an invalid state, since
+no one can spend that UTXO.
 
 ### 3.2 Spends
 
@@ -467,7 +468,9 @@ wallet then tracks UTXOs under its own keys that carry their coins as it tracks
 NPT: it finds them, notices when they are spent, and spends them. What the
 coins mean is the contract's. A UTXO that carries a coin of no registered type
 script is kept and reported, not spent, so that registering its contract later
-makes it spendable without a rescan.
+makes it spendable without a rescan. The wallet reports such a coin by its type
+script hash and its state, and counts any NPT in the same UTXO apart from the NPT
+it can spend.
 
 ### 3.5 State
 
@@ -818,7 +821,7 @@ The methods are in the namespace `defi`, and contracts will plug in through more
 | Method | Takes | Returns |
 |---|---|---|
 | `defi_status` | | the network, the block applied last, the node's height, and whether the wallet has caught up |
-| `defi_balance` | | what is available, what is time-locked, and what unconfirmed transactions hold |
+| `defi_balance` | | the NPT that is available, that is time-locked, that unconfirmed transactions hold, and that shares a UTXO with other coins; and the other coins by type script (§3.4) |
 | `defi_receive` | | an address to receive a payment |
 | `defi_send` | payments, each an address and an amount, and optionally a fee | the transaction's id, its fee and when it retires |
 | `defi_consolidate` | optionally a fee | as `defi_send` |

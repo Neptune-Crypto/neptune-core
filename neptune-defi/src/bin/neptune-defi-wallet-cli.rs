@@ -168,6 +168,16 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             println!("available:   {}", npt(balance.available));
             println!("time-locked: {}", npt(balance.time_locked));
             println!("unconfirmed: {}", npt(balance.unconfirmed));
+            if !balance.other_coins.is_empty() {
+                println!("with others: {}", npt(balance.with_other_coins));
+                println!("Other coins, which the wallet cannot spend:");
+            }
+            for coins in balance.other_coins {
+                println!("  type script {}", coins.type_script_hash.to_hex());
+                for state in coins.states {
+                    println!("    state {state}");
+                }
+            }
         }
         Command::Receive => {
             let receive: api::Receive = client.call("defi_receive", json!([])).await?;
@@ -232,6 +242,9 @@ fn print_history(history: api::History) {
     println!("Received:");
     for received in history.received {
         let mut notes = String::new();
+        if !received.other_coins.is_empty() {
+            notes += &format!(", other coins: {}", received.other_coins.len());
+        }
         if received.is_change {
             notes += ", change";
         }

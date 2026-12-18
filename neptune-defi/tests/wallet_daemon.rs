@@ -604,8 +604,8 @@ async fn a_transaction_can_be_cancelled_until_it_is_submitted() {
     setup.wait_for_mempool(1).await;
 
     let after = wallet.balance().await;
-    let sum = |balance: api::Balance| balance.available.0 + balance.unconfirmed.0;
-    assert_eq!(sum(balance), sum(after));
+    let sum = |balance: &api::Balance| balance.available.0 + balance.unconfirmed.0;
+    assert_eq!(sum(&balance), sum(&after));
     assert!(after.available.0 > NativeCurrencyAmount::coins(0));
 }
 

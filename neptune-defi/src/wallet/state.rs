@@ -22,7 +22,9 @@ use aes_gcm::aead::Payload;
 use aes_gcm::Nonce;
 use neptune_consensus::transaction::announcement::Announcement;
 use neptune_consensus::transaction::transaction_kernel::TransactionKernel;
+use neptune_consensus::transaction::utxo::Coin;
 use neptune_consensus::transaction::utxo::Utxo;
+use neptune_consensus::type_scripts::known_type_scripts::is_known_type_script;
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
 use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
 use neptune_primitives::timestamp::Timestamp;
@@ -60,6 +62,16 @@ pub struct WalletUtxo {
 }
 
 impl WalletUtxo {
+    /// The UTXO's coins of type scripts that `neptune-core` does not know,
+    /// such as tokens. A UTXO that carries one is not spent, since the wallet
+    /// cannot compute the witness that its type script takes.
+    pub fn other_coins(&self) -> impl Iterator<Item = &Coin> + '_ {
+        self.utxo
+            .coins()
+            .iter()
+            .filter(|coin| !is_known_type_script(coin.type_script_hash))
+    }
+
     fn new(found: FoundUtxo, found_in: BlockId) -> Self {
         Self {
             absolute_index_set: found.absolute_index_set(),
