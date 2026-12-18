@@ -1504,7 +1504,8 @@ states:
 - a **vault marker** `vault`, which marks the UTXO carrying it.
 
 A **vault** is a UTXO whose lock script is `VaultLockScript`, a program that
-halts on every input, and whose coins are exactly `Vaultee(v)` and
+reads the transaction kernel's MAST hash and halts whatever it is, and whose
+coins are exactly `Vaultee(v)` and
 `Vault(Vaultee, Policy) vault`. `v` is the vault's **holding**. A **vault
 announcement** of a vault is an announcement, under a flag of its own, of the
 vault's UTXO, sender randomness `sr` and receiver preimage `rp`.
