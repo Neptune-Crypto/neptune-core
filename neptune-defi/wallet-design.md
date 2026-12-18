@@ -1,6 +1,6 @@
 # The defi wallet, `neptune-defi-wallet`
 
-Status: steps 1 to 6, and the proving and submitting of step 7, of the implementation plan (§8) are implemented, in
+Status: steps 1 to 7 of the implementation plan (§8) are implemented, in
 `neptune-wallet`, `neptune-defi/src/chain.rs` and `neptune-defi/src/wallet/`.
 Last updated: 2026-12-17.
 
@@ -682,15 +682,37 @@ announcement is public and `neptune-core`'s wallet sets none, so it shows that
 another wallet built the transaction. The hour is full so that it does not also
 show when.
 
-A transaction the wallet builds reserves its inputs, so that the next one
-spends others; two transactions spending one UTXO conflict, and only one is
-confirmed. A reservation clears when a block spends one of its inputs or when
-the transaction retires, at the first block whose timestamp is at least `t`. It
-comes back when that block is rolled back, and is saved with the state. The caller
-releases the reservation of a transaction it will not submit. The change of
-an unconfirmed transaction has no leaf yet, so it is not spendable until the
+The wallet records every transaction it builds: the payments asked for, the fee,
+the timestamp, the inputs' absolute index sets, the announcements, `t`, whether
+it was submitted, and its *outcome*, which is none until a block decides it. The
+first of these that holds for a block is the outcome:
+
+1. **Confirmed**, if the block spends all the inputs and contains all the
+   announcements.
+2. **Conflicted**, if the block spends any of the inputs: another transaction
+   did, such as one of a second copy of the wallet.
+3. **Retired**, if the block's timestamp is at least `t`.
+
+An outcome names its block, and is undone when that block is rolled back. The
+announcements tell the transaction from another with the same inputs, since
+among them is the encrypted notification of an output, with its random sender
+randomness; updating, merging and chaining a transaction keep its announcements
+and its absolute index sets. The outputs are not compared: if a recipient spends
+a payment before it is confirmed, `Chain` cancels the output, and the block does
+not show it.
+
+The inputs of a transaction without an outcome are reserved: the wallet's next
+transaction spends others, since of two transactions spending one UTXO only one
+is confirmed. The caller releases a transaction it will not submit, which drops
+its record; one that was submitted cannot be released. The change of an
+unconfirmed transaction has no leaf yet, so it is not spendable until the
 transaction is confirmed; when the wallet refuses a send for want of funds, it
-says how much its reservations hold.
+says how much its unconfirmed transactions hold.
+
+The records are saved with the state, so the state file shows whom the account
+paid. They are not on the chain, so a wallet restored from its phrase does not
+have them. After a reorganization deeper than the driver follows, the wallet
+scans the chain again and keeps them.
 
 ### 5.2 Proving and submitting
 
@@ -712,10 +734,14 @@ never sends a primitive witness: it reveals the transaction's secrets.
    on.
 3. **Fix.** The wallet turns the proof into a single proof, which leaves 2
    blocks for `Fix` and submission.
-4. **Submit.** If the node refuses the transaction, or is shutting down, no one
-   has it, and the wallet releases its reservation. If the call fails
-   otherwise, the node may have it, and the reservation stays until the
-   transaction is confirmed or retires.
+4. **Submit.** The wallet records the transaction as submitted and saves its
+   state before it sends the transaction, and does not send it if saving fails,
+   so it never loses track of a transaction that a node may have. If the node
+   refuses the transaction, or is shutting down, no one has it, and the wallet
+   drops its record. If the call fails otherwise, the node may have it, and the
+   record stays until a block decides it; a refusal of a later attempt then
+   proves nothing, and the record stays too. A transaction not submitted when
+   the wallet stops is dropped, since its proof is not saved.
 
 The wallet stops if proving takes so long that the transaction retires within
 4 hours and 5 minutes, since no node would then admit it.
@@ -747,8 +773,8 @@ does whether or not it runs with `--tx-proof-upgrading`.
 
 The wallet submits a transaction once and never builds it again by itself. A
 transaction that left the mempool, because it was evicted or never reached it,
-may still be held by another node, so it counts as unconfirmed until it is
-confirmed or retires (§5.1). When it retires, the wallet reports that it was not
+may still be held by another node, so it counts as unconfirmed until a block
+decides it (§5.1). When it retires, the wallet reports that it was not
 confirmed, with the number of blocks since: only a reorganization past the
 block at which it retired could still confirm it. The user then decides whether
 to send again.
@@ -881,17 +907,19 @@ Each phase ends with its tests passing and is committed separately.
    primitive witness; change goes to a viewing-address key; selection takes the
    largest UTXOs up to the input cap and refuses an amount beyond them;
    a second transaction spends none of the first's reserved inputs, and
-   does once the first's reservation is released or cleared by a block; a
-   transaction retires at a full hour, 6 to 7 hours after its timestamp, and its
-   reservation clears at a block with that timestamp and not one before it;
+   does once the first is released or a block decides it; a
+   transaction retires at a full hour, 6 to 7 hours after its timestamp;
    `consolidate` merges the smallest UTXOs into one; the default fee passes both
    thresholds at 1 input and at the cap, and `--fee` overrides it.
 7. **Proving and submitting.** `Forge`, `Advance` and `Fix`, and
    `wallet_submitTransaction`. Tests, on RegTest: a send is confirmed; so is one
    during whose proving 3 blocks arrived, after it is advanced to the tip; one
-   that is 4 blocks behind at submission is refused, and its reservation
-   released. Then the wallet's state keeps its submitted transactions and
-   reports each confirmed, retired, or spent by another transaction.
+   that is 4 blocks behind at submission is refused, and its record dropped.
+   Every transaction is reported confirmed, conflicted or retired (§5.1). Tests:
+   each outcome, also after a reorganization from each to each; a payment that
+   its recipient spent before it was confirmed; two copies of a wallet spending
+   the same inputs; a submission without an answer, then a restart, then a
+   refusal, of a transaction confirmed meanwhile; a state that cannot be saved.
 8. **Daemon and client.** The `neptune-defi-wallet` binary on the driver, its
    JSON-RPC interface and cookie, and `neptune-defi-wallet-cli`. Tests: every
    method end to end on RegTest through the command line; a request without

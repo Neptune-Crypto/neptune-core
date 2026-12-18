@@ -1,13 +1,14 @@
 //! The wallet's UTXOs, kept in step with the chain by a [`Driver`], and saved
 //! between runs.
 //!
-//! The state of one account is its UTXOs, spent and unspent, its scanner's
-//! window, and the blocks its driver applied. [`save`] writes these to a file
+//! The state of one account is its UTXOs, spent and unspent, the transactions
+//! it sent and what became of them, its scanner's window, and the blocks its
+//! driver applied. [`save`] writes these to a file
 //! and [`load`] reads them back, so that a restarted wallet catches up from
 //! the block it applied last.
 //!
-//! The file reveals the account's balance and which transactions spend its
-//! UTXOs, so only the user may read it, and when the key file is encrypted,
+//! The file reveals the account's balance, which transactions spend its UTXOs,
+//! and whom the account paid, so only the user may read it, and when the key file is encrypted,
 //! the state file is encrypted too, under the key file's [`StateKey`].
 
 use std::collections::HashMap;
@@ -19,9 +20,10 @@ use std::path::Path;
 use aes_gcm::aead::Aead;
 use aes_gcm::aead::Payload;
 use aes_gcm::Nonce;
-use neptune_consensus::transaction::primitive_witness::PrimitiveWitness;
+use neptune_consensus::transaction::announcement::Announcement;
 use neptune_consensus::transaction::transaction_kernel::TransactionKernel;
 use neptune_consensus::transaction::utxo::Utxo;
+use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
 use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
 use neptune_primitives::timestamp::Timestamp;
 use neptune_wallet::address::KeyType;
@@ -70,34 +72,100 @@ impl WalletUtxo {
     }
 }
 
-/// The inputs of a transaction the wallet built, which no further
-/// transaction of the wallet's spends until the reservation clears or is
-/// released.
-///
-/// A reservation clears when a block spends one of its inputs: the
-/// transaction was confirmed, or another spent an input and the transaction
-/// can no longer be. It also clears when the transaction retires, which is at
-/// the first block whose timestamp is at least `retirement`: a block's
-/// timestamp exceeds its parent's, and no block whose timestamp exceeds
-/// `retirement` may confirm the transaction, so no descendant of that block
-/// can.
+/// A payment to someone, as the user asked for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Reservation {
+pub struct Payment {
+    /// The recipient's address, encoded for the wallet's network.
+    pub address: String,
+    pub amount: NativeCurrencyAmount,
+}
+
+/// What became of a transaction, according to the blocks applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Outcome {
+    /// The block contains the transaction.
+    Confirmed,
+
+    /// The block spends an input of the transaction without containing the
+    /// transaction, so no descendant of the block can contain it.
+    Conflicted,
+
+    /// The block's timestamp is at least the transaction's retirement. A
+    /// block's timestamp exceeds its parent's, and no block whose timestamp
+    /// exceeds the retirement may contain the transaction, so no descendant
+    /// of the block can.
+    Retired,
+}
+
+/// A transaction the wallet built. No other transaction of the wallet's
+/// spends its inputs if and only if it has no outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentTransaction {
+    /// The payments asked for; none for a consolidation.
+    pub payments: Vec<Payment>,
+    pub fee: NativeCurrencyAmount,
+    pub timestamp: Timestamp,
+
     pub inputs: Vec<AbsoluteIndexSet>,
+    pub announcements: Vec<Announcement>,
 
     /// When the transaction retires, if it does.
     pub retirement: Option<Timestamp>,
 
-    pub cleared_in: Option<BlockId>,
+    /// Whether a node may have the transaction. It is set, and saved, before
+    /// the transaction is first sent.
+    pub submitted: bool,
+
+    /// What became of the transaction, and the block that decided it. A
+    /// reorganization that removes the block removes the outcome.
+    pub outcome: Option<(Outcome, BlockId)>,
 }
 
-/// The UTXOs of one account, the reservations of its own transactions'
-/// inputs, and the scanner that finds them.
+impl SentTransaction {
+    /// Whether this is the record of the transaction with kernel `kernel`,
+    /// whichever mutator set it was updated to: that changes neither the
+    /// absolute index sets of its inputs nor its announcements.
+    fn is_of(&self, kernel: &TransactionKernel) -> bool {
+        self.inputs == inputs_of(kernel) && self.announcements == kernel.announcements
+    }
+
+    /// What `block` makes of this transaction, if it decides it.
+    ///
+    /// The block contains the transaction if and only if it spends all the
+    /// inputs and contains all the announcements. The announcements tell the
+    /// transaction from another one with the same inputs, since among them is
+    /// the encrypted notification of an output, with its random sender
+    /// randomness. The outputs are not compared: if the recipient spends an
+    /// output before it is confirmed, chaining the two transactions cancels
+    /// it, and the block does not show it.
+    fn decided_by(&self, block: &ObservedBlock) -> Option<Outcome> {
+        let is_spent = |input| block.spent.contains(input);
+        if self.inputs.iter().any(is_spent) {
+            let is_contained = self.inputs.iter().all(is_spent)
+                && self
+                    .announcements
+                    .iter()
+                    .all(|announcement| block.announcements.contains(announcement));
+            return Some(if is_contained {
+                Outcome::Confirmed
+            } else {
+                Outcome::Conflicted
+            });
+        }
+
+        self.retirement
+            .is_some_and(|retirement| retirement <= block.timestamp)
+            .then_some(Outcome::Retired)
+    }
+}
+
+/// The UTXOs of one account, the transactions it sent, and the scanner that
+/// finds the UTXOs.
 #[derive(Debug)]
 pub struct WalletState {
     scanner: Scanner,
     utxos: Vec<WalletUtxo>,
-    reservations: Vec<Reservation>,
+    transactions: Vec<SentTransaction>,
 }
 
 impl WalletState {
@@ -107,47 +175,67 @@ impl WalletState {
         Self {
             scanner,
             utxos: vec![],
-            reservations: vec![],
+            transactions: vec![],
         }
     }
 
-    /// The reservations, cleared or not, in the order they were made.
-    pub fn reservations(&self) -> &[Reservation] {
-        &self.reservations
+    /// The transactions the wallet built, in the order it built them, but for
+    /// those it did not send.
+    pub fn transactions(&self) -> &[SentTransaction] {
+        &self.transactions
     }
 
-    /// The absolute index sets of the inputs that a reservation holds.
+    /// The absolute index sets of the inputs of the transactions without an
+    /// outcome, which no other transaction may spend.
     pub fn reserved(&self) -> HashSet<AbsoluteIndexSet> {
-        self.reservations
+        self.transactions
             .iter()
-            .filter(|reservation| reservation.cleared_in.is_none())
-            .flat_map(|reservation| reservation.inputs.iter().copied())
+            .filter(|transaction| transaction.outcome.is_none())
+            .flat_map(|transaction| transaction.inputs.iter().copied())
             .collect()
     }
 
-    /// Reserve the inputs of `witness`, a transaction the wallet built.
-    pub fn reserve(&mut self, witness: &PrimitiveWitness) {
-        self.reserve_inputs(
-            inputs_of(&witness.kernel),
-            witness.kernel.earliest_retirement(),
-        );
-    }
-
-    fn reserve_inputs(&mut self, inputs: Vec<AbsoluteIndexSet>, retirement: Option<Timestamp>) {
-        self.reservations.push(Reservation {
-            inputs,
-            retirement,
-            cleared_in: None,
+    /// Record the transaction with kernel `kernel`, which the wallet built to
+    /// make `payments`, and so reserve its inputs.
+    pub fn record(&mut self, kernel: &TransactionKernel, payments: Vec<Payment>) {
+        self.transactions.push(SentTransaction {
+            payments,
+            fee: kernel.fee,
+            timestamp: kernel.timestamp,
+            inputs: inputs_of(kernel),
+            announcements: kernel.announcements.clone(),
+            retirement: kernel.earliest_retirement(),
+            submitted: false,
+            outcome: None,
         });
     }
 
-    /// Release the reservation of the inputs of `transaction`, which the
-    /// wallet built and will not submit, so that other transactions may
-    /// spend them.
-    pub fn release(&mut self, transaction: &TransactionKernel) {
-        let inputs = inputs_of(transaction);
-        self.reservations
-            .retain(|reservation| reservation.cleared_in.is_some() || reservation.inputs != inputs);
+    /// The record of the transaction with kernel `kernel`.
+    pub(super) fn transaction_mut(
+        &mut self,
+        kernel: &TransactionKernel,
+    ) -> Option<&mut SentTransaction> {
+        self.transactions
+            .iter_mut()
+            .find(|transaction| transaction.is_of(kernel))
+    }
+
+    /// Forget the transaction with kernel `kernel`, which the wallet built
+    /// and will not send, so that others may spend its inputs. A transaction
+    /// that a node may have is kept, since it may still be confirmed.
+    pub fn release(&mut self, kernel: &TransactionKernel) {
+        self.transactions
+            .retain(|transaction| transaction.submitted || !transaction.is_of(kernel));
+    }
+
+    /// Forget every block applied, but not the transactions sent, whose
+    /// outcomes the blocks give again. After a reorganization deeper than the
+    /// driver follows, a new driver with this state scans the chain again.
+    pub fn forget_blocks(&mut self) {
+        self.utxos.clear();
+        for transaction in &mut self.transactions {
+            transaction.outcome = None;
+        }
     }
 
     /// The scanner that finds the account's UTXOs, and knows their keys.
@@ -194,14 +282,11 @@ impl ChainState for WalletState {
                 utxo.spent_in = Some(block.id);
             }
         }
-        for reservation in &mut self.reservations {
-            let retired = reservation
-                .retirement
-                .is_some_and(|retirement| retirement <= block.timestamp);
-            if reservation.cleared_in.is_none()
-                && (retired || reservation.inputs.iter().any(|input| spent.contains(input)))
-            {
-                reservation.cleared_in = Some(block.id);
+        for transaction in &mut self.transactions {
+            if transaction.outcome.is_none() {
+                transaction.outcome = transaction
+                    .decided_by(block)
+                    .map(|outcome| (outcome, block.id));
             }
         }
         self.utxos.extend(
@@ -213,8 +298,8 @@ impl ChainState for WalletState {
     }
 
     /// Every block applied after `ancestor` is higher than it, so the UTXOs
-    /// they created are dropped, and their spends and the reservations they
-    /// cleared undone, by height.
+    /// they created are dropped, and their spends and the outcomes they
+    /// decided undone, by height.
     ///
     /// The scanner's window is not narrowed. A wider window scans more of the
     /// account's own keys, so it finds every UTXO the narrower one finds and
@@ -228,9 +313,9 @@ impl ChainState for WalletState {
                 utxo.spent_in = None;
             }
         }
-        for reservation in &mut self.reservations {
-            if reservation.cleared_in.as_ref().is_some_and(after) {
-                reservation.cleared_in = None;
+        for transaction in &mut self.transactions {
+            if transaction.outcome.is_some_and(|(_, id)| after(&id)) {
+                transaction.outcome = None;
             }
         }
     }
@@ -242,7 +327,7 @@ struct Saved {
     applied: Vec<BlockId>,
     used: Vec<(KeyType, u64)>,
     utxos: Vec<WalletUtxo>,
-    reservations: Vec<Reservation>,
+    transactions: Vec<SentTransaction>,
 }
 
 /// The only version of the state file.
@@ -263,21 +348,30 @@ fn invalid(message: &str) -> io::Error {
 /// Write the state of `driver` to `path`, encrypted under `key` if one is
 /// given.
 ///
+/// A transaction that was not submitted is left out: its proof is not saved, so
+/// it cannot be sent after a restart, and its inputs are spendable again.
+///
 /// The file is a version byte, 1, and a flag byte. If the flag is 0, the
 /// state follows as JSON. If it is 1, a random 12-byte nonce follows, and then
 /// the AES-256-GCM encryption of the JSON under `key`, with its tag, and with
 /// the version and flag bytes as associated data.
 ///
 /// The file is replaced only once the new one is on disk, so a crash leaves
-/// either the old state or the new one. On Unix, only the user may read or
-/// write it.
+/// either the old state or the new one. On Unix, once this returns without an
+/// error, a power failure does not bring the old one back, and only the user
+/// may read or write it.
 pub fn save(driver: &Driver<WalletState>, path: &Path, key: Option<&StateKey>) -> io::Result<()> {
     let state = driver.state();
     let saved = Saved {
         applied: driver.applied().collect(),
         used: state.used().iter().map(|(&t, &n)| (t, n)).collect(),
         utxos: state.utxos.clone(),
-        reservations: state.reservations.clone(),
+        transactions: state
+            .transactions
+            .iter()
+            .filter(|transaction| transaction.submitted)
+            .cloned()
+            .collect(),
     };
     let json = Zeroizing::new(serde_json::to_vec(&saved).map_err(io::Error::other)?);
 
@@ -317,7 +411,19 @@ pub fn save(driver: &Driver<WalletState>, path: &Path, key: Option<&StateKey>) -
     let mut file = options.open(&temporary)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
-    std::fs::rename(&temporary, path)
+    std::fs::rename(&temporary, path)?;
+
+    // The rename itself is on disk only once the directory is.
+    #[cfg(unix)]
+    {
+        let directory = path
+            .parent()
+            .filter(|directory| !directory.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::File::open(directory)?.sync_all()?;
+    }
+
+    Ok(())
 }
 
 /// The driver whose state [`save`] wrote to `path`, with `scanner` to find
@@ -380,7 +486,7 @@ pub fn load(
     let state = WalletState {
         scanner,
         utxos: saved.utxos,
-        reservations: saved.reservations,
+        transactions: saved.transactions,
     };
 
     Ok(Some(Driver::resume(state, saved.applied, depth)))
@@ -434,65 +540,267 @@ mod tests {
         assert_eq!(before, state.utxos());
     }
 
-    /// A reservation clears when a block spends one of its inputs, is in
-    /// force again when that block is rolled back, and is saved with the
-    /// state.
-    #[test]
-    fn a_reservation_clears_with_the_spend_of_an_input() {
-        let mut state = state();
-        let created = creating();
-        state.apply(&created);
-        let input = state.utxos()[0].absolute_index_set;
-        let other = AbsoluteIndexSet::compute(rand::random(), rand::random(), rand::random(), 0);
-        state.reserve_inputs(vec![input, other], None);
-        assert_eq!(HashSet::from([input, other]), state.reserved());
-
-        let spending = spending(&state);
-        state.apply(&spending);
-        assert!(state.reserved().is_empty());
-        assert_eq!(Some(spending.id), state.reservations()[0].cleared_in);
-
-        let mut driver = Driver::resume(state, vec![created.id, spending.id], 10);
-        let directory = std::env::temp_dir()
-            .join("neptune-defi-tests")
-            .join(format!("{:016x}", rand::random::<u64>()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("account-0.json");
-        save(&driver, &path, None).unwrap();
-        let loaded = load(&path, None, scanner(), 10).unwrap().unwrap();
-        assert_eq!(driver.state().reservations(), loaded.state().reservations());
-
-        driver.state_mut().roll_back_to(created.id);
-        assert_eq!(HashSet::from([input, other]), driver.state().reserved());
+    fn index_set() -> AbsoluteIndexSet {
+        AbsoluteIndexSet::compute(rand::random(), rand::random(), rand::random(), 0)
     }
 
-    /// A reservation holds through a block a millisecond before its
-    /// transaction retires, clears at a block with exactly the retirement's
-    /// timestamp, though no block spent its inputs, and is in force again when
-    /// that block is rolled back.
+    fn announcement() -> Announcement {
+        Announcement::new(vec![rand::random(), rand::random()])
+    }
+
+    /// When the transactions of [`sent`] retire.
+    const RETIREMENT: Timestamp = Timestamp::hours(6);
+
+    /// A submitted transaction of two inputs and two announcements.
+    fn sent() -> SentTransaction {
+        SentTransaction {
+            payments: vec![Payment {
+                address: "an address".to_string(),
+                amount: NativeCurrencyAmount::coins(1_000_000),
+            }],
+            fee: NativeCurrencyAmount::from_nau(1),
+            timestamp: Timestamp::default(),
+            inputs: vec![index_set(), index_set()],
+            announcements: vec![announcement(), announcement()],
+            retirement: Some(RETIREMENT),
+            submitted: true,
+            outcome: None,
+        }
+    }
+
+    fn state_with(transactions: Vec<SentTransaction>) -> WalletState {
+        WalletState {
+            transactions,
+            ..state()
+        }
+    }
+
+    fn outcomes(state: &WalletState) -> Vec<Option<Outcome>> {
+        state
+            .transactions()
+            .iter()
+            .map(|transaction| transaction.outcome.map(|(outcome, _)| outcome))
+            .collect()
+    }
+
+    /// A block at `height` that contains `transaction` merged with another
+    /// transaction, in another order, and none of its outputs.
+    fn containing(height: u64, transaction: &SentTransaction) -> ObservedBlock {
+        let mut block = block(height, 0, vec![], vec![index_set()]);
+        block.spent.extend(transaction.inputs.iter().rev());
+        block.announcements = vec![announcement()];
+        block
+            .announcements
+            .extend(transaction.announcements.iter().rev().cloned());
+        block
+    }
+
+    /// A block at `height` that decides `transaction` as `outcome`.
+    fn deciding(height: u64, transaction: &SentTransaction, outcome: Outcome) -> ObservedBlock {
+        match outcome {
+            Outcome::Confirmed => containing(height, transaction),
+            Outcome::Conflicted => block(height, 0, vec![], vec![transaction.inputs[0]]),
+            Outcome::Retired => {
+                let mut block = block(height, 0, vec![], vec![]);
+                block.timestamp = RETIREMENT;
+                block
+            }
+        }
+    }
+
+    const OUTCOMES: [Outcome; 3] = [Outcome::Confirmed, Outcome::Conflicted, Outcome::Retired];
+
+    /// A transaction merged with another is confirmed, even if the block shows
+    /// none of its outputs, as when their recipients spent them already.
     #[test]
-    fn a_reservation_clears_when_its_transaction_retires() {
-        let mut state = state();
-        let created = creating();
-        state.apply(&created);
-        let input = state.utxos()[0].absolute_index_set;
-        let retirement = created.timestamp + Timestamp::hours(6);
-        state.reserve_inputs(vec![input], Some(retirement));
-
-        let mut before = block(2, 10, vec![], vec![]);
-        before.timestamp = retirement - Timestamp::millis(1);
-        state.apply(&before);
-        assert_eq!(HashSet::from([input]), state.reserved());
-
-        let mut at = block(3, 10, vec![], vec![]);
-        at.timestamp = retirement;
-        state.apply(&at);
+    fn a_transaction_is_confirmed_without_its_outputs() {
+        let transaction = sent();
+        let block = containing(1, &transaction);
+        assert!(block.outputs.is_empty());
+        let mut state = state_with(vec![transaction]);
+        state.apply(&block);
+        assert_eq!(
+            Some((Outcome::Confirmed, block.id)),
+            state.transactions()[0].outcome
+        );
         assert!(state.reserved().is_empty());
-        assert_eq!(Some(at.id), state.reservations()[0].cleared_in);
-        assert_eq!(None, state.utxos()[0].spent_in);
+    }
+
+    /// Another transaction that spends one input, or the very same inputs, as
+    /// a second copy of the wallet may build, conflicts with a transaction; so
+    /// does one that also has some of its announcements.
+    #[test]
+    fn another_spend_of_an_input_is_a_conflict() {
+        let transaction = sent();
+        let one_input = block(1, 0, vec![], vec![transaction.inputs[1]]);
+        let same_inputs = block(1, 0, vec![], transaction.inputs.clone());
+        let mut one_announcement = same_inputs.clone();
+        one_announcement.announcements = vec![transaction.announcements[0].clone()];
+        let mut one_input_all_announcements = one_input.clone();
+        one_input_all_announcements.announcements = transaction.announcements.clone();
+
+        for block in [
+            one_input,
+            same_inputs,
+            one_announcement,
+            one_input_all_announcements,
+        ] {
+            let mut state = state_with(vec![transaction.clone()]);
+            state.apply(&block);
+            assert_eq!(
+                Some((Outcome::Conflicted, block.id)),
+                state.transactions()[0].outcome
+            );
+            assert!(state.reserved().is_empty());
+        }
+    }
+
+    /// A block that spends none of a transaction's inputs does not decide it,
+    /// even if someone copied its announcements into the block.
+    #[test]
+    fn copied_announcements_decide_nothing() {
+        let transaction = sent();
+        let mut block = block(1, 0, vec![], vec![index_set()]);
+        block.announcements = transaction.announcements.clone();
+        let mut state = state_with(vec![transaction.clone()]);
+        state.apply(&block);
+        assert_eq!(vec![None], outcomes(&state));
+        assert_eq!(
+            transaction.inputs.into_iter().collect::<HashSet<_>>(),
+            state.reserved()
+        );
+    }
+
+    /// A transaction has no outcome a millisecond before it retires, and is
+    /// retired at a block with exactly the retirement's timestamp, unless that
+    /// block contains it, which it may. One that does not retire never is.
+    #[test]
+    fn a_transaction_retires_at_its_retirement() {
+        let transaction = sent();
+        let mut before = block(1, 0, vec![], vec![]);
+        before.timestamp = RETIREMENT - Timestamp::millis(1);
+        let at = deciding(2, &transaction, Outcome::Retired);
+        assert_eq!(RETIREMENT, at.timestamp);
+        let mut containing = containing(2, &transaction);
+        containing.timestamp = RETIREMENT;
+
+        let mut forever = transaction.clone();
+        forever.retirement = None;
+        let mut state = state_with(vec![transaction, forever]);
+        state.apply(&before);
+        assert_eq!(vec![None, None], outcomes(&state));
+        state.apply(&at);
+        assert_eq!(vec![Some(Outcome::Retired), None], outcomes(&state));
 
         state.roll_back_to(before.id);
-        assert_eq!(HashSet::from([input]), state.reserved());
+        state.apply(&containing);
+        assert_eq!(vec![Some(Outcome::Confirmed); 2], outcomes(&state));
+    }
+
+    /// A reorganization past the block that decided a transaction reserves its
+    /// inputs again, and the new branch may decide it in any way. One that
+    /// leaves the block in place changes nothing.
+    #[test]
+    fn a_reorganization_may_turn_any_outcome_into_any_other() {
+        for first in OUTCOMES {
+            for second in OUTCOMES {
+                let transaction = sent();
+                let ancestor = block(1, 0, vec![], vec![]);
+                let decided = deciding(2, &transaction, first);
+                let mut state = state_with(vec![transaction.clone()]);
+                state.apply(&ancestor);
+                state.apply(&decided);
+                state.roll_back_to(decided.id);
+                assert_eq!(vec![Some(first)], outcomes(&state));
+
+                state.roll_back_to(ancestor.id);
+                assert_eq!(vec![None], outcomes(&state));
+                assert_eq!(2, state.reserved().len());
+
+                let decided = deciding(2, &transaction, second);
+                state.apply(&decided);
+                assert_eq!(Some((second, decided.id)), state.transactions()[0].outcome);
+            }
+        }
+    }
+
+    /// No later block changes an outcome, though the inputs of a retired
+    /// transaction are spent again by the one that replaces it. If a
+    /// reorganization then lets the retired one be confirmed after all, the
+    /// replacement conflicts with it.
+    #[test]
+    fn a_retired_transaction_and_its_replacement_keep_apart() {
+        let retired = sent();
+        let mut replacement = sent();
+        replacement.inputs = retired.inputs.clone();
+        replacement.retirement = Some(RETIREMENT + RETIREMENT);
+
+        let ancestor = block(1, 0, vec![], vec![]);
+        let mut state = state_with(vec![retired.clone()]);
+        state.apply(&ancestor);
+        state.apply(&deciding(2, &retired, Outcome::Retired));
+        assert!(state.reserved().is_empty());
+        state.transactions.push(replacement.clone());
+        state.apply(&containing(3, &replacement));
+        assert_eq!(
+            vec![Some(Outcome::Retired), Some(Outcome::Confirmed)],
+            outcomes(&state)
+        );
+
+        state.roll_back_to(ancestor.id);
+        assert_eq!(2, state.reserved().len());
+        state.apply(&containing(2, &retired));
+        assert_eq!(
+            vec![Some(Outcome::Confirmed), Some(Outcome::Conflicted)],
+            outcomes(&state)
+        );
+    }
+
+    /// A scan of the chain from its start, after a reorganization deeper than
+    /// the driver follows, keeps the transactions and finds their outcomes on
+    /// the new chain, and the UTXOs once.
+    #[test]
+    fn a_new_scan_keeps_the_transactions() {
+        let transactions = vec![sent(), sent(), sent()];
+        let created = creating();
+        let mut state = state_with(transactions.clone());
+        state.apply(&created);
+        state.apply(&deciding(2, &transactions[0], Outcome::Conflicted));
+        state.apply(&deciding(3, &transactions[1], Outcome::Confirmed));
+
+        let mut driver = Driver::new(state, 10);
+        driver.state_mut().forget_blocks();
+        let mut state = driver.into_state();
+        assert!(state.utxos().is_empty());
+        assert_eq!(transactions, state.transactions());
+
+        state.apply(&created);
+        state.apply(&deciding(2, &transactions[0], Outcome::Confirmed));
+        assert_eq!(1, state.utxos().len());
+        assert_eq!(vec![Some(Outcome::Confirmed), None, None], outcomes(&state));
+    }
+
+    /// The state file keeps every submitted transaction as it was, whatever
+    /// its outcome, and leaves out one that was not submitted, so that its
+    /// inputs are spendable after a restart.
+    #[test]
+    fn submitted_transactions_survive_a_restart() {
+        let mut transactions = vec![sent()];
+        for outcome in OUTCOMES {
+            let mut decided = sent();
+            decided.outcome = Some((outcome, creating().id));
+            transactions.push(decided);
+        }
+        let mut unsent = sent();
+        unsent.submitted = false;
+        let state = state_with([transactions.clone(), vec![unsent]].concat());
+        assert_eq!(4, state.reserved().len());
+
+        let path = saved_driver().1.join("account-0.json");
+        save(&Driver::new(state, 10), &path, None).unwrap();
+        let loaded = load(&path, None, scanner(), 10).unwrap().unwrap();
+        assert_eq!(transactions, loaded.state().transactions());
+        assert_eq!(2, loaded.state().reserved().len());
     }
 
     fn scanner() -> Scanner {

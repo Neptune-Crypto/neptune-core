@@ -10,6 +10,7 @@
 //! transaction is in the node's mempool, the node keeps it up to date.
 
 use std::fmt;
+use std::io;
 
 use neptune_consensus::block::mutator_set_update::MutatorSetCatchUp;
 use neptune_consensus::chaintx::forge::forge;
@@ -44,6 +45,7 @@ use tasm_lib::twenty_first::prelude::Mmr;
 use super::state::WalletState;
 use crate::driver::Chain;
 use crate::driver::ChainError;
+use crate::driver::Driver;
 use crate::driver::RpcChain;
 
 /// How many blocks behind the tip a transaction may be for a node to admit it.
@@ -136,20 +138,29 @@ impl std::error::Error for ProveError {}
 /// Why the node did not take a transaction.
 #[derive(Debug)]
 pub enum SubmitError {
-    /// The node refused the transaction, so no one has it, and its
-    /// reservation is released.
+    /// The node refused the transaction. If it was not submitted before, no one
+    /// has it, and its record is dropped. Otherwise an earlier submission may
+    /// have reached the node, and the record stays.
     Refused(SubmitTransactionError),
 
-    /// The node was shutting down, so no one has the transaction, and its
-    /// reservation is released.
+    /// The node was shutting down and did not take the transaction. Its record
+    /// is dropped or stays as that of a refused one.
     ShuttingDown,
 
-    /// The transaction cannot be submitted, as it has no proof. Its
-    /// reservation is released.
+    /// The transaction was not sent, as it has no proof. Its record is
+    /// dropped, unless it was submitted before.
     NotProven(String),
 
+    /// The transaction was not sent, as the wallet has no record of it, so it
+    /// could not tell what became of it.
+    NotRecorded,
+
+    /// The transaction was not sent, as the wallet's state could not be saved.
+    /// Its record is as before, so it can be submitted again or released.
+    NotSaved(io::Error),
+
     /// It is not known whether the node took the transaction, so its
-    /// reservation stays until the transaction is confirmed or retires.
+    /// record stays until a block decides it.
     Unknown(RpcError),
 }
 
@@ -159,6 +170,11 @@ impl fmt::Display for SubmitError {
             Self::Refused(error) => write!(f, "the node refused the transaction: {error}"),
             Self::ShuttingDown => write!(f, "the node is shutting down"),
             Self::NotProven(error) => write!(f, "the transaction is not proven: {error}"),
+            Self::NotRecorded => write!(f, "the wallet has no record of the transaction"),
+            Self::NotSaved(error) => write!(
+                f,
+                "the transaction was not sent, as the wallet's state could not be saved: {error}"
+            ),
             Self::Unknown(error) => {
                 write!(f, "the node may or may not have the transaction: {error}")
             }
@@ -171,7 +187,7 @@ impl std::error::Error for SubmitError {}
 /// How the wallet's proofs are made: by `neptune-prover`, of any size, with
 /// Triton VM's settings taken from the environment. On RegTest they are mock
 /// proofs.
-pub(crate) fn proof_job_options(network: Network) -> TritonVmProofJobOptions {
+pub fn proof_job_options(network: Network) -> TritonVmProofJobOptions {
     TritonVmProofJobOptions {
         job_priority: TritonVmJobPriority::Normal,
         job_settings: ProverJobSettings::new(
@@ -189,7 +205,7 @@ pub(crate) fn proof_job_options(network: Network) -> TritonVmProofJobOptions {
 /// most 1 block behind the tip when its last proof starts.
 ///
 /// This takes minutes. If it fails, the transaction was not sent, and the
-/// caller releases its reservation.
+/// caller releases it.
 pub async fn prove<C: RpcApi + Clone + Sync>(
     witness: PrimitiveWitness,
     client: &C,
@@ -242,26 +258,52 @@ pub async fn prove<C: RpcApi + Clone + Sync>(
     Ok(fix_link_tx(link_tx, rules, vm_job_queue(), options).await?)
 }
 
-/// Submit `transaction`, which the wallet of `state` built, to the node, which
-/// relays it and keeps it up to date. If the node certainly did not take it,
-/// release its reservation.
+/// Submit `transaction`, which the wallet of `driver` built, to the node, which
+/// relays it and keeps it up to date.
+///
+/// `persist` writes the state of `driver` to disk. It is called before the
+/// transaction is sent, with the transaction recorded as submitted, so that
+/// the wallet knows of the transaction even if it stops right after. If the
+/// node certainly did not take the transaction, its record is dropped, and
+/// the caller saves the state again as after any other change.
 pub async fn submit(
-    state: &mut WalletState,
+    driver: &mut Driver<WalletState>,
     transaction: Transaction,
     client: &impl RpcApi,
+    persist: impl FnOnce(&Driver<WalletState>) -> io::Result<()>,
 ) -> Result<(), SubmitError> {
     let kernel = transaction.kernel.clone();
-    let result = match transaction.try_into() {
-        Err(error) => Err(SubmitError::NotProven(error)),
-        Ok(transaction) => match client.submit_transaction(transaction).await {
-            Ok(response) if response.success => Ok(()),
+    let transaction = match transaction.try_into() {
+        Ok(transaction) => transaction,
+        Err(error) => {
+            driver.state_mut().release(&kernel);
+            return Err(SubmitError::NotProven(error));
+        }
+    };
+
+    let record = driver
+        .state_mut()
+        .transaction_mut(&kernel)
+        .ok_or(SubmitError::NotRecorded)?;
+    let submitted_before = std::mem::replace(&mut record.submitted, true);
+    let saved = persist(driver);
+
+    let result = match saved {
+        Err(error) => Err(SubmitError::NotSaved(error)),
+        Ok(()) => match client.submit_transaction(transaction).await {
+            Ok(response) if response.success => return Ok(()),
             Ok(_) => Err(SubmitError::ShuttingDown),
             Err(RpcError::SubmitTransaction(error)) => Err(SubmitError::Refused(error)),
-            Err(error) => Err(SubmitError::Unknown(error)),
+            Err(error) => return Err(SubmitError::Unknown(error)),
         },
     };
-    if !matches!(result, Ok(()) | Err(SubmitError::Unknown(_))) {
-        state.release(&kernel);
+
+    // The node does not have the transaction from this call.
+    if let Some(record) = driver.state_mut().transaction_mut(&kernel) {
+        record.submitted = submitted_before;
+    }
+    if !matches!(result, Err(SubmitError::NotSaved(_))) {
+        driver.state_mut().release(&kernel);
     }
     result
 }
