@@ -11,7 +11,9 @@ use std::path::PathBuf;
 use neptune_primitives::data_directory::DataDirectory;
 use neptune_primitives::network::Network;
 use neptune_primitives::timestamp::Timestamp;
+use neptune_rpc_api::model::common::RpcBFieldElements;
 use neptune_rpc_api::model::common::RpcNativeCurrencyAmount;
+use neptune_rpc_api::model::wallet::transaction::RpcCoin;
 use serde::Deserialize;
 use serde::Serialize;
 use tasm_lib::prelude::Digest;
@@ -54,9 +56,9 @@ pub struct Status {
     pub is_synced: bool,
 }
 
-/// The result of `defi_balance`: the amount of the unspent UTXOs, each counted
-/// in exactly one field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The result of `defi_balance`: what the unspent UTXOs hold. The NPT of each is
+/// counted in exactly one field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Balance {
     /// What transactions can spend now.
@@ -68,6 +70,25 @@ pub struct Balance {
     /// The inputs of transactions without an outcome. What they pay back to the
     /// wallet becomes available when they are confirmed.
     pub unconfirmed: RpcNativeCurrencyAmount,
+
+    /// The NPT in UTXOs that carry other coins too, which the wallet does not
+    /// spend.
+    pub with_other_coins: RpcNativeCurrencyAmount,
+
+    /// The coins of type scripts that `neptune-core` does not know, by type
+    /// script.
+    pub other_coins: Vec<OtherCoins>,
+}
+
+/// The coins of one type script.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OtherCoins {
+    pub type_script_hash: Digest,
+
+    /// The state of each coin. What it means, such as an amount, only the type
+    /// script's contract can tell.
+    pub states: Vec<RpcBFieldElements>,
 }
 
 /// The result of `defi_receive`.
@@ -142,10 +163,14 @@ pub struct History {
 }
 
 /// A UTXO that the wallet received.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Received {
+    /// The NPT that the UTXO holds.
     pub amount: RpcNativeCurrencyAmount,
+
+    /// The UTXO's coins of type scripts that `neptune-core` does not know.
+    pub other_coins: Vec<RpcCoin>,
 
     /// The block that created the UTXO.
     pub block: BlockId,

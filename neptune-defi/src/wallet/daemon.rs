@@ -495,6 +495,7 @@ impl Inner {
                     key.is_some_and(|(key_type, ..)| key_type == KeyType::ViewingAddress);
                 api::Received {
                     amount: utxo.utxo.get_native_currency_amount().into(),
+                    other_coins: utxo.other_coins().map(Into::into).collect(),
                     block: utxo.found_in,
                     spent_in: utxo.spent_in,
                     release_date: utxo.utxo.release_date(),
@@ -558,8 +559,25 @@ fn balance(state: &WalletState, now: Timestamp) -> api::Balance {
     let mut available = NativeCurrencyAmount::zero();
     let mut time_locked = NativeCurrencyAmount::zero();
     let mut unconfirmed = NativeCurrencyAmount::zero();
+    let mut with_other_coins = NativeCurrencyAmount::zero();
+    let mut other_coins: Vec<api::OtherCoins> = vec![];
     for utxo in state.utxos().iter().filter(|utxo| utxo.spent_in.is_none()) {
-        let sum = if reserved.contains(&utxo.absolute_index_set) {
+        for coin in utxo.other_coins() {
+            let state = coin.state.clone().into();
+            match other_coins
+                .iter_mut()
+                .find(|coins| coins.type_script_hash == coin.type_script_hash)
+            {
+                Some(coins) => coins.states.push(state),
+                None => other_coins.push(api::OtherCoins {
+                    type_script_hash: coin.type_script_hash,
+                    states: vec![state],
+                }),
+            }
+        }
+        let sum = if utxo.other_coins().next().is_some() {
+            &mut with_other_coins
+        } else if reserved.contains(&utxo.absolute_index_set) {
             &mut unconfirmed
         } else if utxo.utxo.can_spend_at(now) {
             &mut available
@@ -572,6 +590,8 @@ fn balance(state: &WalletState, now: Timestamp) -> api::Balance {
         available: available.into(),
         time_locked: time_locked.into(),
         unconfirmed: unconfirmed.into(),
+        with_other_coins: with_other_coins.into(),
+        other_coins,
     }
 }
 
@@ -623,4 +643,101 @@ async fn handle<C: RpcApi + Clone + Send + Sync + 'static>(
         Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": error }),
     };
     Json(response).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use neptune_consensus::proof_abstractions::tasm::program::TritonProgram;
+    use neptune_consensus::transaction::utxo::Coin;
+    use neptune_consensus::type_scripts::native_currency::NativeCurrency;
+    use neptune_rpc_api::model::common::RpcBFieldElements;
+
+    use super::*;
+    use crate::driver::ChainState;
+    use crate::vault::Vault;
+    use crate::wallet::build::spendable;
+    use crate::wallet::scan::tests::account;
+    use crate::wallet::scan::tests::block;
+    use crate::wallet::scan::tests::pay_coins;
+    use crate::wallet::scan::Scanner;
+    use crate::wallet::state::load;
+
+    /// The wallet keeps a UTXO with a coin that `neptune-core` does not know,
+    /// also after a restart, reports its coins apart from the NPT it can spend,
+    /// and never spends it. Its spend is noticed, and undone by a
+    /// reorganization. A UTXO with a malformed NPT coin is not the wallet's.
+    #[test]
+    fn coins_that_neptune_core_does_not_know_are_kept_and_not_spent() {
+        let scanner = || {
+            let (seed_manager, public_keys) = account();
+            Scanner::ml_dsa(seed_manager, public_keys, 3)
+        };
+        let npt = |n| Coin::new_native_currency(NativeCurrencyAmount::coins(n));
+        let vnpt = |n| Vault::vnpt().token(NativeCurrencyAmount::coins(n));
+        let foreign = Coin {
+            type_script_hash: rand::random(),
+            state: vec![],
+        };
+        let malformed = Coin {
+            type_script_hash: NativeCurrency.hash(),
+            state: vec![],
+        };
+        let payments = [
+            vec![npt(1)],
+            vec![vnpt(2)],
+            vec![npt(4), vnpt(3), foreign.clone()],
+            vec![malformed.clone()],
+            vec![malformed, vnpt(5)],
+        ]
+        .map(|coins| pay_coins(KeyType::Generation, 0, true, coins));
+        let created = block(1, 0, payments.into(), vec![]);
+
+        let mut state = WalletState::new(scanner());
+        state.apply(&created);
+        let path = std::env::temp_dir().join(format!("{:016x}", rand::random::<u64>()));
+        save(&Driver::new(state, 10), &path, None).unwrap();
+        let mut driver = load(&path, None, scanner(), 10).unwrap().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let state = driver.state_mut();
+        assert_eq!(3, state.utxos().len());
+
+        let now = Timestamp::now();
+        let zero = NativeCurrencyAmount::zero();
+        let before = balance(state, now);
+        let vnpt_coins = |amounts: &[u32]| api::OtherCoins {
+            type_script_hash: Vault::vnpt().hash(),
+            states: amounts
+                .iter()
+                .map(|n| RpcBFieldElements(vnpt(*n).state))
+                .collect(),
+        };
+        let foreign_coins = api::OtherCoins {
+            type_script_hash: foreign.type_script_hash,
+            states: vec![RpcBFieldElements(vec![])],
+        };
+        assert_eq!(
+            api::Balance {
+                available: NativeCurrencyAmount::coins(1).into(),
+                time_locked: zero.into(),
+                unconfirmed: zero.into(),
+                with_other_coins: NativeCurrencyAmount::coins(4).into(),
+                other_coins: vec![vnpt_coins(&[2, 3]), foreign_coins],
+            },
+            before
+        );
+        let json = serde_json::to_string(&before).unwrap();
+        assert_eq!(before, serde_json::from_str(&json).unwrap());
+
+        let spendable = spendable(state.utxos(), &state.reserved(), now);
+        assert_eq!(1, spendable.len());
+        assert_eq!(None, spendable[0].other_coins().next());
+
+        let mixed = state.utxos()[2].absolute_index_set;
+        state.apply(&block(2, 10, vec![], vec![mixed]));
+        let after = balance(state, now);
+        assert_eq!(zero, after.with_other_coins.0);
+        assert_eq!(vec![vnpt_coins(&[2])], after.other_coins);
+        state.roll_back_to(created.id);
+        assert_eq!(before, balance(state, now));
+    }
 }
