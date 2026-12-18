@@ -6,10 +6,19 @@ use std::collections::HashSet;
 use neptune_cash::api::export::GlobalStateLock;
 use neptune_consensus::block::Block;
 use neptune_consensus::block::MINING_REWARD_TIME_LOCK_PERIOD;
+use neptune_consensus::chaintx::cast::cast;
+use neptune_consensus::chaintx::chain::chain;
+use neptune_consensus::chaintx::forge::forge;
+use neptune_consensus::consensus_rule_set::ConsensusRuleSet;
+use neptune_consensus::proof_abstractions::tasm::program::TritonProgram;
+use neptune_consensus::proof_abstractions::triton_vm_job_queue::vm_job_queue;
 use neptune_consensus::transaction::announcement::Announcement;
 use neptune_consensus::transaction::primitive_witness::PrimitiveWitness;
 use neptune_consensus::transaction::transparent_input::TransparentInput;
 use neptune_consensus::transaction::utxo::Utxo;
+use neptune_consensus::transaction::validity::single_proof::fix_link_tx;
+use neptune_consensus::transaction::validity::single_proof::SingleProof;
+use neptune_consensus::transaction::Transaction;
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
 use neptune_database::storage::storage_vec::traits::StorageVecBase;
 use neptune_defi::chain::ObservedBlock;
@@ -25,6 +34,7 @@ use neptune_defi::wallet::build::Signer;
 use neptune_defi::wallet::keys::CoinTypeNode;
 use neptune_defi::wallet::keys::Phrase;
 use neptune_defi::wallet::keys::SeedManager;
+use neptune_defi::wallet::prove::proof_job_options;
 use neptune_defi::wallet::prove::prove;
 use neptune_defi::wallet::prove::submit;
 use neptune_defi::wallet::prove::SubmitError;
@@ -34,6 +44,8 @@ use neptune_defi::wallet::scan::Scanner;
 use neptune_defi::wallet::signing::MlDsaKey;
 use neptune_defi::wallet::state::load;
 use neptune_defi::wallet::state::save;
+use neptune_defi::wallet::state::Outcome;
+use neptune_defi::wallet::state::Payment;
 use neptune_defi::wallet::state::WalletState;
 use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
 use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
@@ -48,6 +60,8 @@ use neptune_rpc_client::http::HttpClient;
 use neptune_wallet::address::generation_address::GenerationSpendingKey;
 use neptune_wallet::address::KeyType;
 use neptune_wallet::address::ReceivingAddress;
+use neptune_wallet::chained_transaction_details::ChainedTransactionDetails;
+use neptune_wallet::chained_transaction_details::ThruputInput;
 use neptune_wallet::incoming_utxo::IncomingUtxo;
 use neptune_wallet::scan_mode_configuration::ScanModeConfiguration;
 use neptune_wallet::transaction_details::TransactionDetails;
@@ -421,16 +435,33 @@ async fn sends_are_proven_submitted_and_confirmed() {
             tip.mutator_set_accumulator_after().unwrap().hash(),
             transaction.kernel.mutator_set_hash
         );
-        submit(driver.state_mut(), transaction, &client)
-            .await
-            .unwrap();
+        let mut saved = vec![];
+        submit(&mut driver, transaction, &client, |driver| {
+            saved = driver.state().transactions().to_vec();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(saved.last().unwrap().submitted);
+        assert_eq!(saved, driver.state().transactions());
         assert_eq!(reserved, driver.state().reserved());
 
-        // The node takes a moment to put the transaction in its mempool.
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        wait_for_mempool(&state).await;
         let block = mine_mempool(&client, &mut state, &mut driver).await;
         let spent: HashSet<_> = ObservedBlock::from(&block).spent.into_iter().collect();
         assert!(reserved.is_subset(&spent));
+        let sent = driver.state().transactions().last().unwrap();
+        assert_eq!(
+            Some((Outcome::Confirmed, ObservedBlock::from(&block).id)),
+            sent.outcome
+        );
+        assert_eq!(
+            vec![Payment {
+                address: recipient.to_bech32m(NETWORK).unwrap(),
+                amount: NativeCurrencyAmount::coins(1),
+            }],
+            sent.payments
+        );
         assert!(driver.state().reserved().is_empty());
     }
 
@@ -443,10 +474,283 @@ async fn sends_are_proven_submitted_and_confirmed() {
     }
     assert!(!driver.state().reserved().is_empty());
     assert!(matches!(
-        submit(driver.state_mut(), transaction, &client).await,
+        submit(&mut driver, transaction, &client, |_| Ok(())).await,
         Err(SubmitError::Refused(SubmitTransactionError::NotConfirmable))
     ));
     assert!(driver.state().reserved().is_empty());
+    assert_eq!(2, driver.state().transactions().len());
+}
+
+/// Wait until the node's mempool holds a transaction.
+async fn wait_for_mempool(state: &GlobalStateLock) {
+    let filled = async {
+        while state.lock_guard().await.mempool().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), filled)
+        .await
+        .expect("the transaction reaches the mempool");
+}
+
+/// A send of 1 coin to `recipient`, recorded by `driver` and proven.
+async fn proven_send(
+    driver: &mut Driver<WalletState>,
+    client: &HttpClient,
+    recipient: &GenerationSpendingKey,
+) -> (PrimitiveWitness, Transaction) {
+    let payment = (
+        Recipient::Address(recipient.to_address().into()),
+        NativeCurrencyAmount::coins(1),
+    );
+    let witness = send(
+        driver.state_mut(),
+        None,
+        client,
+        vec![payment],
+        None,
+        NETWORK,
+    )
+    .await
+    .unwrap();
+    let transaction = prove(witness.clone(), client, NETWORK).await.unwrap();
+    (witness, transaction)
+}
+
+/// A client of a node that does not answer.
+fn unreachable_node() -> HttpClient {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    HttpClient::new(format!("http://{}", listener.local_addr().unwrap()))
+}
+
+/// The outcome of the transaction `driver` recorded last.
+fn last_outcome(driver: &Driver<WalletState>) -> Option<Outcome> {
+    let sent = driver.state().transactions().last().unwrap();
+    sent.outcome.map(|(outcome, _)| outcome)
+}
+
+/// A transaction that the wallet cannot save, or has no record of, is not
+/// sent. One whose submission had no answer counts as sent, also after a
+/// restart and after the node refuses it later, and cannot be released; and a
+/// wallet that was not running when it was confirmed finds that it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_submission_that_fails_loses_no_transaction() {
+    let (client, mut state) = start_node().await;
+    for _ in 0..4 {
+        mine_block(&mut state).await;
+    }
+    let mut driver = caught_up(&client, &state).await;
+    let recipient = GenerationSpendingKey::derive_from_seed(rand::random());
+    let data_dir = state.lock_guard().await.cli().data_dir.clone().unwrap();
+    let path = data_dir.join("defi-account-0.json");
+
+    let (_, transaction) = proven_send(&mut driver, &client, &recipient).await;
+    let kernel = transaction.kernel.clone();
+    // An attempt to send to this node gives another error, so neither of these
+    // calls makes one.
+    let not_saved = submit(
+        &mut driver,
+        transaction.clone(),
+        &unreachable_node(),
+        |_| Err(std::io::Error::other("the disk is full")),
+    )
+    .await;
+    assert!(matches!(not_saved, Err(SubmitError::NotSaved(_))));
+    assert!(!driver.state().transactions()[0].submitted);
+    let mut without_record = caught_up(&client, &state).await;
+    let not_recorded = submit(
+        &mut without_record,
+        transaction.clone(),
+        &unreachable_node(),
+        |_| Ok(()),
+    )
+    .await;
+    assert!(matches!(not_recorded, Err(SubmitError::NotRecorded)));
+
+    let unanswered = submit(
+        &mut driver,
+        transaction.clone(),
+        &unreachable_node(),
+        |driver| save(driver, &path, None),
+    )
+    .await;
+    assert!(matches!(unanswered, Err(SubmitError::Unknown(_))));
+    driver.state_mut().release(&kernel);
+    assert_eq!(1, driver.state().transactions().len());
+
+    // The wallet stops; what it saved before sending has the transaction.
+    drop(driver);
+    let guesser_fraction = state.lock_guard().await.cli().guesser_fraction;
+    let scanner = Scanner::new(
+        node_seed_manager(&state).await,
+        ScanModeConfiguration::default().num_future_keys() as u64,
+        Some(guesser_fraction),
+    );
+    let mut driver = load(&path, None, scanner, 10).unwrap().unwrap();
+    assert!(driver.state().transactions()[0].submitted);
+    assert!(!driver.state().reserved().is_empty());
+
+    // Meanwhile the node has it after all.
+    client
+        .submit_transaction(transaction.clone().try_into().unwrap())
+        .await
+        .unwrap();
+    wait_for_mempool(&state).await;
+    state
+        .api_mut()
+        .regtest_mut()
+        .mine_blocks_to_wallet(1, true)
+        .await
+        .unwrap();
+
+    let block = state.lock_guard().await.chain.tip().clone();
+    let spent = ObservedBlock::from(&block).spent;
+    assert!(driver
+        .state()
+        .reserved()
+        .iter()
+        .all(|input| spent.contains(input)));
+
+    // Its inputs are spent now, so the node refuses it.
+    let refused = submit(&mut driver, transaction, &client, |_| Ok(())).await;
+    assert!(
+        matches!(refused, Err(SubmitError::Refused(_))),
+        "{refused:?}"
+    );
+    assert_eq!(1, driver.state().transactions().len());
+    assert_eq!(None, last_outcome(&driver));
+
+    let chain = RpcChain {
+        client: client.clone(),
+    };
+    driver
+        .catch_up(BlockHeight::genesis(), &chain)
+        .await
+        .unwrap();
+    assert_eq!(Some(Outcome::Confirmed), last_outcome(&driver));
+    assert!(driver.state().reserved().is_empty());
+}
+
+/// If two copies of a wallet send a payment from the same inputs, the one
+/// whose transaction is confirmed reports it confirmed, and the other reports
+/// a conflict.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_copies_of_a_wallet_tell_their_transactions_apart() {
+    let (client, mut state) = start_node().await;
+    for _ in 0..3 {
+        mine_block(&mut state).await;
+    }
+    let mut winner = caught_up(&client, &state).await;
+    let mut loser = caught_up(&client, &state).await;
+    let recipient = GenerationSpendingKey::derive_from_seed(rand::random());
+    let (_, winning) = proven_send(&mut winner, &client, &recipient).await;
+    let (_, losing) = proven_send(&mut loser, &client, &recipient).await;
+    assert_eq!(winner.state().reserved(), loser.state().reserved());
+
+    let unanswered = submit(&mut loser, losing, &unreachable_node(), |_| Ok(())).await;
+    assert!(matches!(unanswered, Err(SubmitError::Unknown(_))));
+    submit(&mut winner, winning, &client, |_| Ok(()))
+        .await
+        .unwrap();
+    wait_for_mempool(&state).await;
+    let block = mine_mempool(&client, &mut state, &mut winner).await;
+    let chain = RpcChain {
+        client: client.clone(),
+    };
+    loser.on_block(block.hash(), &chain).await.unwrap();
+    assert_eq!(Some(Outcome::Confirmed), last_outcome(&winner));
+    assert_eq!(Some(Outcome::Conflicted), last_outcome(&loser));
+}
+
+/// A send is reported confirmed also if its recipient spent the payment before
+/// it was confirmed, so that the block that contains it does not show the
+/// payment's output.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_is_confirmed_though_its_output_was_cut_through() {
+    let (client, mut state) = start_node().await;
+    for _ in 0..3 {
+        mine_block(&mut state).await;
+    }
+    let mut driver = caught_up(&client, &state).await;
+    let recipient = GenerationSpendingKey::derive_from_seed(rand::random());
+    let (witness, transaction) = proven_send(&mut driver, &client, &recipient).await;
+    let unanswered = submit(
+        &mut driver,
+        transaction.clone(),
+        &unreachable_node(),
+        |_| Ok(()),
+    )
+    .await;
+    assert!(matches!(unanswered, Err(SubmitError::Unknown(_))));
+
+    // The recipient chains a transaction that spends the payment to it.
+    let position = output_locks(&witness)
+        .iter()
+        .position(|lock| *lock == recipient.lock_script_hash())
+        .unwrap();
+    let paid = IncomingUtxo {
+        utxo: witness.output_utxos.utxos[position].clone(),
+        sender_randomness: witness.output_sender_randomnesses[position],
+        receiver_preimage: recipient.receiver_preimage(),
+        is_guesser_fee: false,
+    };
+    let payment = paid.addition_record();
+    assert!(transaction.kernel.outputs.contains(&payment));
+    let next = GenerationSpendingKey::derive_from_seed(rand::random()).to_address();
+    let spend = ChainedTransactionDetails {
+        thruput_inputs: vec![ThruputInput {
+            incoming_utxo: paid,
+            lock_script_and_witness: recipient.lock_script_and_witness(),
+        }],
+        tx_outputs: vec![TxOutput::onchain_native_currency(
+            NativeCurrencyAmount::coins(1),
+            rand::random(),
+            next.into(),
+            false,
+        )]
+        .into(),
+        fee: NativeCurrencyAmount::zero(),
+        timestamp: transaction.kernel.timestamp,
+        mutator_set_accumulator: witness.mutator_set_accumulator.clone(),
+        network: NETWORK,
+    }
+    .link_primitive_witness();
+    spend.validate().await.unwrap();
+
+    let height = state.lock_guard().await.chain.tip().header().height;
+    let rules = ConsensusRuleSet::infer_from(NETWORK, height.next());
+    let single_proof = SingleProof::new(rules).hash();
+    let options = || proof_job_options(NETWORK);
+    let left = cast(transaction, single_proof, rules, vm_job_queue(), options())
+        .await
+        .unwrap();
+    let right = forge(&spend, single_proof, rules, vm_job_queue(), options())
+        .await
+        .unwrap();
+    let chained = chain(
+        left,
+        right,
+        single_proof,
+        rules,
+        rand::random(),
+        vm_job_queue(),
+        options(),
+    )
+    .await
+    .unwrap();
+    let chained = fix_link_tx(chained, rules, vm_job_queue(), options())
+        .await
+        .unwrap();
+    assert!(!chained.kernel.outputs.contains(&payment));
+
+    client
+        .submit_transaction(chained.try_into().unwrap())
+        .await
+        .unwrap();
+    wait_for_mempool(&state).await;
+    let block = mine_mempool(&client, &mut state, &mut driver).await;
+    assert!(!block.body().transaction_kernel.outputs.contains(&payment));
+    assert_eq!(Some(Outcome::Confirmed), last_outcome(&driver));
 }
 
 /// On a RegTest chain, an account of a 24-word phrase builds a send and a

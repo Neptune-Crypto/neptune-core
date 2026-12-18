@@ -153,10 +153,15 @@ impl<S: ChainState> Driver<S> {
     }
 
     /// The state, for changes that no block makes, such as a wallet's
-    /// reservations of the inputs of its own transactions. A change that a
+    /// record of a transaction it built. A change that a
     /// block would make belongs in [`ChainState::apply`].
     pub fn state_mut(&mut self) -> &mut S {
         &mut self.state
+    }
+
+    /// The state, without the blocks applied to it.
+    pub fn into_state(self) -> S {
+        self.state
     }
 
     /// The block applied last.

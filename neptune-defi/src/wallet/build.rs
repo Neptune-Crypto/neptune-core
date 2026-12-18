@@ -13,10 +13,9 @@
 //! later block can confirm it, so the sender learns for certain that a
 //! payment failed.
 //!
-//! A transaction built reserves its inputs in the wallet's state, so that the
-//! next one spends others, until a block spends one of them, the transaction
-//! retires, or the caller releases the reservation of a transaction it will
-//! not submit.
+//! The wallet's state records a transaction built, which reserves its inputs, so
+//! that the next one spends others, until a block decides what became of the
+//! transaction, or the caller releases one it will not submit.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -51,6 +50,7 @@ use super::keys::CoinTypeNode;
 use super::scan::ChangeKey;
 use super::scan::Scanner;
 use super::signing::MlDsaKey;
+use super::state::Payment;
 use super::state::WalletState;
 use super::state::WalletUtxo;
 
@@ -64,8 +64,8 @@ pub const MAX_NPT_INPUTS: usize = 10;
 /// A node at `neptune-core`'s settings admits a transaction only if it retires
 /// at least 4 hours and 5 minutes later, and composes with it only if it
 /// retires at least 2 hours and 5 minutes later. So 6 hours leave 1 hour and 55
-/// minutes to prove, raise and relay the transaction, and 3 hours and 55
-/// minutes to compose with it.
+/// minutes to prove the transaction, and 3 hours and 55 minutes to compose with
+/// it.
 const MIN_LIFETIME: Timestamp = Timestamp::hours(6);
 
 /// When a transaction with timestamp `timestamp` retires: at the first full
@@ -125,6 +125,18 @@ pub enum Recipient {
     /// A lock-script-hash address, such as the receiving address of an
     /// account of a 24-word phrase.
     LockScriptHash(LockScriptHashAddress),
+}
+
+impl Recipient {
+    /// The recipient's address, encoded for `network`.
+    fn encode(&self, network: Network) -> Result<String, BuildError> {
+        match self {
+            Self::Address(address) => address
+                .to_bech32m(network)
+                .map_err(|error| BuildError::Invalid(format!("{error:#}"))),
+            Self::LockScriptHash(address) => Ok(address.to_bech32m(network)),
+        }
+    }
 }
 
 /// What signs for an account of a 24-word phrase: the stored node `m/44'/C'`
@@ -230,7 +242,8 @@ pub fn spendable<'a>(
         .collect()
 }
 
-/// The amount of the unspent UTXOs of `state` that a reservation holds.
+/// The amount of the unspent UTXOs of `state` that its unconfirmed transactions
+/// hold.
 fn reserved_amount(state: &WalletState) -> NativeCurrencyAmount {
     let reserved = state.reserved();
     state
@@ -296,7 +309,7 @@ pub fn select_consolidation(
 }
 
 /// A send of `payments` from the account of `state`, its inputs chosen by
-/// [`select`] and reserved, signed by `signer` for an account of a 24-word
+/// [`select`], recorded in `state`, and signed by `signer` for an account of a 24-word
 /// phrase.
 pub async fn send(
     state: &mut WalletState,
@@ -319,6 +332,15 @@ pub async fn send(
         }
         selected => selected?,
     };
+    let recorded = payments
+        .iter()
+        .map(|(recipient, amount)| {
+            Ok(Payment {
+                address: recipient.encode(network)?,
+                amount: *amount,
+            })
+        })
+        .collect::<Result<_, BuildError>>()?;
     let outputs = payments
         .into_iter()
         .map(|(recipient, amount)| output(&recipient, amount))
@@ -335,12 +357,12 @@ pub async fn send(
         network,
     )
     .await?;
-    state.reserve(&witness);
+    state.record(&witness.kernel, recorded);
     Ok(witness)
 }
 
 /// A consolidation of the account of `state`, its inputs chosen by
-/// [`select_consolidation`] and reserved, paid to the account's change key
+/// [`select_consolidation`], recorded in `state`, paid to the account's change key
 /// and signed by `signer` for an account of a 24-word phrase.
 pub async fn consolidate(
     state: &mut WalletState,
@@ -364,7 +386,7 @@ pub async fn consolidate(
         network,
     )
     .await?;
-    state.reserve(&witness);
+    state.record(&witness.kernel, vec![]);
     Ok(witness)
 }
 
