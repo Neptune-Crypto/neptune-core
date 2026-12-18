@@ -170,9 +170,13 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             println!("unconfirmed: {}", npt(balance.unconfirmed));
             if !balance.other_coins.is_empty() {
                 println!("with others: {}", npt(balance.with_other_coins));
-                println!("Other coins, which the wallet cannot spend:");
+                println!("Other coins, which only their contract can spend:");
             }
             for coins in balance.other_coins {
+                if let Some(description) = coins.description {
+                    println!("  {description}");
+                    continue;
+                }
                 println!("  type script {}", coins.type_script_hash.to_hex());
                 for state in coins.states {
                     println!("    state {state}");
@@ -238,13 +242,22 @@ fn print_sent(sent: api::Sent) {
     println!("retires: {}", date(sent.retirement));
 }
 
+/// The coins besides NPT, each after a comma.
+fn others(coins: &[api::OtherCoins]) -> String {
+    coins
+        .iter()
+        .map(|coins| match &coins.description {
+            Some(description) => format!(", {description}"),
+            None => format!(", coins of type script {}", coins.type_script_hash.to_hex()),
+        })
+        .collect()
+}
+
 fn print_history(history: api::History) {
     println!("Received:");
     for received in history.received {
         let mut notes = String::new();
-        if !received.other_coins.is_empty() {
-            notes += &format!(", other coins: {}", received.other_coins.len());
-        }
+        notes += &others(&received.other_coins);
         if received.is_change {
             notes += ", change";
         }
@@ -264,6 +277,7 @@ fn print_history(history: api::History) {
     println!("Transactions:");
     for transaction in history.transactions {
         let status = match transaction.status {
+            TransactionStatus::Drafted => "waiting for its contract".to_owned(),
             TransactionStatus::Queued => "queued".to_owned(),
             TransactionStatus::Proving => "proving".to_owned(),
             TransactionStatus::Submitted => {
@@ -284,11 +298,18 @@ fn print_history(history: api::History) {
         println!("    built:  {}", transaction.timestamp.standard_format());
         println!("    status: {status}");
         println!("    fee:    {}", npt(transaction.fee));
-        if transaction.payments.is_empty() {
-            println!("    consolidation");
+        match transaction.contract {
+            Some(contract) => println!("    by:     {contract}"),
+            None if transaction.payments.is_empty() => println!("    consolidation"),
+            None => {}
         }
         for payment in transaction.payments {
-            println!("    pays:   {} to {}", npt(payment.amount), payment.address);
+            println!(
+                "    pays:   {}{} to {}",
+                npt(payment.amount),
+                others(&payment.other_coins),
+                payment.address
+            );
         }
     }
 }

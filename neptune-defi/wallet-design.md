@@ -1,6 +1,6 @@
 # The defi wallet, `neptune-defi-wallet`
 
-Status: steps 1 to 8 of the implementation plan (§8) are implemented, in
+Status: steps 1 to 9 of the implementation plan (§8) are implemented, in
 `neptune-wallet`, `neptune-defi/src/chain.rs` and `neptune-defi/src/wallet/`.
 Last updated: 2026-12-18.
 
@@ -469,8 +469,9 @@ NPT: it finds them, notices when they are spent, and spends them. What the
 coins mean is the contract's. A UTXO that carries a coin of no registered type
 script is kept and reported, not spent, so that registering its contract later
 makes it spendable without a rescan. The wallet reports such a coin by its type
-script hash and its state, and counts any NPT in the same UTXO apart from the NPT
-it can spend.
+script hash and its state. It spends a UTXO with a contract's coin only when the
+contract asks for it, so it counts the NPT in such a UTXO apart from the NPT that
+a send can take.
 
 ### 3.5 State
 
@@ -583,31 +584,45 @@ must contain. Placing a SOFuN order, for instance, deposits NPT for the vNPT the
 order offers, and the order's key is a key type of its own, which the seed
 manager derives (§2). Without a defi wallet there are no SOFuN trades.
 
-What a contract needs from the wallet is, at least:
+A contract registers its name and its type scripts. It can then ask for the
+wallet's UTXOs that carry their coins, and for transactions made of the inputs
+and outputs it names, to which the wallet adds NPT inputs, NPT change and the fee,
+and which it proves and submits. §6 lists the methods.
 
-- keys of a key type of its own, from the seed manager;
-- a way to register its type scripts, so that the wallet accepts their coins
-  (§3.4);
-- requests from the wallet for the witnesses of those type scripts, which the
-  wallet needs to build any transaction that carries their coins (§5.1), and
-  which only the contract can compute;
-- the UTXOs it owns;
-- transactions built from the inputs and outputs it names, to which the wallet
-  adds NPT inputs, change and the fee, and which it proves and submits.
+Every transaction with a contract's coins is asked for by that contract, sends
+included, so the wallet never asks a contract for a witness. Instead a
+transaction takes two requests. The first fixes the kernel and the salted UTXOs,
+reserves the inputs, and returns them. The contract computes the witnesses of
+its type scripts from these, and the second request hands them in. The wallet
+validates the transaction before it queues it. So a contract needs no server,
+and its coins cannot be spent while it is not running.
 
-The methods that serve these are open (§9). The wallet asks a contract for
-witnesses, so a coin whose contract is not running cannot be spent until it runs
-again.
+A contract may run a JSON-RPC server on 127.0.0.1, and register its port and a
+bearer token for it. The wallet then asks it to describe its coins, as in
+"12.5 vNPT", for the balance and the history. Without a server, or if the server
+does not answer within two seconds, the wallet shows the coins' states.
+
+The wallet refuses a contract's transaction that has a coin of a type script
+that the contract did not register, since the wallet could not tell whether the
+coin is lost. It does not check that the contract's own coins are kept: that is
+for their type script and the contract. The registration is kept in memory, so a
+contract registers again after the wallet restarts.
+
+A contract holds the wallet's cookie, so it can do all that the wallet's client
+can, and is trusted as much. It learns the inputs and outputs of its
+transactions, and no key.
+
+Keys of a contract's own key type, which SOFuN's orders need, come with SOFuN
+(§8). vNPT needs none: it is paid to the wallet's own addresses.
 
 ### 4.1 Vaults, in `neptune-sofun`
 
 Vaults are more general than SOFuN, but SOFuN is for now their only user, so
 `neptune-sofun` holds them. It holds the vault type scripts,
 `Vault(NativeCurrency, Bearer)` for vNPT among them, registers them with the
-wallet, and answers the wallet's requests for their witnesses with
-`Vault::type_script_and_witness`. Spending vNPT therefore needs `neptune-sofun`
-running (§4). Should another contract come to use vaults, they move to a
-contract of their own.
+wallet, and computes their witnesses with `Vault::type_script_and_witness`.
+Spending vNPT therefore needs `neptune-sofun` running (§4). Should another
+contract come to use vaults, they move to a contract of their own.
 
 Every vault is announced on chain, with its UTXO and both randomnesses, so that
 anyone can spend it. `neptune-sofun` records every vault announcement of its
@@ -634,10 +649,9 @@ withdrawal of more than any one vault holds takes several transactions.
 ### 5.1 Building
 
 The wallet builds a primitive witness with
-`PrimitiveWitness::generate_primitive_witness_with`, whose generator returns the
-witness of every registered type script that the transaction's UTXOs name by
-asking the contract that registered it (§4), which computes it, for vNPT with
-`Vault::type_script_and_witness`. Lock scripts are the standard ones of each key
+`PrimitiveWitness::generate_primitive_witness_with`. In a contract's transaction
+a placeholder stands for the witness of each of the contract's type scripts until
+the contract hands it in (§4). Lock scripts are the standard ones of each key
 type. Inputs are chosen among the tracked UTXOs, besides those a contract names,
 such as the vault of a withdrawal (§4.1). The wallet validates the primitive
 witness before proving it.
@@ -815,8 +829,7 @@ directory that only the user can read, as plugins authenticate to
 `neptune-defi`. Graphical wallets are its clients, as they are `neptune-core`'s
 today; `neptune-defi-wallet-cli` is one more.
 
-The methods are in the namespace `defi`, and contracts will plug in through more
-(§4). An amount is a string that counts nau, as in `neptune-core`'s interface.
+The methods are in the namespace `defi`. An amount is a string that counts nau, as in `neptune-core`'s interface.
 
 | Method | Takes | Returns |
 |---|---|---|
@@ -829,16 +842,31 @@ The methods are in the namespace `defi`, and contracts will plug in through more
 | `defi_history` | optionally a page, of 100 entries of each list | the UTXOs received, and the transactions, each with its state |
 | `defi_rescan` | | |
 
+Contracts (§4) use these too:
+
+| Method | Takes | Returns |
+|---|---|---|
+| `defi_register` | a name, type scripts, and optionally the port and token of the contract's server | |
+| `defi_utxos` | the contract's name | the wallet's UTXOs that the contract can spend now, each with an id and its coins |
+| `defi_transact` | the contract's name; the ids of inputs; inputs that are not the wallet's, with what unlocks them; outputs; announcements; optionally a fee | an id, the kernel, and the salted inputs and outputs |
+| `defi_prove` | the id, and the witnesses of the contract's type scripts | as `defi_send` |
+
+An output goes to an address, goes back to the wallet, or is a UTXO that the
+contract gives in full. A contract's server answers one method,
+`contract_describe`, which takes a list of coins, grouped by type script, and
+returns a text for each group.
+
 `defi_send` and `defi_consolidate` build the transaction, which reserves its
 inputs, and return before it is proven, since proving takes minutes. They are
 refused while the wallet has not caught up, since a UTXO it takes for unspent
 may be spent. The wallet proves one transaction at a time, because one proof can
 take 50 GiB, and the others wait in a queue. A transaction's id is the hash of
 its inputs' absolute index sets and its announcements, which updating, merging
-and chaining keep (§5.1). Its state is queued, proving, submitted, confirmed,
-conflicted, retired, or failed with a reason. `defi_cancel` drops one that is
-queued or being proven, and is refused once it was submitted. A restart drops
-those not submitted, and forgets those that failed.
+and chaining keep (§5.1). Its state is drafted, while it waits for its
+contract's witnesses, queued, proving, submitted, confirmed, conflicted, retired,
+or failed with a reason. `defi_cancel` drops one that is drafted, queued or being
+proven, and is refused once it was submitted. A restart drops those not
+submitted, and forgets those that failed.
 
 `defi_receive` gives the receiving address at the first index at which no UTXO
 was found, the key type for payments from others. It gives the same address until
@@ -980,12 +1008,13 @@ Each phase ends with its tests passing and is committed separately.
    nothing; after a reorganization too deep to follow, the wallet scans the
    chain again; the files of a phrase with a passphrase open only with it; a
    second daemon on the same directory is refused.
-9. **Plugging in.** The methods of §4: a contract's key type, the registration
-   of its type scripts, the wallet's requests for their witnesses, its UTXOs,
-   and transactions built from the inputs and outputs it names. Tests, with a
-   test contract on RegTest: its coins are accepted under the wallet's keys only
-   once it has registered, a UTXO carrying them before then is kept and becomes
-   spendable at registration, and a transaction it names is confirmed.
+9. **Plugging in.** The methods of §4, without a contract's key type,
+   which comes with step 12. Tests, with a test contract on RegTest that uses
+   vNPT: a deposit, a send and a withdrawal from a vault are confirmed; the
+   contract works without a server, and the wallet shows its descriptions once it
+   has one; coins and type scripts that are not the contract's, malformed NPT,
+   a spent or unknown input, and a transaction that the type script rejects are
+   refused and reserve nothing.
 10. **Vaults in `neptune-sofun`** (§4.1). Vault tracking, catching up with
    `Driver::catch_up`, the random choice of vault, deposits,
    withdrawals and vNPT sends. Tests: every kind validates as a primitive
@@ -1017,7 +1046,4 @@ Each phase ends with its tests passing and is committed separately.
 - Whether hardware wallets take the depth of a hash-lock secret's path, 9 for
   SOFuN and more for a longer purpose, and which hash functions they compute
   on request (§2.2).
-- The JSON-RPC methods through which contracts plug into the wallet (§4):
-  their namespace, how a contract registers its type scripts, how the wallet
-  asks a contract for a witness, and how a
-  graphical wallet reaches a contract's operations, such as a deposit.
+- How a graphical wallet reaches a contract's operations, such as a deposit.

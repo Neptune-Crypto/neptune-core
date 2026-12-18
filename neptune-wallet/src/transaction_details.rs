@@ -4,10 +4,13 @@ use anyhow::Result;
 use itertools::Itertools;
 use neptune_consensus::transaction::announcement::Announcement;
 use neptune_consensus::transaction::primitive_witness::PrimitiveWitness;
+use neptune_consensus::transaction::primitive_witness::SaltedUtxos;
+use neptune_consensus::transaction::primitive_witness::UnknownTypeScript;
 use neptune_consensus::transaction::primitive_witness::WitnessValidationError;
 use neptune_consensus::transaction::transaction_kernel::TransactionKernel;
 use neptune_consensus::transaction::transaction_kernel::TransactionKernelProxy;
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
+use neptune_consensus::type_scripts::TypeScriptAndWitness;
 use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
 use neptune_primitives::network::Network;
 use neptune_primitives::timestamp::Timestamp;
@@ -324,6 +327,22 @@ impl TransactionDetails {
 
     /// Create a [`PrimitiveWitness`] from these [`TransactionDetails`].
     pub fn primitive_witness(&self) -> PrimitiveWitness {
+        self.primitive_witness_with(|_, _, _, _| None)
+            .expect("type script hash should be known.")
+    }
+
+    /// Like [`Self::primitive_witness`], but the UTXOs may carry coins of other
+    /// type scripts than the known ones, whose witnesses `other_type_scripts`
+    /// gives, as in [`PrimitiveWitness::generate_primitive_witness_with`].
+    pub fn primitive_witness_with(
+        &self,
+        other_type_scripts: impl Fn(
+            Digest,
+            &TransactionKernel,
+            &SaltedUtxos,
+            &SaltedUtxos,
+        ) -> Option<TypeScriptAndWitness>,
+    ) -> Result<PrimitiveWitness, UnknownTypeScript> {
         let kernel = self.transaction_kernel();
 
         let TransactionDetails {
@@ -347,13 +366,14 @@ impl TransactionDetails {
                 )
             })
             .collect_vec();
-        PrimitiveWitness::generate_primitive_witness(
+        PrimitiveWitness::generate_primitive_witness_with(
             inputs,
             output_utxos,
             sender_randomnesses,
             receiver_digests,
             kernel,
             mutator_set_accumulator.clone(),
+            other_type_scripts,
         )
     }
 

@@ -14,6 +14,7 @@ use neptune_primitives::timestamp::Timestamp;
 use neptune_rpc_api::model::common::RpcBFieldElements;
 use neptune_rpc_api::model::common::RpcNativeCurrencyAmount;
 use neptune_rpc_api::model::wallet::transaction::RpcCoin;
+use neptune_rpc_api::model::wallet::transaction::RpcUtxo;
 use serde::Deserialize;
 use serde::Serialize;
 use tasm_lib::prelude::Digest;
@@ -89,6 +90,11 @@ pub struct OtherCoins {
     /// The state of each coin. What it means, such as an amount, only the type
     /// script's contract can tell.
     pub states: Vec<RpcBFieldElements>,
+
+    /// What the coins are, in the words of the type script's contract, such as
+    /// "12.5 vNPT"; none if no contract that answers requests registered it.
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 /// The result of `defi_receive`.
@@ -170,7 +176,7 @@ pub struct Received {
     pub amount: RpcNativeCurrencyAmount,
 
     /// The UTXO's coins of type scripts that `neptune-core` does not know.
-    pub other_coins: Vec<RpcCoin>,
+    pub other_coins: Vec<OtherCoins>,
 
     /// The block that created the UTXO.
     pub block: BlockId,
@@ -193,17 +199,34 @@ pub struct Transaction {
     pub id: Digest,
 
     /// The payments asked for; none for a consolidation.
-    pub payments: Vec<Payment>,
+    pub payments: Vec<Paid>,
+
+    /// The name of the contract that asked for the transaction, if one did.
+    pub contract: Option<String>,
     pub fee: RpcNativeCurrencyAmount,
     pub timestamp: Timestamp,
     pub retirement: Option<Timestamp>,
     pub status: TransactionStatus,
 }
 
+/// A payment that the wallet made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Paid {
+    pub address: String,
+    pub amount: RpcNativeCurrencyAmount,
+
+    /// What was paid besides NPT.
+    pub other_coins: Vec<OtherCoins>,
+}
+
 /// How far a transaction is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "state")]
 pub enum TransactionStatus {
+    /// It waits for the witnesses of its contract's type scripts.
+    Drafted,
+
     /// It waits until the transactions before it are proven.
     Queued,
 
@@ -225,4 +248,149 @@ pub enum TransactionStatus {
     /// It was not sent, for the reason given, and its inputs are available
     /// again. The wallet forgets it when it stops.
     Failed { reason: String },
+}
+
+/// The parameters of `defi_register`, with which a contract plugs into the
+/// wallet, and which replaces what the contract registered before.
+///
+/// The wallet forgets it when it stops, so a contract registers again whenever
+/// the wallet says that the contract is not registered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RegisterRequest {
+    /// The contract's name, which the history shows.
+    pub contract: String,
+
+    /// The type scripts whose coins are the contract's.
+    pub type_scripts: Vec<Digest>,
+
+    /// Where the contract answers requests, if it does.
+    #[serde(default)]
+    pub server: Option<ContractServer>,
+}
+
+/// A JSON-RPC server of a contract's, on 127.0.0.1. It answers
+/// `contract_describe`, whose parameter `coins` is a list of [`OtherCoins`] and
+/// whose result is a list of as many descriptions, each a string or null.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContractServer {
+    pub port: u16,
+
+    /// The bearer token that the wallet sends with every request.
+    pub token: String,
+}
+
+/// The parameters of `defi_utxos`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UtxosRequest {
+    pub contract: String,
+}
+
+/// One entry of the result of `defi_utxos`, the UTXOs that the contract can
+/// spend now: those that carry coins of type scripts that it registered, and of
+/// no other contract's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContractUtxo {
+    pub id: Digest,
+
+    /// All the UTXO's coins, NPT among them.
+    pub coins: Vec<RpcCoin>,
+}
+
+/// The parameters of `defi_transact`: a transaction to which the wallet adds
+/// NPT inputs, if it needs any, and the rest of the NPT as an output to itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TransactRequest {
+    pub contract: String,
+
+    /// The wallet's UTXOs to spend, by the ids that `defi_utxos` gives.
+    #[serde(default)]
+    pub inputs: Vec<Digest>,
+
+    /// UTXOs to spend that are not the wallet's.
+    #[serde(default)]
+    pub foreign_inputs: Vec<ForeignInput>,
+
+    /// The transaction's first outputs, in this order.
+    #[serde(default)]
+    pub outputs: Vec<Output>,
+
+    /// The messages of further announcements.
+    #[serde(default)]
+    pub announcements: Vec<RpcBFieldElements>,
+
+    /// The fee, or none for the default one.
+    #[serde(default)]
+    pub fee: Option<RpcNativeCurrencyAmount>,
+}
+
+/// A UTXO that is not the wallet's, and what spending it takes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForeignInput {
+    pub utxo: RpcUtxo,
+    pub aocl_leaf_index: u64,
+    pub sender_randomness: Digest,
+    pub receiver_preimage: Digest,
+
+    /// The encoding of the `LockScriptAndWitness` that unlocks the UTXO.
+    pub lock_script_and_witness: RpcBFieldElements,
+}
+
+/// An output of a contract's transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "to",
+    deny_unknown_fields
+)]
+pub enum Output {
+    /// These coins go to the address, whose owner is notified on chain.
+    Address {
+        address: String,
+        coins: Vec<RpcCoin>,
+    },
+
+    /// These coins go back to the wallet.
+    Change { coins: Vec<RpcCoin> },
+
+    /// The transaction creates this UTXO, of which the wallet notifies no one.
+    Utxo {
+        utxo: RpcUtxo,
+        sender_randomness: Digest,
+        receiver_digest: Digest,
+    },
+}
+
+/// The result of `defi_transact`: a transaction whose inputs are reserved, and
+/// which lacks the witnesses of the contract's type scripts. The contract
+/// computes them from the fields below and sends them with `defi_prove`, or
+/// gives the transaction up with `defi_cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Drafted {
+    pub id: Digest,
+
+    /// The encoding of the `TransactionKernel`.
+    pub kernel: RpcBFieldElements,
+
+    /// The encodings of the `SaltedUtxos` of the inputs and of the outputs.
+    pub salted_inputs: RpcBFieldElements,
+    pub salted_outputs: RpcBFieldElements,
+}
+
+/// The parameters of `defi_prove`, whose result is a [`Sent`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProveRequest {
+    pub id: Digest,
+
+    /// The encoding of the `TypeScriptAndWitness` of every type script among
+    /// the transaction's coins that `neptune-core` does not know.
+    pub witnesses: Vec<RpcBFieldElements>,
 }
