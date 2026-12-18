@@ -13,6 +13,7 @@ use std::fmt;
 use std::path::Path;
 use std::path::PathBuf;
 
+use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
 use neptune_primitives::data_directory::DataDirectory;
 use neptune_primitives::network::Network;
 use neptune_primitives::timestamp::Timestamp;
@@ -53,6 +54,23 @@ pub fn token_path(directory: &Path, contract: &str, account: u32) -> PathBuf {
     directory
         .join("contracts")
         .join(format!("{account}-{contract}"))
+}
+
+/// The amount of coins that the user typed, for command-line clients.
+pub fn parse_amount(typed: &str) -> Result<NativeCurrencyAmount, String> {
+    if !typed.contains(|character: char| character.is_ascii_digit()) {
+        return Err("not an amount".to_owned());
+    }
+    NativeCurrencyAmount::coins_from_str(typed).map_err(|error| error.to_string())
+}
+
+/// `amount` in coins, exact to the last nau, without trailing zeros.
+pub fn exact(amount: NativeCurrencyAmount) -> String {
+    let digits = amount.display_lossless();
+    digits
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
 }
 
 /// The passphrase that the key file is encrypted under.

@@ -6,12 +6,13 @@ process that connects to `neptune-defi`, receives the node's notifications of
 new blocks, transactions and block proposals, and reaches the node over its
 JSON-RPC.
 
-This crate builds four programs:
+This crate builds five programs:
 
 - `neptune-defi`, which starts `neptune-core` and serves the plugins.
 - `neptune-sofun`, the plugin for SOFuN orders, which keeps the order book in
   step with the chain and has `neptune-core` fill the best order in every
-  block it composes.
+  block it composes. It also turns NPT into vaulted NPT (vNPT) and back.
+- `neptune-sofun-cli`, the command-line client for vNPT.
 - `neptune-defi-wallet`, the wallet plugin, a daemon that serves wallets over
   JSON-RPC.
 - `neptune-defi-wallet-cli`, its command-line client.
@@ -28,7 +29,7 @@ installer or prebuilt binary. Build it from source.
    ```
    cargo install --locked --path neptune-defi
    ```
-   This puts the four programs in `~/.cargo/bin/`.
+   This puts the five programs in `~/.cargo/bin/`.
 
 `neptune-defi` runs the `neptune-core` executable next to its own if there is
 one, and otherwise the first one on `PATH`. Build both from the same commit:
@@ -113,3 +114,26 @@ If the 24-word phrase has a passphrase, then sending, consolidating, approving a
 always allowing ask for it. A program that runs as your user of the operating
 system can still do much harm, so run a contract you do not trust as another user,
 and connect it to an account of a 24-word phrase that holds no more than it needs.
+
+## Vaulted NPT
+
+Depositing NPT into a vault gives as much vNPT, which can be withdrawn from any
+vault that holds enough. `neptune-sofun` does this with the coins of the wallet,
+so both must run. Connect them once, for each account that is to hold vNPT:
+```
+neptune-defi-wallet-cli connect sofun
+```
+Then use the client:
+```
+neptune-sofun-cli deposit <AMOUNT>
+neptune-sofun-cli withdraw <AMOUNT>
+neptune-sofun-cli send <ADDRESS> <AMOUNT>
+neptune-sofun-cli balance
+```
+The first three ask the wallet for a transaction, which you approve with
+`neptune-defi-wallet-cli approve <ID>`. A withdrawal takes from one vault, so it can
+be of no more than the fullest vault holds; `balance` shows how much that is.
+
+At every start `neptune-sofun` looks for the vaults on the whole chain, and
+withdraws nothing until it has read it. `--vault-birthday <HEIGHT>` starts at a
+later block, and finds no vault created before it.
