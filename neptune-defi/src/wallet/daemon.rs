@@ -82,12 +82,12 @@ use crate::plugin::ConnectError;
 /// not, unless a notification comes first.
 const RETRY_DELAY: Duration = Duration::from_secs(10);
 
-/// How long after its draft a contract's transaction is dropped unless the user
+/// How long after its draft a dapp's transaction is dropped unless the user
 /// approved it. Of the 115 minutes after which a node no longer admits the
 /// transaction, at least 85 are left to prove it.
 pub const APPROVAL_LIMIT: Timestamp = Timestamp::minutes(30);
 
-/// How long the wallet waits for a contract to describe its coins.
+/// How long the wallet waits for a dapp to describe its coins.
 const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The longest request. The witness of a type script, in hex, is longer than
@@ -113,7 +113,7 @@ pub struct Settings {
     /// The key file, if it is encrypted. Its password authorizes what spends.
     pub encrypted_key: Option<PathBuf>,
 
-    /// How long after its draft a contract's transaction is dropped unless the
+    /// How long after its draft a dapp's transaction is dropped unless the
     /// user approved it, [`APPROVAL_LIMIT`] but in tests.
     pub approval_limit: Timestamp,
 }
@@ -141,21 +141,21 @@ struct Inner {
     unproven: HashMap<Digest, oneshot::Sender<()>>,
     proving: Option<Digest>,
 
-    /// The contracts' transactions that wait for witnesses or for approval.
+    /// The dapps' transactions that wait for witnesses or for approval.
     waiting: HashMap<Digest, Waiting>,
 
     /// The transactions that were not sent, each with its account and why.
     failed: Vec<(u32, SentTransaction, String)>,
 }
 
-/// A contract's transaction that waits for witnesses or for approval.
+/// A dapp's transaction that waits for witnesses or for approval.
 #[derive(Debug)]
 struct Waiting {
-    contract: String,
+    dapp: String,
     account: u32,
     draft: Draft,
 
-    /// The transaction with its witnesses, and valid, once the contract gave
+    /// The transaction with its witnesses, and valid, once the dapp gave
     /// them. Then it waits for approval.
     witness: Option<PrimitiveWitness>,
 
@@ -168,7 +168,7 @@ struct Waiting {
 
 impl Waiting {
     fn is_of(&self, connection: &Connection) -> bool {
-        self.contract == connection.contract && self.account == connection.account
+        self.dapp == connection.dapp && self.account == connection.account
     }
 }
 
@@ -178,8 +178,8 @@ enum Caller {
     /// The user's client, which has the cookie.
     User,
 
-    /// The contract whose token has this hash.
-    Contract(Digest),
+    /// The dapp whose token has this hash.
+    Dapp(Digest),
 }
 
 /// The hash of a token, given in hex.
@@ -188,7 +188,7 @@ fn token_hash(token: &[u8]) -> Digest {
     Tip5::hash_varlen(&elements)
 }
 
-/// `text`, which a contract wrote, as it can be shown to the user: without
+/// `text`, which a dapp wrote, as it can be shown to the user: without
 /// characters that move the cursor or reorder the text around them, so that it
 /// cannot pass for the wallet's own, and not too long.
 fn plain(text: &str) -> String {
@@ -289,7 +289,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         })
     }
 
-    /// Refuse a request that spends, or lets a contract spend, unless `typed` is
+    /// Refuse a request that spends, or lets a dapp spend, unless `typed` is
     /// the password of the key file. If the key file is not encrypted there is
     /// none to ask for.
     async fn check_password(&self, typed: Option<api::Password>) -> Result<(), Failure> {
@@ -489,8 +489,8 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         Ok(balance)
     }
 
-    /// Have the contracts connected to `account` that answer requests describe
-    /// their coins among `coins`. A contract that does not answer in time leaves
+    /// Have the dapps connected to `account` that answer requests describe
+    /// their coins among `coins`. A dapp that does not answer in time leaves
     /// them without a description. The caller must not hold the lock.
     async fn describe(&self, account: u32, mut coins: Vec<&mut api::OtherCoins>) {
         let servers: Vec<_> = self
@@ -510,22 +510,22 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
             })
             .collect();
         for (type_scripts, server) in servers {
-            let mut of_contract: Vec<_> = coins
+            let mut of_dapp: Vec<_> = coins
                 .iter_mut()
                 .filter(|coins| type_scripts.contains(&coins.type_script_hash))
                 .collect();
-            if of_contract.is_empty() {
+            if of_dapp.is_empty() {
                 continue;
             }
-            let params = json!({ "coins": of_contract });
-            let call = server.call("contract_describe", params);
+            let params = json!({ "coins": of_dapp });
+            let call = server.call("dapp_describe", params);
             let Ok(Ok(result)) = tokio::time::timeout(DESCRIBE_TIMEOUT, call).await else {
                 continue;
             };
             let descriptions: Vec<Option<String>> =
                 serde_json::from_value(result).unwrap_or_default();
-            if descriptions.len() == of_contract.len() {
-                for (coins, description) in of_contract.iter_mut().zip(descriptions) {
+            if descriptions.len() == of_dapp.len() {
+                for (coins, description) in of_dapp.iter_mut().zip(descriptions) {
                     coins.description = description.as_deref().map(plain);
                 }
             }
@@ -584,31 +584,31 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         self.enqueue(&mut inner, witness)
     }
 
-    /// Connect a contract to an account: write a token for it, which only the
+    /// Connect a dapp to an account: write a token for it, which only the
     /// user can read.
     async fn connect(&self, request: api::ConnectionRequest) -> Result<api::Connected, Failure> {
-        let api::ConnectionRequest { contract, account } = request;
-        let is_name = (1..=64).contains(&contract.len())
-            && contract
+        let api::ConnectionRequest { dapp, account } = request;
+        let is_name = (1..=64).contains(&dapp.len())
+            && dapp
                 .bytes()
                 .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'));
         if !is_name {
             return Err(Failure::wallet(
-                "a contract's name has 1 to 64 lowercase letters, digits and hyphens",
+                "a dapp's name has 1 to 64 lowercase letters, digits and hyphens",
             ));
         }
         let mut inner = self.inner.lock().await;
         inner.account(account)?;
-        if inner.connection_of(&contract, account).is_ok() {
+        if inner.connection_of(&dapp, account).is_ok() {
             return Err(Failure::wallet(format!(
-                "the contract {contract} is connected to account {account} already"
+                "the dapp {dapp} is connected to account {account} already"
             )));
         }
-        let token_file = self.token_path(&contract, account);
+        let token_file = self.token_path(&dapp, account);
         let token = cookie::write(&token_file)
             .map_err(|error| Failure::wallet(format!("cannot write the token: {error}")))?;
         inner.driver.state_mut().connections.push(Connection {
-            contract,
+            dapp,
             account,
             token_hash: token_hash(cookie_hex(&token).as_bytes()),
             type_scripts: vec![],
@@ -619,26 +619,26 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         Ok(api::Connected { token_file })
     }
 
-    fn token_path(&self, contract: &str, account: u32) -> PathBuf {
+    fn token_path(&self, dapp: &str, account: u32) -> PathBuf {
         let directory = self.settings.state_path.parent();
-        api::token_path(directory.unwrap_or(Path::new("")), contract, account)
+        api::token_path(directory.unwrap_or(Path::new("")), dapp, account)
     }
 
     /// End a connection, and drop its transactions that were not submitted.
     async fn disconnect(&self, request: api::ConnectionRequest) -> Result<(), Failure> {
-        let api::ConnectionRequest { contract, account } = request;
+        let api::ConnectionRequest { dapp, account } = request;
         let mut inner = self.inner.lock().await;
-        inner.connection_of(&contract, account)?;
+        inner.connection_of(&dapp, account)?;
         let state = inner.driver.state_mut();
         state
             .connections
-            .retain(|connection| connection.contract != contract || connection.account != account);
+            .retain(|connection| connection.dapp != dapp || connection.account != account);
         let unsent: Vec<_> = inner
             .account(account)?
             .transactions()
             .iter()
             .filter(|transaction| {
-                !transaction.submitted && transaction.contract.as_ref() == Some(&contract)
+                !transaction.submitted && transaction.dapp.as_ref() == Some(&dapp)
             })
             .map(SentTransaction::id)
             .collect();
@@ -647,8 +647,8 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         }
 
         // The token opens nothing any more, so a file that stays does no harm.
-        if let Err(error) = std::fs::remove_file(self.token_path(&contract, account)) {
-            eprintln!("neptune-defi-wallet: cannot delete the token of {contract}: {error}");
+        if let Err(error) = std::fs::remove_file(self.token_path(&dapp, account)) {
+            eprintln!("neptune-defi-wallet: cannot delete the token of {dapp}: {error}");
         }
         self.persist(&inner.driver)
     }
@@ -659,17 +659,17 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         }
         let mut inner = self.inner.lock().await;
         inner
-            .connection_of(&request.contract, request.account)?
+            .connection_of(&request.dapp, request.account)?
             .always_allowed = request.allow;
         self.persist(&inner.driver)
     }
 
-    async fn connections(&self) -> Vec<api::ConnectedContract> {
+    async fn connections(&self) -> Vec<api::ConnectedDapp> {
         let inner = self.inner.lock().await;
         let connections = inner.driver.state().connections.iter();
         connections
-            .map(|connection| api::ConnectedContract {
-                contract: connection.contract.clone(),
+            .map(|connection| api::ConnectedDapp {
+                dapp: connection.dapp.clone(),
                 account: connection.account,
                 type_scripts: connection.type_scripts.clone(),
                 always_allowed: connection.always_allowed,
@@ -677,7 +677,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
             .collect()
     }
 
-    /// The contracts' transactions that wait for approval, the oldest first.
+    /// The dapps' transactions that wait for approval, the oldest first.
     async fn pending(&self) -> Vec<api::Pending> {
         let mut pending: Vec<_> = self
             .inner
@@ -689,7 +689,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
             .map(|(id, waiting)| api::Pending {
                 id: *id,
                 mast_hash: waiting.mast_hash,
-                contract: waiting.contract.clone(),
+                dapp: waiting.dapp.clone(),
                 account: waiting.account,
                 expires: waiting.expires,
                 summary: waiting.summary.clone(),
@@ -714,7 +714,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         pending
     }
 
-    /// Queue a contract's transaction, which the user saw and approves.
+    /// Queue a dapp's transaction, which the user saw and approves.
     async fn approve(&self, request: api::ApproveRequest) -> Result<api::Sent, Failure> {
         self.check_password(request.password).await?;
         let mut inner = self.inner.lock().await;
@@ -729,7 +729,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         self.enqueue(&mut inner, witness)
     }
 
-    /// Set what the contract of the connection with token hash `token` says
+    /// Set what the dapp of the connection with token hash `token` says
     /// about itself.
     async fn register(
         &self,
@@ -737,42 +737,40 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         request: api::RegisterRequest,
     ) -> Result<api::Registered, Failure> {
         let mut inner = self.inner.lock().await;
-        let Connection {
-            contract, account, ..
-        } = inner.connection(token)?;
-        if request.contract != contract {
+        let Connection { dapp, account, .. } = inner.connection(token)?;
+        if request.dapp != dapp {
             return Err(Failure::wallet(format!(
-                "the user connected this contract as {contract}, not as {}",
-                plain(&request.contract)
+                "the user connected this dapp as {dapp}, not as {}",
+                plain(&request.dapp)
             )));
         }
         for type_script in &request.type_scripts {
             if is_known_type_script(*type_script) {
                 return Err(Failure::wallet(
-                    "NPT and time locks are the wallet's own, not a contract's",
+                    "NPT and time locks are the wallet's own, not a dapp's",
                 ));
             }
             let taken = inner.driver.state().connections.iter().find(|other| {
                 other.account == account
-                    && other.contract != contract
+                    && other.dapp != dapp
                     && other.type_scripts.contains(type_script)
             });
             if let Some(other) = taken {
                 return Err(Failure::wallet(format!(
-                    "the contract {} registered type script {}",
-                    other.contract,
+                    "the dapp {} registered type script {}",
+                    other.dapp,
                     type_script.to_hex()
                 )));
             }
         }
         let is_sendable =
-            |server: &api::ContractServer| server.token.bytes().all(|byte| byte.is_ascii_graphic());
+            |server: &api::DappServer| server.token.bytes().all(|byte| byte.is_ascii_graphic());
         if !request.server.as_ref().is_none_or(is_sendable) {
             return Err(Failure::wallet(
                 "the token has characters that an HTTP header cannot carry",
             ));
         }
-        let connection = inner.connection_of(&contract, account)?;
+        let connection = inner.connection_of(&dapp, account)?;
         connection.type_scripts = request.type_scripts;
         connection.server = request.server;
         self.save_or_report(&inner.driver);
@@ -782,12 +780,12 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         })
     }
 
-    async fn utxos(&self, token: Digest) -> Result<Vec<api::ContractUtxo>, Failure> {
+    async fn utxos(&self, token: Digest) -> Result<Vec<api::DappUtxo>, Failure> {
         let inner = self.inner.lock().await;
         inner.check_synced()?;
         let connection = inner.connection(token)?;
         let state = inner.account(connection.account)?;
-        let spendable = build::spendable_by_contract(
+        let spendable = build::spendable_by_dapp(
             state.utxos(),
             &state.reserved(),
             Timestamp::now(),
@@ -795,14 +793,14 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         );
         Ok(spendable
             .into_iter()
-            .map(|utxo| api::ContractUtxo {
+            .map(|utxo| api::DappUtxo {
                 id: utxo.id(),
                 coins: utxo.utxo.coins().iter().map(Into::into).collect(),
             })
             .collect())
     }
 
-    /// Build a contract's transaction, which then waits for the witnesses of
+    /// Build a dapp's transaction, which then waits for the witnesses of
     /// its type scripts.
     async fn transact(
         &self,
@@ -812,7 +810,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         let mut inner = self.inner.lock().await;
         inner.check_synced()?;
         let Connection {
-            contract,
+            dapp,
             account,
             type_scripts,
             ..
@@ -822,7 +820,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
             inner.account_mut(account)?,
             self.signer(account),
             &self.client,
-            contract.clone(),
+            dapp.clone(),
             request,
             &type_scripts.into_iter().collect(),
             self.settings.network,
@@ -838,7 +836,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
             salted_outputs: draft.witness.output_utxos.encode().into(),
         };
         let waiting = Waiting {
-            contract,
+            dapp,
             account,
             mast_hash: kernel.mast_hash(),
             expires: kernel.timestamp + self.settings.approval_limit,
@@ -851,8 +849,8 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         Ok(drafted)
     }
 
-    /// Take the witnesses of a contract's transaction, which then waits for
-    /// approval, or is queued if the contract is always allowed. If they do not
+    /// Take the witnesses of a dapp's transaction, which then waits for
+    /// approval, or is queued if the dapp is always allowed. If they do not
     /// make it valid, it goes on waiting for witnesses.
     async fn complete(&self, token: Digest, request: api::ProveRequest) -> Result<(), Failure> {
         let missing = || Failure::wallet("there is no such transaction that lacks witnesses");
@@ -864,9 +862,9 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
             .map_err(|error| Failure::wallet(format!("not a type script and witness: {error}")))?;
 
         // The type scripts run without the lock, since they are the
-        // contract's and may take long. Meanwhile the transaction may be
+        // dapp's and may take long. Meanwhile the transaction may be
         // cancelled and replaced, or completed by another request, and the
-        // contract may be disconnected.
+        // dapp may be disconnected.
         let (draft, mast_hash) = {
             let inner = self.inner.lock().await;
             let connection = inner.connection(token)?;
@@ -983,7 +981,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
                 json!({})
             }
             "defi_balance" => json!(self.balance(parse(params)?).await?),
-            "defi_receive" => json!(self.receive(parse(params)?).await?),
+            "defi_receivingAddress" => json!(self.receive(parse(params)?).await?),
             "defi_send" => json!(self.send(parse(params)?).await?),
             "defi_consolidate" => json!(self.consolidate(parse(params)?).await?),
             "defi_cancel" => {
@@ -1020,42 +1018,39 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
     }
 
     /// The result of the method `method` with parameters `params`, for the
-    /// contract whose token has the hash `token`.
+    /// dapp whose token has the hash `token`.
     ///
-    /// The contract may be disconnected at any time, so each method looks its
+    /// The dapp may be disconnected at any time, so each method looks its
     /// connection up again whenever it takes the lock.
-    async fn call_contract(
+    async fn call_dapp(
         &self,
         token: Digest,
         method: &str,
         params: Value,
     ) -> Result<Value, Failure> {
         let result = match method {
-            "contract_register" => json!(self.register(token, parse(params)?).await?),
-            "contract_address" => {
+            "dapp_register" => json!(self.register(token, parse(params)?).await?),
+            "dapp_receivingAddress" => {
                 let NoParams {} = parse(params)?;
                 let account = self.inner.lock().await.connection(token)?.account;
                 json!(self.receive(api::AccountRequest { account }).await?)
             }
-            "contract_utxos" => {
+            "dapp_utxos" => {
                 let NoParams {} = parse(params)?;
                 json!(self.utxos(token).await?)
             }
-            "contract_transact" => json!(self.transact(token, parse(params)?).await?),
-            "contract_prove" => {
+            "dapp_transact" => json!(self.transact(token, parse(params)?).await?),
+            "dapp_prove" => {
                 self.complete(token, parse(params)?).await?;
                 json!({})
             }
-            "contract_transaction" => {
+            "dapp_transaction" => {
                 let api::IdRequest { id } = parse(params)?;
-                json!(self.inner.lock().await.contracts_status(token, id)?)
+                json!(self.inner.lock().await.status_for_dapp(token, id)?)
             }
-            "contract_cancel" => {
+            "dapp_cancel" => {
                 let request: api::IdRequest = parse(params)?;
-                self.inner
-                    .lock()
-                    .await
-                    .contracts_status(token, request.id)?;
+                self.inner.lock().await.status_for_dapp(token, request.id)?;
                 self.cancel(request).await?;
                 json!({})
             }
@@ -1071,11 +1066,11 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         }
         let hash = token_hash(token);
         let inner = self.inner.lock().await;
-        inner.connection(hash).ok().map(|_| Caller::Contract(hash))
+        inner.connection(hash).ok().map(|_| Caller::Dapp(hash))
     }
 
     /// Serve the JSON-RPC interface on `listener` to the user's clients, whose
-    /// bearer token is `token`, and to the contracts connected.
+    /// bearer token is `token`, and to the dapps connected.
     pub async fn serve(self: Arc<Self>, listener: TcpListener, token: &str) -> io::Result<()> {
         let cookie: Arc<str> = token.into();
         let app = Router::new()
@@ -1127,30 +1122,26 @@ impl Inner {
             .iter()
             .find(|connection| connection.token_hash == token)
             .cloned()
-            .ok_or_else(|| Failure::wallet("the contract is not connected"))
+            .ok_or_else(|| Failure::wallet("the dapp is not connected"))
     }
 
-    /// The connection of the contract and account that `request` names.
-    fn connection_of(&mut self, contract: &str, account: u32) -> Result<&mut Connection, Failure> {
+    /// The connection of the dapp and account that `request` names.
+    fn connection_of(&mut self, dapp: &str, account: u32) -> Result<&mut Connection, Failure> {
         let connections = &mut self.driver.state_mut().connections;
         connections
             .iter_mut()
-            .find(|connection| connection.contract == contract && connection.account == account)
+            .find(|connection| connection.dapp == dapp && connection.account == account)
             .ok_or_else(|| {
-                Failure::wallet(format!(
-                    "no contract {contract} is connected to account {account}"
-                ))
+                Failure::wallet(format!("no dapp {dapp} is connected to account {account}"))
             })
     }
 
-    /// How far the transaction `id` is, for the contract whose token has the
-    /// hash `token`, if the transaction is the contract's.
-    fn contracts_status(&self, token: Digest, id: Digest) -> Result<TransactionStatus, Failure> {
-        let Connection {
-            contract, account, ..
-        } = self.connection(token)?;
+    /// How far the transaction `id` is, for the dapp whose token has the
+    /// hash `token`, if the transaction is the dapp's.
+    fn status_for_dapp(&self, token: Digest, id: Digest) -> Result<TransactionStatus, Failure> {
+        let Connection { dapp, account, .. } = self.connection(token)?;
         let is_its = |transaction: &SentTransaction| {
-            transaction.id() == id && transaction.contract.as_ref() == Some(&contract)
+            transaction.id() == id && transaction.dapp.as_ref() == Some(&dapp)
         };
         if let Some(transaction) = self.account(account)?.transaction(id) {
             if is_its(transaction) {
@@ -1163,7 +1154,7 @@ impl Inner {
             .map(|(.., reason)| TransactionStatus::Failed {
                 reason: reason.clone(),
             })
-            .ok_or_else(|| Failure::wallet("the contract has no such transaction"))
+            .ok_or_else(|| Failure::wallet("the dapp has no such transaction"))
     }
 
     /// Forget the transaction `id`, which was not submitted, and make its inputs
@@ -1174,7 +1165,7 @@ impl Inner {
         self.waiting.remove(&id);
     }
 
-    /// Drop the contracts' transactions that were not approved in time.
+    /// Drop the dapps' transactions that were not approved in time.
     fn drop_expired(&mut self) {
         let now = Timestamp::now();
         let expired: Vec<_> = self
@@ -1245,7 +1236,7 @@ impl Inner {
                         other_coins: by_type_script(&payment.other_coins),
                     })
                     .collect(),
-                contract: transaction.contract.clone(),
+                dapp: transaction.dapp.clone(),
                 fee: transaction.fee.into(),
                 timestamp: transaction.timestamp,
                 retirement: transaction.retirement,
@@ -1357,7 +1348,7 @@ struct Request {
     id: Value,
 }
 
-/// Answer one request, if it carries the cookie or a contract's token.
+/// Answer one request, if it carries the cookie or a dapp's token.
 ///
 /// A web page that the user visits can post to the wallet's port, but cannot
 /// know either.
@@ -1379,7 +1370,7 @@ async fn handle<C: RpcApi + Clone + Send + Sync + 'static>(
         Ok(Request { method, params, id }) => {
             let result = match caller {
                 Caller::User => wallet.call(&method, params).await,
-                Caller::Contract(token) => wallet.call_contract(token, &method, params).await,
+                Caller::Dapp(token) => wallet.call_dapp(token, &method, params).await,
             };
             (id, result)
         }

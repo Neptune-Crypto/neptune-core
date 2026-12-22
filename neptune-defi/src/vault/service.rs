@@ -1,10 +1,10 @@
 //! Deposits into vaults, withdrawals from them, and sends of the tokens they
-//! back, as a contract of the defi wallet.
+//! back, as a dapp of the defi wallet.
 //!
 //! The service keeps the open vaults in step with the chain, and asks the wallet
 //! for transactions with the token the user gave it by connecting it. The user
 //! approves them in the wallet. It serves JSON-RPC, as the wallet does: the methods
-//! `vault_*` for the user's client, and `contract_describe` for the wallet.
+//! `vault_*` for the user's client, and `dapp_describe` for the wallet.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -62,7 +62,7 @@ use crate::wallet::api;
 use crate::wallet::api::TransactionStatus;
 
 /// The name under which the user connects the service to the wallet.
-pub const CONTRACT: &str = "sofun";
+pub const DAPP: &str = "sofun";
 
 /// The port on 127.0.0.1 where the service listens unless told otherwise, the
 /// first one after the wallet's.
@@ -91,7 +91,7 @@ pub struct Settings {
 
     /// Where the service listens, and the token that opens it, which it also
     /// gives to the wallet.
-    pub server: api::ContractServer,
+    pub server: api::DappServer,
 
     /// The height from which the service looks for vaults.
     pub birthday: BlockHeight,
@@ -143,7 +143,7 @@ pub struct Balance {
     pub largest_vault: RpcNativeCurrencyAmount,
 }
 
-/// Vaulted NPT, as a contract of the wallet.
+/// Vaulted NPT, as a dapp of the wallet.
 #[derive(Debug)]
 pub struct VaultService<C> {
     settings: Settings,
@@ -233,7 +233,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
     /// Register with the wallet under every account the service is connected
     /// to, so that the wallet can show its coins before the first request.
     pub async fn register_everywhere(&self) {
-        let directory = self.settings.wallet_directory.join("contracts");
+        let directory = self.settings.wallet_directory.join("dapps");
         let Ok(files) = std::fs::read_dir(directory) else {
             return;
         };
@@ -241,7 +241,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
             let name = file.file_name();
             let account = name
                 .to_str()
-                .and_then(|name| name.strip_suffix(CONTRACT)?.strip_suffix('-')?.parse().ok());
+                .and_then(|name| name.strip_suffix(DAPP)?.strip_suffix('-')?.parse().ok());
             if let Some(account) = account {
                 if let Err(error) = self.wallet(account).await {
                     eprintln!("neptune-sofun: account {account}: {error}");
@@ -253,21 +253,21 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
     /// The wallet's interface for the account `account`, with which the service
     /// has registered.
     async fn wallet(&self, account: u32) -> Result<WalletClient, Failure> {
-        let path = api::token_path(&self.settings.wallet_directory, CONTRACT, account);
+        let path = api::token_path(&self.settings.wallet_directory, DAPP, account);
         let token = std::fs::read(path).map_err(|_| {
             format!(
                 "not connected to account {account} of the wallet; run \
-                 `neptune-defi-wallet-cli connect {CONTRACT} --account {account}`"
+                 `neptune-defi-wallet-cli connect {DAPP} --account {account}`"
             )
         })?;
         let url = self.settings.wallet_url.clone();
         let wallet = WalletClient(HttpClient::with_bearer_token(url, &cookie_hex(&token)));
         let registration = api::RegisterRequest {
-            contract: CONTRACT.to_owned(),
+            dapp: DAPP.to_owned(),
             type_scripts: vec![self.vault.hash()],
             server: Some(self.settings.server.clone()),
         };
-        let _: api::Registered = wallet.call("contract_register", registration).await?;
+        let _: api::Registered = wallet.call("dapp_register", registration).await?;
         Ok(wallet)
     }
 
@@ -313,7 +313,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
         amount: NativeCurrencyAmount,
         request: &mut api::TransactRequest,
     ) -> Result<(), Failure> {
-        let utxos: Vec<api::ContractUtxo> = wallet.call("contract_utxos", json!([])).await?;
+        let utxos: Vec<api::DappUtxo> = wallet.call("dapp_utxos", json!([])).await?;
         let mut utxos: Vec<_> = utxos
             .into_iter()
             .map(|utxo| (self.tokens(&utxo.coins), utxo.id))
@@ -416,7 +416,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
                 continue;
             };
             let params = api::IdRequest { id: *id };
-            let status = wallet.request("contract_transaction", params).await;
+            let status = wallet.request("dapp_transaction", params).await;
             let is_decided = match status {
                 Ok(status) => !matches!(
                     status,
@@ -444,7 +444,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
         wallet: &WalletClient,
         request: api::TransactRequest,
     ) -> Result<Digest, Failure> {
-        let drafted: api::Drafted = wallet.call("contract_transact", request).await?;
+        let drafted: api::Drafted = wallet.call("dapp_transact", request).await?;
         let id = drafted.id;
         let given = match self.witness(&drafted) {
             Ok(witness) => {
@@ -452,14 +452,14 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
                     id,
                     witnesses: vec![witness.encode().into()],
                 };
-                wallet.call::<Value>("contract_prove", request).await
+                wallet.call::<Value>("dapp_prove", request).await
             }
             Err(error) => Err(error),
         };
         if let Err(error) = given {
             // The wallet drops the transaction by itself later if this fails.
             let _ = wallet
-                .call::<Value>("contract_cancel", api::IdRequest { id })
+                .call::<Value>("dapp_cancel", api::IdRequest { id })
                 .await;
             return Err(error);
         }
@@ -484,7 +484,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
 
     async fn balance(&self, request: api::AccountRequest) -> Result<Balance, Failure> {
         let wallet = self.wallet(request.account).await?;
-        let utxos: Vec<api::ContractUtxo> = wallet.call("contract_utxos", json!([])).await?;
+        let utxos: Vec<api::DappUtxo> = wallet.call("dapp_utxos", json!([])).await?;
         let available: NativeCurrencyAmount =
             utxos.iter().map(|utxo| self.tokens(&utxo.coins)).sum();
         let inner = self.inner.lock().await;
@@ -528,7 +528,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
             "vault_deposit" => json!(self.deposit(parse(params)?).await.map_err(failed)?),
             "vault_withdraw" => json!(self.withdraw(parse(params)?).await.map_err(failed)?),
             "vault_send" => json!(self.send(parse(params)?).await.map_err(failed)?),
-            "contract_describe" => {
+            "dapp_describe" => {
                 #[derive(Deserialize)]
                 struct Described {
                     coins: Vec<api::OtherCoins>,

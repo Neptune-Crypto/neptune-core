@@ -445,10 +445,10 @@ async fn every_method_works_through_the_command_line() {
     assert_eq!(balance, user.ok(&["balance"]).await);
     assert_eq!(history, user.ok(&["history"]).await);
 
-    // A contract's transaction, which the user approves.
-    let token_file = user.ok(&["connect", CONTRACT]).await;
+    // A dapp's transaction, which the user approves.
+    let token_file = user.ok(&["connect", DAPP]).await;
     let token = cookie_hex(&std::fs::read(token_file.trim()).unwrap());
-    let contract = Contract {
+    let dapp = Dapp {
         client: HttpClient::with_bearer_token(format!("http://127.0.0.1:{}", user.port), &token),
         token_file: token_file.trim().into(),
     };
@@ -456,11 +456,11 @@ async fn every_method_works_through_the_command_line() {
         note: Some("for a test".to_owned()),
         ..paying(&elsewhere(), 1)
     };
-    let id = contract.ask_for(&request).await;
+    let id = dapp.ask_for(&request).await;
     let pending = user.ok(&["pending"]).await;
     assert!(pending.starts_with(&id.to_hex()), "{pending}");
-    assert_eq!(CONTRACT, field(&pending, "by"));
-    assert_eq!("for a test", field(&pending, "the contract says"));
+    assert_eq!(DAPP, field(&pending, "by"));
+    assert_eq!("for a test", field(&pending, "the dapp says"));
     let approve = ["approve", &id.to_hex()];
     let (success, output) = user.cli_typing(&approve, "\n").await;
     assert!(!success && output.contains("not approved"), "{output}");
@@ -514,9 +514,9 @@ async fn an_imported_phrase_is_opened_by_its_password() {
         assert!(!success && error.contains(reason), "{error}");
     }
 
-    let token_file = user.ok(&["connect", CONTRACT]).await;
+    let token_file = user.ok(&["connect", DAPP]).await;
     assert_eq!(32, std::fs::read(token_file.trim()).unwrap().len());
-    let always_allow = ["always-allow", CONTRACT];
+    let always_allow = ["always-allow", DAPP];
     let (success, error) = user.cli_typing(&always_allow, "guess\n").await;
     assert!(!success && error.contains("password"), "{error}");
     assert_eq!("vaults in account 0\n", user.ok(&["connections"]).await);
@@ -526,9 +526,9 @@ async fn an_imported_phrase_is_opened_by_its_password() {
         "vaults in account 0, always allowed\n",
         user.ok(&["connections"]).await
     );
-    user.ok(&["always-allow", CONTRACT, "--off"]).await;
+    user.ok(&["always-allow", DAPP, "--off"]).await;
     assert_eq!("vaults in account 0\n", user.ok(&["connections"]).await);
-    user.ok(&["disconnect", CONTRACT]).await;
+    user.ok(&["disconnect", DAPP]).await;
     assert_eq!("", user.ok(&["connections"]).await);
 
     let directory = api::wallet_directory(&setup.data_directory);
@@ -843,8 +843,8 @@ async fn requests_without_the_cookie_and_malformed_ones_are_refused() {
     assert_eq!(1, wallet.transactions().await.len());
 }
 
-/// The name of the test's contract, whose type script is vNPT's.
-const CONTRACT: &str = "vaults";
+/// The name of the test's dapp, whose type script is vNPT's.
+const DAPP: &str = "vaults";
 
 fn npt(amount: u32) -> NativeCurrencyAmount {
     NativeCurrencyAmount::coins(amount)
@@ -863,7 +863,7 @@ fn new_vault(holding: u32) -> VaultAnnouncement {
     }
 }
 
-/// A transaction of the test's contract that spends and creates nothing.
+/// A transaction of the test's dapp that spends and creates nothing.
 fn empty_request() -> api::TransactRequest {
     api::TransactRequest {
         inputs: vec![],
@@ -889,7 +889,7 @@ fn creating(vault: &VaultAnnouncement, request: api::TransactRequest) -> api::Tr
     }
 }
 
-/// vNPT's witness for `drafted`, as the contract computes it.
+/// vNPT's witness for `drafted`, as the dapp computes it.
 fn vnpt_witness(drafted: &api::Drafted) -> RpcBFieldElements {
     let witness = Vault::vnpt().type_script_and_witness(
         &TransactionKernel::decode(&drafted.kernel.0).unwrap(),
@@ -899,10 +899,10 @@ fn vnpt_witness(drafted: &api::Drafted) -> RpcBFieldElements {
     witness.encode().into()
 }
 
-/// A contract's server, which describes vNPT to whoever has its token.
+/// A dapp's server, which describes vNPT to whoever has its token.
 async fn describe(headers: HeaderMap, Json(request): Json<Value>) -> Json<Value> {
-    assert_eq!("Bearer contract-token", headers["authorization"]);
-    assert_eq!("contract_describe", request["method"]);
+    assert_eq!("Bearer dapp-token", headers["authorization"]);
+    assert_eq!("dapp_describe", request["method"]);
     let coins: Vec<api::OtherCoins> =
         serde_json::from_value(request["params"]["coins"].clone()).unwrap();
     let descriptions: Vec<_> = coins
@@ -923,13 +923,13 @@ async fn describe(headers: HeaderMap, Json(request): Json<Value>) -> Json<Value>
     Json(json!({ "jsonrpc": "2.0", "id": request["id"], "result": descriptions }))
 }
 
-/// A contract connected to the account `account`.
-struct Contract {
+/// A dapp connected to the account `account`.
+struct Dapp {
     client: HttpClient,
     token_file: PathBuf,
 }
 
-impl Contract {
+impl Dapp {
     async fn ok<R: serde::de::DeserializeOwned>(&self, method: &str, params: Value) -> R {
         let result = self.client.call(method, params).await.unwrap();
         serde_json::from_value(result).unwrap()
@@ -940,32 +940,32 @@ impl Contract {
     }
 
     async fn transact(&self, request: &api::TransactRequest) -> api::Drafted {
-        self.ok("contract_transact", json!(request)).await
+        self.ok("dapp_transact", json!(request)).await
     }
 
-    async fn utxos(&self) -> Vec<api::ContractUtxo> {
-        self.ok("contract_utxos", json!([])).await
+    async fn utxos(&self) -> Vec<api::DappUtxo> {
+        self.ok("dapp_utxos", json!([])).await
     }
 
     async fn status(&self, id: Digest) -> TransactionStatus {
-        self.ok("contract_transaction", json!([id])).await
+        self.ok("dapp_transaction", json!([id])).await
     }
 
     /// Ask for the transaction of `request`, which has no coins but NPT, and so
     /// takes no witnesses.
     async fn ask_for(&self, request: &api::TransactRequest) -> Digest {
         let drafted = self.transact(request).await;
-        let _: Value = self.ok("contract_prove", json!([drafted.id, []])).await;
+        let _: Value = self.ok("dapp_prove", json!([drafted.id, []])).await;
         drafted.id
     }
 }
 
 impl InProcess {
-    async fn connect(&self, name: &str, account: u32) -> Contract {
+    async fn connect(&self, name: &str, account: u32) -> Dapp {
         let connected: api::Connected = self.ok("defi_connect", json!([name, account])).await;
         let token_file = connected.token_file;
         let token = cookie_hex(&std::fs::read(&token_file).unwrap());
-        Contract {
+        Dapp {
             client: HttpClient::with_bearer_token(format!("http://{}", self.address), &token),
             token_file,
         }
@@ -983,18 +983,11 @@ impl InProcess {
         setup.mine_mempool().await;
     }
 
-    /// Have `contract` give the witness of `drafted`, the user approve it, and
+    /// Have `dapp` give the witness of `drafted`, the user approve it, and
     /// the node confirm it. Returns what the user approved.
-    async fn confirm(
-        &self,
-        setup: &Setup,
-        contract: &Contract,
-        drafted: &api::Drafted,
-    ) -> api::Summary {
+    async fn confirm(&self, setup: &Setup, dapp: &Dapp, drafted: &api::Drafted) -> api::Summary {
         let witnesses = [vnpt_witness(drafted)];
-        let _: Value = contract
-            .ok("contract_prove", json!([drafted.id, witnesses]))
-            .await;
+        let _: Value = dapp.ok("dapp_prove", json!([drafted.id, witnesses])).await;
         let [pending] = self.pending().await.try_into().unwrap();
         assert_eq!(drafted.id, pending.id);
         let approval = json!([pending.id, pending.mast_hash]);
@@ -1004,7 +997,7 @@ impl InProcess {
         setup.wait_for_mempool(1).await;
         setup.mine_mempool().await;
         eventually("the transaction is confirmed", || async {
-            let status = contract.status(drafted.id).await;
+            let status = dapp.status(drafted.id).await;
             matches!(status, TransactionStatus::Confirmed { .. }).then_some(())
         })
         .await;
@@ -1021,18 +1014,18 @@ impl InProcess {
     }
 }
 
-/// A contract deposits NPT for vNPT, sends some of the vNPT to another wallet
+/// A dapp deposits NPT for vNPT, sends some of the vNPT to another wallet
 /// and withdraws the rest from its vault, and a block confirms each of the
 /// three. It does so before it runs a server, and the wallet then shows the
 /// vNPT's state; once it runs one, the wallet shows the server's description.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_contract_deposits_sends_and_withdraws() {
+async fn a_dapp_deposits_sends_and_withdraws() {
     let setup = Setup::new().await;
     let driver = Driver::new(Accounts::single(setup.scanner()), 10);
     let mut wallet = InProcess::new(&setup, driver, setup.data_dir.join("state")).await;
     wallet.follow(&setup).await;
     wallet.start_prover();
-    let contract = wallet.connect(CONTRACT, 0).await;
+    let dapp = wallet.connect(DAPP, 0).await;
 
     // Deposit 10.
     let vault = new_vault(10);
@@ -1045,20 +1038,18 @@ async fn a_contract_deposits_sends_and_withdraws() {
             ..empty_request()
         },
     );
-    let error = contract.refused("contract_transact", json!(deposit)).await;
+    let error = dapp.refused("dapp_transact", json!(deposit)).await;
     assert!(
         format!("{error:?}").contains("did not register"),
         "{error:?}"
     );
     let type_scripts = [Vault::vnpt().hash()];
-    let _: api::Registered = contract
-        .ok("contract_register", json!([CONTRACT, type_scripts]))
-        .await;
-    let drafted = contract.transact(&deposit).await;
+    let _: api::Registered = dapp.ok("dapp_register", json!([DAPP, type_scripts])).await;
+    let drafted = dapp.transact(&deposit).await;
     wallet
         .wait_for(&[(drafted.id, TransactionStatus::Drafted)])
         .await;
-    let summary = wallet.confirm(&setup, &contract, &drafted).await;
+    let summary = wallet.confirm(&setup, &dapp, &drafted).await;
     assert_eq!(npt(10) + summary.fee.0, summary.net_npt.0);
     assert!(summary.spent.is_empty() && summary.foreign_inputs.is_empty());
     assert_eq!(vec![vnpt(10).state], summary.returned[0].states);
@@ -1079,13 +1070,13 @@ async fn a_contract_deposits_sends_and_withdraws() {
     let port = listener.local_addr().unwrap().port();
     let app = axum::Router::new().route("/", axum::routing::post(describe));
     tokio::spawn(async move { axum::serve(listener, app).await });
-    let server = json!({ "port": port, "token": "contract-token" });
-    let _: api::Registered = contract
-        .ok("contract_register", json!([CONTRACT, type_scripts, server]))
+    let server = json!({ "port": port, "token": "dapp-token" });
+    let _: api::Registered = dapp
+        .ok("dapp_register", json!([DAPP, type_scripts, server]))
         .await;
     let description = |amount| Some(format!("{} vNPT", npt(amount)));
     assert_eq!(description(10), wallet.tokens().await[0].1);
-    let [held] = contract.utxos().await.try_into().unwrap();
+    let [held] = dapp.utxos().await.try_into().unwrap();
     assert_eq!(vec![vnpt(10)], held.coins);
     let recipient = elsewhere();
     let send = api::TransactRequest {
@@ -1101,8 +1092,8 @@ async fn a_contract_deposits_sends_and_withdraws() {
         ],
         ..empty_request()
     };
-    let drafted = contract.transact(&send).await;
-    let summary = wallet.confirm(&setup, &contract, &drafted).await;
+    let drafted = dapp.transact(&send).await;
+    let summary = wallet.confirm(&setup, &dapp, &drafted).await;
     assert_eq!(summary.fee, summary.net_npt);
     assert_eq!(description(10), summary.spent[0].description);
     assert_eq!(description(7), summary.returned[0].description);
@@ -1116,13 +1107,13 @@ async fn a_contract_deposits_sends_and_withdraws() {
     );
     let history: api::History = wallet.ok("defi_history", json!([])).await;
     let sent = &history.transactions[0];
-    assert_eq!(Some(CONTRACT), sent.contract.as_deref());
+    assert_eq!(Some(DAPP), sent.dapp.as_deref());
     assert_eq!(1, sent.payments.len());
     assert_eq!(npt(0), sent.payments[0].amount.0);
     assert_eq!(description(3), sent.payments[0].other_coins[0].description);
 
     // Withdraw 7 of the 10 in the vault.
-    let [held] = contract.utxos().await.try_into().unwrap();
+    let [held] = dapp.utxos().await.try_into().unwrap();
     let unlock = LockScriptAndWitness::new(vault_lock_script().program);
     let vault_input = api::ForeignInput {
         utxo: vault.utxo.clone().into(),
@@ -1146,14 +1137,14 @@ async fn a_contract_deposits_sends_and_withdraws() {
         }],
         ..withdrawal.clone()
     };
-    contract.refused("contract_transact", json!(refused)).await;
+    dapp.refused("dapp_transact", json!(refused)).await;
 
     let holding = |balance: api::Balance| balance.available.0;
     let before = holding(wallet.balance().await);
-    let drafted = contract.transact(&withdrawal).await;
+    let drafted = dapp.transact(&withdrawal).await;
     let kernel = TransactionKernel::decode(&drafted.kernel.0).unwrap();
     assert_eq!(2, kernel.inputs.len(), "the vault pays the fee");
-    let summary = wallet.confirm(&setup, &contract, &drafted).await;
+    let summary = wallet.confirm(&setup, &dapp, &drafted).await;
     let gained = npt(7).checked_sub(&summary.fee.0).unwrap();
     assert_eq!(-gained, summary.net_npt.0);
     assert_eq!(1, summary.spent.len());
@@ -1169,30 +1160,28 @@ async fn a_contract_deposits_sends_and_withdraws() {
         inputs: vec![],
         ..withdrawal
     };
-    contract.refused("contract_transact", json!(again)).await;
-    assert!(contract.utxos().await.is_empty());
+    dapp.refused("dapp_transact", json!(again)).await;
+    assert!(dapp.utxos().await.is_empty());
 }
 
-/// What a contract asks for by mistake is refused and reserves nothing: coins
+/// What a dapp asks for by mistake is refused and reserves nothing: coins
 /// and type scripts that are not its own, malformed NPT, and a transaction that
 /// its type script rejects, which it can cancel.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_contracts_mistakes_are_refused() {
+async fn a_dapps_mistakes_are_refused() {
     let setup = Setup::new().await;
     let driver = Driver::new(Accounts::single(setup.scanner()), 10);
     let mut wallet = InProcess::new(&setup, driver, setup.data_dir.join("state")).await;
     let vnpt_hash = Vault::vnpt().hash();
-    let contract = wallet.connect(CONTRACT, 0).await;
+    let dapp = wallet.connect(DAPP, 0).await;
     let another = wallet.connect("another", 0).await;
-    let _: api::Registered = contract
-        .ok("contract_register", json!([CONTRACT, [vnpt_hash]]))
-        .await;
+    let _: api::Registered = dapp.ok("dapp_register", json!([DAPP, [vnpt_hash]])).await;
     let change = |coins| api::TransactRequest {
         outputs: vec![api::Output::Change { coins }],
         ..empty_request()
     };
-    let error = contract
-        .refused("contract_transact", json!(change(vec![vnpt(1)])))
+    let error = dapp
+        .refused("dapp_transact", json!(change(vec![vnpt(1)])))
         .await;
     assert!(format!("{error:?}").contains("not caught up"), "{error:?}");
     wallet.follow(&setup).await;
@@ -1203,9 +1192,9 @@ async fn a_contracts_mistakes_are_refused() {
         json!(["another", [vnpt_hash]]),
         json!(["another", [native_hash]]),
         json!(["another", [], { "port": 1, "token": "a\nb" }]),
-        json!([CONTRACT, []]),
+        json!([DAPP, []]),
     ] {
-        let error = another.refused("contract_register", params.clone()).await;
+        let error = another.refused("dapp_register", params.clone()).await;
         assert_eq!(-32000, error.code(), "{params}: {error:?}");
     }
 
@@ -1236,22 +1225,22 @@ async fn a_contracts_mistakes_are_refused() {
         unowned,
         without_inputs,
     ] {
-        let error = contract.refused("contract_transact", json!(request)).await;
+        let error = dapp.refused("dapp_transact", json!(request)).await;
         assert_eq!(-32000, error.code(), "{request:?}: {error:?}");
     }
     let mut misspelt = json!(change(vec![vnpt(1)]));
     misspelt["outputs"][0]["coin"] = json!([]);
-    let error = contract.refused("contract_transact", misspelt).await;
+    let error = dapp.refused("dapp_transact", misspelt).await;
     assert_eq!(-32602, error.code());
     assert!(wallet.transactions().await.is_empty());
     assert_eq!(balance, wallet.balance().await);
 
     // vNPT that no vault backs.
-    let unbacked = contract.transact(&change(vec![vnpt(1)])).await;
+    let unbacked = dapp.transact(&change(vec![vnpt(1)])).await;
     assert_ne!(balance, wallet.balance().await);
     for witnesses in [vec![], vec![vnpt_witness(&unbacked)]] {
-        let error = contract
-            .refused("contract_prove", json!([unbacked.id, witnesses]))
+        let error = dapp
+            .refused("dapp_prove", json!([unbacked.id, witnesses]))
             .await;
         assert!(format!("{error:?}").contains("invalid"), "{error:?}");
         wallet
@@ -1259,10 +1248,10 @@ async fn a_contracts_mistakes_are_refused() {
             .await;
     }
     assert!(wallet.pending().await.is_empty());
-    let _: Value = contract.ok("contract_cancel", json!([unbacked.id])).await;
-    let error = contract
+    let _: Value = dapp.ok("dapp_cancel", json!([unbacked.id])).await;
+    let error = dapp
         .refused(
-            "contract_prove",
+            "dapp_prove",
             json!([unbacked.id, [vnpt_witness(&unbacked)]]),
         )
         .await;
@@ -1319,7 +1308,7 @@ async fn accounts_are_apart() {
     let error = wallet.refused("defi_createAccount", json!(["early"])).await;
     assert!(format!("{error:?}").contains("nothing yet"), "{error:?}");
     for (method, params) in [
-        ("defi_receive", json!([1])),
+        ("defi_receivingAddress", json!([1])),
         ("defi_balance", json!([1])),
         ("defi_history", json!([0, 1])),
         ("defi_consolidate", json!([null, 1])),
@@ -1329,12 +1318,12 @@ async fn accounts_are_apart() {
         assert!(format!("{error:?}").contains("no account 1"), "{error:?}");
     }
 
-    let first: api::Receive = wallet.ok("defi_receive", json!([])).await;
+    let first: api::Receive = wallet.ok("defi_receivingAddress", json!([])).await;
     payer.pay(&setup, &first.address, 5).await;
     wait_for(&wallet, vec![(0, npt(5))]).await;
     let created: api::CreatedAccount = wallet.ok("defi_createAccount", json!(["trading"])).await;
     assert_eq!(1, created.account);
-    let second: api::Receive = wallet.ok("defi_receive", json!([1])).await;
+    let second: api::Receive = wallet.ok("defi_receivingAddress", json!([1])).await;
     assert_ne!(first.address, second.address);
     payer.pay(&setup, &second.address, 7).await;
     wait_for(&wallet, vec![(0, npt(5)), (1, npt(7))]).await;
@@ -1384,14 +1373,14 @@ fn paying(address: &str, amount: u32) -> api::TransactRequest {
     }
 }
 
-/// A contract reaches only the account it is connected to, and only through its
+/// A dapp reaches only the account it is connected to, and only through its
 /// own methods, and nothing of its is proven unless the user approves exactly
 /// that transaction, with the password, or always allows that connection. What
 /// the user is shown counts as returning only what the account will find, and as
-/// NPT only what it can spend. Connections outlive a restart, and a contract that
+/// NPT only what it can spend. Connections outlive a restart, and a dapp that
 /// was disconnected is refused.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_contract_spends_only_what_the_user_allows() {
+async fn a_dapp_spends_only_what_the_user_allows() {
     let setup = Setup::new().await;
     let driver = Driver::new(Accounts::single(setup.scanner()), 10);
     let mut payer = InProcess::new(&setup, driver, setup.data_dir.join("payer")).await;
@@ -1423,17 +1412,17 @@ async fn a_contract_spends_only_what_the_user_allows() {
             .await;
         }
     };
-    let first: api::Receive = wallet.ok("defi_receive", json!([])).await;
+    let first: api::Receive = wallet.ok("defi_receivingAddress", json!([])).await;
     payer.pay(&setup, &first.address, 10).await;
     wait_for(0, npt(10)).await;
     let _: api::CreatedAccount = wallet.ok("defi_createAccount", json!(["trading"])).await;
-    let second: api::Receive = wallet.ok("defi_receive", json!([1])).await;
+    let second: api::Receive = wallet.ok("defi_receivingAddress", json!([1])).await;
     payer.pay(&setup, &second.address, 5).await;
     wait_for(1, npt(5)).await;
 
     // Who may connect as what, and what a token opens.
     for (name, account) in [
-        (CONTRACT, 2),
+        (DAPP, 2),
         ("", 0),
         ("Vaults", 0),
         ("../vaults", 0),
@@ -1442,10 +1431,10 @@ async fn a_contract_spends_only_what_the_user_allows() {
         let error = wallet.refused("defi_connect", json!([name, account])).await;
         assert_eq!(-32000, error.code(), "{name}: {error:?}");
     }
-    let in_first = wallet.connect(CONTRACT, 0).await;
-    let in_second = wallet.connect(CONTRACT, 1).await;
+    let in_first = wallet.connect(DAPP, 0).await;
+    let in_second = wallet.connect(DAPP, 1).await;
     let another = wallet.connect("another", 0).await;
-    wallet.refused("defi_connect", json!([CONTRACT, 0])).await;
+    wallet.refused("defi_connect", json!([DAPP, 0])).await;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1468,38 +1457,41 @@ async fn a_contract_spends_only_what_the_user_allows() {
         let error = in_first.refused(method, json!([])).await;
         assert_eq!(-32601, error.code(), "{method}: {error:?}");
     }
-    for method in ["contract_utxos", "contract_transact", "contract_address"] {
+    for method in ["dapp_utxos", "dapp_transact", "dapp_receivingAddress"] {
         let error = wallet.refused(method, json!([])).await;
         assert_eq!(-32601, error.code(), "{method}: {error:?}");
     }
     let stranger = HttpClient::with_bearer_token(format!("http://{}", wallet.address), "guess");
-    assert!(stranger.call("contract_address", json!([])).await.is_err());
+    assert!(stranger
+        .call("dapp_receivingAddress", json!([]))
+        .await
+        .is_err());
 
-    // One type script belongs to one contract in each account.
+    // One type script belongs to one dapp in each account.
     let vnpt_hash = Vault::vnpt().hash();
     let registered: api::Registered = in_first
-        .ok("contract_register", json!([CONTRACT, [vnpt_hash]]))
+        .ok("dapp_register", json!([DAPP, [vnpt_hash]]))
         .await;
     assert_eq!((0, NETWORK), (registered.account, registered.network));
     let registered: api::Registered = in_second
-        .ok("contract_register", json!([CONTRACT, [vnpt_hash]]))
+        .ok("dapp_register", json!([DAPP, [vnpt_hash]]))
         .await;
     assert_eq!(1, registered.account);
     let taken = json!(["another", [vnpt_hash]]);
-    another.refused("contract_register", taken).await;
-    let address: api::Receive = in_first.ok("contract_address", json!([])).await;
+    another.refused("dapp_register", taken).await;
+    let address: api::Receive = in_first.ok("dapp_receivingAddress", json!([])).await;
     assert_ne!(first.address, address.address, "an address is used once");
-    let address: api::Receive = in_second.ok("contract_address", json!([])).await;
-    let expected: api::Receive = wallet.ok("defi_receive", json!([1])).await;
+    let address: api::Receive = in_second.ok("dapp_receivingAddress", json!([])).await;
+    let expected: api::Receive = wallet.ok("defi_receivingAddress", json!([1])).await;
     assert_eq!(expected, address);
 
     // Account 0 holds 10, but account 1 does not.
     let too_much = json!(paying(&elsewhere(), 6));
-    let error = in_second.refused("contract_transact", too_much).await;
+    let error = in_second.refused("dapp_transact", too_much).await;
     assert!(format!("{error:?}").contains("at most"), "{error:?}");
 
     // What returns to account 0, and what only looks as if it did.
-    let own: api::Receive = in_first.ok("contract_address", json!([])).await;
+    let own: api::Receive = in_first.ok("dapp_receivingAddress", json!([])).await;
     let key = LockScriptHashAddress::from_bech32m(&own.address, NETWORK).unwrap();
     let tomorrow = Timestamp::now() + Timestamp::days(1);
     let locked = Utxo::new_native_currency(Digest::default(), npt(3)).with_time_lock(tomorrow);
@@ -1522,7 +1514,7 @@ async fn a_contract_spends_only_what_the_user_allows() {
     };
     let id = in_first.ask_for(&lookalikes).await;
     let [pending] = wallet.pending().await.try_into().unwrap();
-    assert_eq!((id, CONTRACT), (pending.id, pending.contract.as_str()));
+    assert_eq!((id, DAPP), (pending.id, pending.dapp.as_str()));
     assert_eq!(0, pending.account);
     assert_eq!(Some("[2Jfree money"), pending.note.as_deref());
     let summary = pending.summary;
@@ -1539,19 +1531,19 @@ async fn a_contract_spends_only_what_the_user_allows() {
     let returns = |output: &&api::SummaryOutput| output.address.as_ref() == Some(&own.address);
     assert!(summary.outputs.iter().find(returns).unwrap().returns);
 
-    // The same contract in another account, and another contract in the same
+    // The same dapp in another account, and another dapp in the same
     // one, do not reach the transaction. The user rejects it.
     for other in [&in_second, &another] {
-        other.refused("contract_transaction", json!([id])).await;
-        other.refused("contract_cancel", json!([id])).await;
-        other.refused("contract_prove", json!([id, []])).await;
+        other.refused("dapp_transaction", json!([id])).await;
+        other.refused("dapp_cancel", json!([id])).await;
+        other.refused("dapp_prove", json!([id, []])).await;
     }
     assert_eq!(
         TransactionStatus::WaitingForApproval,
         in_first.status(id).await
     );
     let _: Value = wallet.ok("defi_cancel", json!([id])).await;
-    in_first.refused("contract_transaction", json!([id])).await;
+    in_first.refused("dapp_transaction", json!([id])).await;
     wait_for(0, npt(10)).await;
 
     // Whatever spends takes the password, and the hash of what was shown.
@@ -1559,7 +1551,7 @@ async fn a_contract_spends_only_what_the_user_allows() {
     let id = drafted.id;
     assert_eq!(TransactionStatus::Drafted, in_second.status(id).await);
     for other in [&in_first, &another] {
-        let error = other.refused("contract_prove", json!([id, []])).await;
+        let error = other.refused("dapp_prove", json!([id, []])).await;
         assert!(
             format!("{error:?}").contains("no such transaction"),
             "{error:?}"
@@ -1570,7 +1562,7 @@ async fn a_contract_spends_only_what_the_user_allows() {
     let hash = kernel.mast_hash();
     let early = json!([id, hash, "secret"]);
     wallet.refused("defi_approve", early).await;
-    let _: Value = in_second.ok("contract_prove", json!([id, []])).await;
+    let _: Value = in_second.ok("dapp_prove", json!([id, []])).await;
     let [pending] = wallet.pending().await.try_into().unwrap();
     assert_eq!((id, hash), (pending.id, pending.mast_hash));
     assert_eq!(kernel.timestamp + APPROVAL_LIMIT, pending.expires);
@@ -1580,7 +1572,7 @@ async fn a_contract_spends_only_what_the_user_allows() {
             ("defi_approve", json!([id, hash, typed])),
             ("defi_send", json!([payments, null, 0, typed])),
             ("defi_consolidate", json!([null, 0, typed])),
-            ("defi_alwaysAllow", json!([CONTRACT, 1, true, typed])),
+            ("defi_alwaysAllow", json!([DAPP, 1, true, typed])),
         ] {
             let error = wallet.refused(method, params).await;
             assert!(format!("{error:?}").contains("password"), "{error:?}");
@@ -1590,7 +1582,7 @@ async fn a_contract_spends_only_what_the_user_allows() {
     wallet.refused("defi_approve", another_hash).await;
 
     // Always allowing approves nothing that waits already.
-    let allow = json!([CONTRACT, 1, true, "secret"]);
+    let allow = json!([DAPP, 1, true, "secret"]);
     let _: Value = wallet.ok("defi_alwaysAllow", allow).await;
     assert_eq!(
         TransactionStatus::WaitingForApproval,
@@ -1607,7 +1599,7 @@ async fn a_contract_spends_only_what_the_user_allows() {
     let rest = npt(4).checked_sub(&sent.fee.0).unwrap();
     wait_for(1, rest).await;
 
-    // Now the contract needs no approval in account 1, and still needs it in
+    // Now the dapp needs no approval in account 1, and still needs it in
     // account 0.
     let id = in_second.ask_for(&paying(&elsewhere(), 1)).await;
     assert!(wallet.pending().await.is_empty());
@@ -1626,7 +1618,7 @@ async fn a_contract_spends_only_what_the_user_allows() {
         TransactionStatus::WaitingForApproval,
         in_first.status(id).await
     );
-    let off = json!([CONTRACT, 1, false]);
+    let off = json!([DAPP, 1, false]);
     let _: Value = wallet.ok("defi_alwaysAllow", off).await;
     let id = in_second.ask_for(&paying(&elsewhere(), 1)).await;
     assert_eq!(
@@ -1634,12 +1626,12 @@ async fn a_contract_spends_only_what_the_user_allows() {
         in_second.status(id).await
     );
 
-    // A disconnected contract's token opens nothing, and its transaction is
-    // dropped. The other connection of the same contract stays.
-    let _: Value = wallet.ok("defi_disconnect", json!([CONTRACT, 0])).await;
+    // A disconnected dapp's token opens nothing, and its transaction is
+    // dropped. The other connection of the same dapp stays.
+    let _: Value = wallet.ok("defi_disconnect", json!([DAPP, 0])).await;
     assert!(in_first
         .client
-        .call("contract_address", json!([]))
+        .call("dapp_receivingAddress", json!([]))
         .await
         .is_err());
     assert!(!in_first.token_file.exists());
@@ -1650,7 +1642,7 @@ async fn a_contract_spends_only_what_the_user_allows() {
     // After a restart the connections are there, with their settings.
     let allow = json!(["another", 0, true, "secret"]);
     let _: Value = wallet.ok("defi_alwaysAllow", allow).await;
-    let connections: Vec<api::ConnectedContract> = wallet.ok("defi_connections", json!([])).await;
+    let connections: Vec<api::ConnectedDapp> = wallet.ok("defi_connections", json!([])).await;
     let shown: Vec<_> = connections
         .iter()
         .map(|connection| (connection.account, connection.always_allowed))
@@ -1660,17 +1652,20 @@ async fn a_contract_spends_only_what_the_user_allows() {
     let driver = load(&state_path, None, accounts(), 10).unwrap().unwrap();
     let restarted = open(driver).await;
     restarted.follow(&setup).await;
-    let reloaded: Vec<api::ConnectedContract> = restarted.ok("defi_connections", json!([])).await;
+    let reloaded: Vec<api::ConnectedDapp> = restarted.ok("defi_connections", json!([])).await;
     assert_eq!(connections, reloaded);
     let token = cookie_hex(&std::fs::read(&in_second.token_file).unwrap());
     let url = format!("http://{}", restarted.address);
     let client = HttpClient::with_bearer_token(url, &token);
-    client.call("contract_address", json!([])).await.unwrap();
-    let dropped = client.call("contract_transaction", json!([id])).await;
+    client
+        .call("dapp_receivingAddress", json!([]))
+        .await
+        .unwrap();
+    let dropped = client.call("dapp_transaction", json!([id])).await;
     assert!(dropped.is_err());
 }
 
-/// A contract's transaction that is not approved in time is dropped, whether or
+/// A dapp's transaction that is not approved in time is dropped, whether or
 /// not its witnesses were given, and its inputs are available again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_transaction_not_approved_in_time_is_dropped() {
@@ -1680,11 +1675,11 @@ async fn a_transaction_not_approved_in_time_is_dropped() {
     let limit = Timestamp::seconds(3);
     let wallet = InProcess::with_key(&setup, driver, state_path, None, None, limit).await;
     wallet.follow(&setup).await;
-    let contract = wallet.connect(CONTRACT, 0).await;
+    let dapp = wallet.connect(DAPP, 0).await;
     let balance = wallet.balance().await;
 
-    let drafted = contract.transact(&paying(&elsewhere(), 1)).await;
-    let asked_for = contract.ask_for(&paying(&elsewhere(), 1)).await;
+    let drafted = dapp.transact(&paying(&elsewhere(), 1)).await;
+    let asked_for = dapp.ask_for(&paying(&elsewhere(), 1)).await;
     let [pending] = wallet.pending().await.try_into().unwrap();
     assert_ne!(balance, wallet.balance().await);
     eventually("both are dropped", || async {
@@ -1693,9 +1688,7 @@ async fn a_transaction_not_approved_in_time_is_dropped() {
     .await;
     assert!(Timestamp::now() >= pending.expires);
     assert_eq!(balance, wallet.balance().await);
-    contract
-        .refused("contract_prove", json!([drafted.id, []]))
-        .await;
+    dapp.refused("dapp_prove", json!([drafted.id, []])).await;
     wallet
         .refused("defi_approve", json!([asked_for, pending.mast_hash]))
         .await;
@@ -1718,7 +1711,7 @@ async fn the_vault_service_deposits_sends_and_withdraws() {
     let settings = service::Settings {
         wallet_url: format!("http://{}", wallet.address),
         wallet_directory: setup.data_dir.clone(),
-        server: api::ContractServer {
+        server: api::DappServer {
             port: address.port(),
             token: "service-token".to_owned(),
         },

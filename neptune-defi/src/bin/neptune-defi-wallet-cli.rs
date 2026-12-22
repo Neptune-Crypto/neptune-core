@@ -105,30 +105,30 @@ enum Command {
     /// Scan the chain again.
     Rescan,
 
-    /// Let a contract use the account given with --account, and show the file
+    /// Let a dapp use the account given with --account, and show the file
     /// with the token it needs. Its transactions wait for approval.
-    Connect { contract: String },
+    Connect { dapp: String },
 
-    /// End a contract's connection to the account given with --account.
-    Disconnect { contract: String },
+    /// End a dapp's connection to the account given with --account.
+    Disconnect { dapp: String },
 
-    /// Let a contract spend all the NPT of the account given with --account
+    /// Let a dapp spend all the NPT of the account given with --account
     /// without approval.
     AlwaysAllow {
-        contract: String,
+        dapp: String,
 
         /// Ask for approval again.
         #[clap(long)]
         off: bool,
     },
 
-    /// Show the contracts connected.
+    /// Show the dapps connected.
     Connections,
 
-    /// Show the contracts' transactions that wait for approval.
+    /// Show the dapps' transactions that wait for approval.
     Pending,
 
-    /// Show a contract's transaction, and approve it. `cancel` rejects it.
+    /// Show a dapp's transaction, and approve it. `cancel` rejects it.
     Approve {
         #[clap(value_parser = parse_id)]
         id: Digest,
@@ -241,7 +241,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             println!("unconfirmed: {}", npt(balance.unconfirmed));
             if !balance.other_coins.is_empty() {
                 println!("with others: {}", npt(balance.with_other_coins));
-                println!("Other coins, which only their contract can spend:");
+                println!("Other coins, which only their dapp can spend:");
             }
             for coins in balance.other_coins {
                 if let Some(description) = coins.description {
@@ -256,7 +256,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         }
         Command::Receive => {
             let receive: api::Receive = client
-                .call("defi_receive", api::AccountRequest { account })
+                .call("defi_receivingAddress", api::AccountRequest { account })
                 .await?;
             println!("{}", receive.address);
         }
@@ -296,20 +296,20 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             let _: serde_json::Value = client.call("defi_rescan", json!([])).await?;
             println!("scanning the chain again; `status` shows how far the wallet is");
         }
-        Command::Connect { contract } => {
-            let request = api::ConnectionRequest { contract, account };
+        Command::Connect { dapp } => {
+            let request = api::ConnectionRequest { dapp, account };
             let connected: api::Connected = client.call("defi_connect", request).await?;
             println!("{}", connected.token_file.display());
         }
-        Command::Disconnect { contract } => {
-            let request = api::ConnectionRequest { contract, account };
+        Command::Disconnect { dapp } => {
+            let request = api::ConnectionRequest { dapp, account };
             let _: serde_json::Value = client.call("defi_disconnect", request).await?;
             println!("disconnected");
         }
-        Command::AlwaysAllow { contract, off } => {
+        Command::AlwaysAllow { dapp, off } => {
             let password = if off { None } else { client.password().await? };
             let request = api::AlwaysAllowRequest {
-                contract,
+                dapp,
                 account,
                 allow: !off,
                 password,
@@ -325,7 +325,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             );
         }
         Command::Connections => {
-            let connections: Vec<api::ConnectedContract> =
+            let connections: Vec<api::ConnectedDapp> =
                 client.call("defi_connections", json!([])).await?;
             for connection in connections {
                 let note = if connection.always_allowed {
@@ -335,7 +335,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
                 };
                 println!(
                     "{} in account {}{note}",
-                    connection.contract, connection.account
+                    connection.dapp, connection.account
                 );
             }
         }
@@ -398,12 +398,12 @@ fn others(coins: &[api::OtherCoins]) -> String {
         .collect()
 }
 
-/// What a contract's transaction does. Only the last line and the descriptions of
-/// coins are the contract's words.
+/// What a dapp's transaction does. Only the last line and the descriptions of
+/// coins are the dapp's words.
 fn print_pending(pending: &api::Pending) {
     let summary = &pending.summary;
     println!("{}", pending.id.to_hex());
-    println!("  by:       {}", pending.contract);
+    println!("  by:       {}", pending.dapp);
     println!("  account:  {}", pending.account);
     println!("  expires:  {}", date(Some(pending.expires)));
     println!("  costs:    {}", npt(summary.net_npt));
@@ -445,7 +445,7 @@ fn print_pending(pending: &api::Pending) {
         );
     }
     if let Some(note) = &pending.note {
-        println!("  the contract says: {note}");
+        println!("  the dapp says: {note}");
     }
 }
 
@@ -473,7 +473,7 @@ fn print_history(history: api::History) {
     println!("Transactions:");
     for transaction in history.transactions {
         let status = match transaction.status {
-            TransactionStatus::Drafted => "waiting for its contract".to_owned(),
+            TransactionStatus::Drafted => "waiting for its dapp".to_owned(),
             TransactionStatus::WaitingForApproval => "waiting for approval".to_owned(),
             TransactionStatus::Queued => "queued".to_owned(),
             TransactionStatus::Proving => "proving".to_owned(),
@@ -495,8 +495,8 @@ fn print_history(history: api::History) {
         println!("    built:  {}", transaction.timestamp.standard_format());
         println!("    status: {status}");
         println!("    fee:    {}", npt(transaction.fee));
-        match transaction.contract {
-            Some(contract) => println!("    by:     {contract}"),
+        match transaction.dapp {
+            Some(dapp) => println!("    by:     {dapp}"),
             None if transaction.payments.is_empty() => println!("    consolidation"),
             None => {}
         }

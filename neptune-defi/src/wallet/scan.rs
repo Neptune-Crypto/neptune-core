@@ -376,7 +376,7 @@ impl Scanner {
         // A UTXO with an invalid coin of a type script that `neptune-core`
         // knows can never be spent, so it is not the wallet's, as in
         // `neptune-core`'s wallet. Whether a coin of another type script is
-        // valid, only its contract can tell, so a UTXO that carries one is
+        // valid, only its dapp can tell, so a UTXO that carries one is
         // kept. Every leaf whose addition record is that of a UTXO found is
         // one.
         let incoming: HashMap<AdditionRecord, IncomingUtxo> = announced

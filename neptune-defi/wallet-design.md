@@ -47,10 +47,11 @@ too, and then only one of the two is confirmed. `neptune-core`'s wallet refuses
 a UTXO with a type script it does not know, so a vNPT UTXO under a shared key
 belongs to this wallet alone.
 
-The wallet itself knows NPT and nothing of any smart contract. Every contract
-plugs into it over the same JSON-RPC interface (§4): `neptune-sofun`, which
-holds the vaults that issue vNPT as well as SOFuN's orders, and the token
-contracts of third parties.
+The wallet itself knows NPT and nothing of any smart contract. The programs
+that do are *dapps* (§1.1), and every dapp that uses the wallet's coins connects
+to it over the same JSON-RPC interface (§4): `neptune-sofun`, which holds the
+vaults that issue vNPT as well as SOFuN's orders, and the token dapps of third
+parties.
 
 ### 1.1 Terms
 
@@ -58,6 +59,14 @@ contracts of third parties.
   transactions and proposals, and serves *plugins*: separate processes that
   connect to it over a TCP socket on 127.0.0.1, authenticate with a cookie
   that only the user can read, and open with a *handshake*, their first message.
+- **A dapp** is a program that implements a protocol on top of Neptune Cash, of
+  which `neptune-core` knows nothing. It may connect to `neptune-defi`, to
+  `neptune-defi-wallet`, or to both. If it connects to `neptune-defi`, it is a
+  plugin. If the user gave it a token for an account of the wallet (§4.2), it is
+  a *connected dapp*. `neptune-sofun` is both, and this wallet is a plugin but not
+  a dapp. In this document a dapp is a connected dapp unless it says otherwise.
+- **A smart contract** is the lock scripts and type scripts that a dapp works
+  with, never the program.
 - **The driver** is the part of `neptune-defi`'s library that a plugin runs to
   follow the chain. It fetches every block that `neptune-core` reports, hands
   it to the plugin, and rolls the plugin back on a reorganization.
@@ -121,7 +130,7 @@ as a sequence of base-field elements, and `flag_t` for the flag of key type
   elliptic-curve hybrid and viewing keys.
 
 These are `WalletEntropy`'s formulas. The key types that `neptune-core` does not
-know take flags of their own. Those of contracts are in §4.5. The seed manager
+know take flags of their own. Those of dapps are in §4.5. The seed manager
 lives in `neptune-defi`; `WalletEntropy` is not changed. The scanning and
 spending code of §3 and §5, which takes keys and not entropy, runs on either.
 
@@ -215,12 +224,12 @@ Three kinds of secret are derived for account `a`.
 **A hash-lock secret belongs to one hash function and one purpose.** A path is
 the sequence of its indices, and `enc` is injective because the length comes
 first, so distinct pairs `(h, P)` give distinct paths, and BIP-32 gives distinct
-paths independent keys. A contract names its purpose and its hash function, and
+paths independent keys. A dapp names its purpose and its hash function, and
 the hardware wallet derives secrets for that pair and no other: SOFuN's purpose
 is `"sofun"`, and a token whose scripts hash with BLAKE3 names its own purpose
-and BLAKE3's code. Two contracts, or one contract under two hash functions,
+and BLAKE3's code. Two dapps, or one dapp under two hash functions,
 never share a secret, and none needs a registry beyond the codes below, since
-a purpose is a string a contract picks. The codes are those of the hash
+a purpose is a string a dapp picks. The codes are those of the hash
 functions a hardware wallet computes, and are assigned here:
 
 | code `h` | hash function |
@@ -229,7 +238,7 @@ functions a hardware wallet computes, and are assigned here:
 | 1 | SHA-256 |
 | 2 | BLAKE3 |
 
-A contract whose script asks for a preimage, such as the SOFuN order's cancel
+A dapp whose script asks for a preimage, such as the SOFuN order's cancel
 path and reward (`sofun-design.md`), takes its secret from here, since a
 preimage the seed manager derived would be one the wallet holds. SHA3-256 costs
 about 101,000 cycles in Triton VM, a tenth of an ML-DSA-44 verification. SOFuN
@@ -422,7 +431,7 @@ except those notified off-chain (§3.1). What is kept only in the state may be
 lost: labels, the records of transactions sent, and connections with their
 settings (§4.2).
 
-Accounts separate coins, so that a contract reaches only those of the account it
+Accounts separate coins, so that a dapp reaches only those of the account it
 was connected to (§4). They are not needed for unlinkable addresses, since every
 account has as many as it needs.
 
@@ -498,16 +507,16 @@ so spending requires an archival node. One request restores at most 256
 membership proofs over the restricted RPC and at most 1,000 over the
 unrestricted one, so the wallet batches its requests by that limit.
 
-### 3.4 Coins of plugged-in contracts
+### 3.4 Coins of connected dapps
 
-A contract that plugs into the wallet (§4) registers its type scripts. The
+A connected dapp (§4) registers its type scripts. The
 wallet then tracks UTXOs under its own keys that carry their coins as it tracks
 NPT: it finds them, notices when they are spent, and spends them. What the
-coins mean is the contract's. A UTXO that carries a coin of no registered type
-script is kept and reported, not spent, so that registering its contract later
+coins mean is the dapp's. A UTXO that carries a coin of no registered type
+script is kept and reported, not spent, so that registering its dapp later
 makes it spendable without a rescan. The wallet reports such a coin by its type
-script hash and its state. It spends a UTXO with a contract's coin only when the
-contract asks for it, so it counts the NPT in such a UTXO apart from the NPT that
+script hash and its state. It spends a UTXO with a dapp's coin only when the
+dapp asks for it, so it counts the NPT in such a UTXO apart from the NPT that
 a send can take.
 
 ### 3.5 State
@@ -561,7 +570,7 @@ since one driver follows the chain for all of them and rolls them back together.
 The file's name ends in a hash of account 0's entropy, under a flag that no key
 type has, so a phrase never reads another one's state, such as after `wallet.dat`
 was replaced, and the name cannot be linked to a UTXO. The file holds, per
-account, its label, UTXOs, transactions and indices, and the contracts connected
+account, its label, UTXOs, transactions and indices, and the dapps connected
 to it (§4.2) with the hashes of their tokens. It shows the balances and which
 transactions spend the UTXOs, and for
 an 18-word phrase it holds the receiver preimages that unlock guesser-fee
@@ -611,77 +620,77 @@ finding them reads every block anyway. Catching up therefore needs no
 proves slow, the index can choose which kernels to read in full, measured
 first.
 
-## 4. Contracts that plug into the wallet
+## 4. Dapps that connect to the wallet
 
-Every smart contract is a process of its own, as `neptune-sofun` is, that plugs
-into the defi wallet over its JSON-RPC interface (§6), and may also follow the
+Every dapp is a process of its own, as `neptune-sofun` is. It connects to the
+defi wallet over its JSON-RPC interface (§6), and may also follow the
 chain as a plugin of `neptune-defi`. `neptune-sofun` is the first: it holds
-vaults (§4.7) and SOFuN's orders. The token contracts of third parties plug in
-the same way. The wallet holds their coins and keys and proves and submits their
-transactions; the contract knows what its coins mean, and what its transactions
+vaults (§4.7) and SOFuN's orders. The token dapps of third parties connect
+in the same way. The wallet holds their coins and keys and proves and submits their
+transactions; the dapp knows what its coins mean, and what its transactions
 must contain. Placing a SOFuN order, for instance, deposits NPT for the vNPT the
-order offers, and the order's secrets are the contract's own (§4.5). Without a
+order offers, and the order's secrets are the dapp's own (§4.5). Without a
 defi wallet there are no SOFuN trades.
 
 ### 4.1 Two kinds of caller
 
 The *user's client*, such as a graphical wallet, sends the wallet's cookie and
-calls the methods of the namespace `defi`. A *contract* sends a token of its own
-and calls the methods of the namespace `contract`. Neither credential opens the
+calls the methods of the namespace `defi`. A *dapp* sends a token of its own
+and calls the methods of the namespace `dapp`. Neither credential opens the
 other namespace. §6 lists the methods.
 
 ### 4.2 Connections
 
-A *connection* is a triple of a contract's name, an account, and a random 32-byte
+A *connection* is a triple of a dapp's name, an account, and a random 32-byte
 token. A token names one connection, so every request that carries it concerns
-that contract in that account, and no other.
+that dapp in that account, and no other.
 
 Only the user's client makes a connection, with `defi_connect`. The wallet writes
-the token to the file `contracts/<account>-<name>` in its directory, readable only
-by the user, and returns the path. A contract reads that file; if there is none,
-it tells the user the command that connects it. A contract therefore never asks to
+the token to the file `dapps/<account>-<name>` in its directory, readable only
+by the user, and returns the path. A dapp reads that file; if there is none,
+it tells the user the command that connects it. A dapp therefore never asks to
 be connected, and nothing but the user's client can open one. `defi_disconnect`
 ends a connection, deletes the file, and drops the connection's transactions that
 were not submitted. Connections outlive a restart.
 
-The name is the one the contract's documentation gives, of lowercase letters,
-digits and hyphens. Keys are derived from it (§4.5), so a contract connected under
-another name would not find its own orders after a restore. `contract_register`
-therefore states the contract's name, and the wallet refuses it under a
+The name is the one the dapp's documentation gives, of lowercase letters,
+digits and hyphens. Keys are derived from it (§4.5), so a dapp connected under
+another name would not find its own orders after a restore. `dapp_register`
+therefore states the dapp's name, and the wallet refuses it under a
 connection of another name. Connections are not derived from the phrase; after a
-restore the user connects the contracts again, and the keys are the same.
+restore the user connects the dapps again, and the keys are the same.
 
-With `contract_register` a contract also names its type scripts. Within an account
-a type script belongs to the one contract that registered it first, until that one
+With `dapp_register` a dapp also names its type scripts. Within an account
+a type script belongs to the one dapp that registered it first, until that one
 is disconnected.
 
-### 4.3 A contract's transaction
+### 4.3 A dapp's transaction
 
-Every transaction with a contract's coins is asked for by that contract, sends
-included, so the wallet never asks a contract for a witness. A contract's
+Every transaction with a dapp's coins is asked for by that dapp, sends
+included, so the wallet never asks a dapp for a witness. A dapp's
 transaction goes through four steps.
 
-1. **Draft.** The contract names inputs and outputs in `contract_transact`. The
+1. **Draft.** The dapp names inputs and outputs in `dapp_transact`. The
    wallet adds NPT inputs from the connection's account, NPT change and the fee,
    reserves the inputs, and returns the kernel and the salted UTXOs.
-2. **Witnesses.** The contract computes the witnesses of its type scripts from
-   these and hands them in with `contract_prove`. The wallet validates the
+2. **Witnesses.** The dapp computes the witnesses of its type scripts from
+   these and hands them in with `dapp_prove`. The wallet validates the
    transaction.
 3. **Approval.** The user's client shows the transaction, and the user approves or
    rejects it, unless the user always allows this connection (§4.4).
 4. **Proof.** The wallet proves and submits it, as it does a send.
 
-A contract's transaction that is not approved within 30 minutes of its draft is
-dropped, and its inputs are available again. So a contract that stops halfway
+A dapp's transaction that is not approved within 30 minutes of its draft is
+dropped, and its inputs are available again. So a dapp that stops halfway
 holds no coins for long. The limit also leaves at least 85 of the 115 minutes
 after which a node no longer admits the transaction (§5.1) for proving it.
 
-The wallet refuses a contract's transaction that has a coin of a type script that
-the contract did not register in this account, since it could not tell whether the
-coin is lost. It does not check that the contract's own coins are kept; the
+The wallet refuses a dapp's transaction that has a coin of a type script that
+the dapp did not register in this account, since it could not tell whether the
+coin is lost. It does not check that the dapp's own coins are kept; the
 approval shows those that leave.
 
-A contract needs no server, and its coins cannot be spent while it is not running.
+A dapp needs no server, and its coins cannot be spent while it is not running.
 It may run a JSON-RPC server on 127.0.0.1, and register its port and a bearer
 token for it. The wallet then asks it to describe its coins, as in "12.5 vNPT".
 Without a server, or if the server does not answer within two seconds, the wallet
@@ -689,16 +698,16 @@ shows the coins' states.
 
 ### 4.4 Approval
 
-**No transaction of a contract is proven unless the user approved it, or always
+**No transaction of a dapp is proven unless the user approved it, or always
 allows the connection it came from.**
 A transaction that the user's client asks for itself, with `defi_send` or
 `defi_consolidate`, needs no second approval, but takes the password as an
 approval does.
 
 The wallet computes what the user is shown from the transaction, not from what the
-contract says about it:
+dapp says about it:
 
-- the contract and the account;
+- the dapp and the account;
 - the fee;
 - the *net NPT*, the NPT of the account's inputs less that of the outputs that
   return to the account, so that it includes the fee; it is negative if the
@@ -716,7 +725,7 @@ from the transaction's announcements, as it will once the transaction is
 confirmed. An output that is locked under a key of the account, but of which no
 announcement notifies it, does not return.
 
-Two further texts come from the contract, and are shown as its claims: the
+Two further texts come from the dapp, and are shown as its claims: the
 descriptions of its coins, and a note in which it says what the transaction is
 for. The wallet removes control characters and those that reorder text from
 both, and cuts them to 200 characters, so that neither passes for the wallet's own
@@ -724,7 +733,7 @@ output.
 
 **An approval names the kernel's MAST hash,** besides the transaction's id. The id
 commits to the inputs and the announcements but not to the outputs, so without the
-hash a contract could cancel a transaction that the user is reading and draft
+hash a dapp could cancel a transaction that the user is reading and draft
 another one with the same id. The MAST hash commits to the whole kernel, and the
 kernel to every output. The wallet refuses an approval whose hash is not that of
 the waiting transaction.
@@ -735,26 +744,26 @@ The wallet checks it by decrypting the key file, and keeps no copy. If the key
 file is not encrypted, or the phrase is neptune-core's 18-word phrase, there is no
 password to ask for. Rejecting takes none.
 
-**Always allowing** is a setting of a connection, and so of one contract in one
+**Always allowing** is a setting of a connection, and so of one dapp in one
 account. It is off when the connection is made. Only the user's client can change
-it, with `defi_alwaysAllow`, and no method of the namespace `contract` reads or
+it, with `defi_alwaysAllow`, and no method of the namespace `dapp` reads or
 changes it. Turning it on takes the password, as an approval does, and turning it
 off does not. While it is on, a transaction of the connection is proven as soon as
 its witnesses are valid, and the history shows it as any other. It has no limit on
-the amount: the contract can spend all the NPT of its account. Turning it on
+the amount: the dapp can spend all the NPT of its account. Turning it on
 approves none of the transactions that already wait. It is kept in the state, so
 it outlives a restart, and is off after a restore.
 
 ### 4.5 Secrets
 
-A contract gets no key that the wallet's UTXOs are locked under, no entropy and no
+A dapp gets no key that the wallet's UTXOs are locked under, no entropy and no
 phrase. It gets secrets of its own, from the entropy `e` of the connection's
 account and the connection's name `P`. `enc(P)` is the encoding of §2.2, the length
 of `P` followed by its bytes in groups of three, as base-field elements.
 
-- The *contract key* at index `i` is the `Digest`
-  `H(e ‖ flag_contract ‖ enc(P) ‖ i)`, where `flag_contract` is one flag for all
-  contracts, which no key type has. A contract derives from it what is its own,
+- The *dapp key* at index `i` is the `Digest`
+  `H(e ‖ flag_dapp ‖ enc(P) ‖ i)`, where `flag_dapp` is one flag for all
+  dapps, which no key type has. A dapp derives from it what is its own,
   such as the randomness of an order and the receiver preimage of its reward.
 - The *hash-lock secret* at index `j` for a hash function with code `h` is 32
   bytes. For a 24-word phrase it is that of §2.2. For an 18-word phrase it is the
@@ -762,23 +771,23 @@ of `P` followed by its bytes in groups of three, as base-field elements.
   little-endian `u64`s.
 
 The encoding is injective and `H` is one-way and collision resistant, so a
-contract's secrets reveal nothing about those of another contract, of another
-account, or about the wallet's keys. The contract key authorizes nothing in the
-wallet. A hash-lock secret opens what the contract locked under it. A contract asks
+dapp's secrets reveal nothing about those of another dapp, of another
+account, or about the wallet's keys. The dapp key authorizes nothing in the
+wallet. A hash-lock secret opens what the dapp locked under it. A dapp asks
 for the image of the secret to make the lock, and for the secret itself only to
 open it; a hardware wallet reveals the secret then.
 
-For an 18-word phrase too, a hash-lock secret does not follow from the contract
-key, so a contract that leaks an order's key does not leak the power to cancel the
+For an 18-word phrase too, a hash-lock secret does not follow from the dapp
+key, so a dapp that leaks an order's key does not leak the power to cancel the
 order. `sofun-design.md` still derives it from the order key, and changes with
 step 14.
 
-The contract keeps count of its indices. After a restore it derives its secrets in
+The dapp keeps count of its indices. After a restore it derives its secrets in
 order and looks for them on the chain, up to a lookahead past the last one found.
 
 ### 4.6 What this protects against
 
-A contract that keeps to the interface can neither spend without the user's
+A dapp that keeps to the interface can neither spend without the user's
 approval, unless the user always allows it, nor see another account. It learns its own coins, its account's receiving
 address, and the inputs and outputs of its own transactions, which include the
 amounts of the NPT inputs that the wallet adds.
@@ -797,13 +806,13 @@ that runs as the same user of the operating system can, in two ways.
   it cannot read the answer, unless the browser keeps pages from reaching
   127.0.0.1.
 
-So a contract that the user does not trust runs as another user of the operating
+So a dapp that the user does not trust runs as another user of the operating
 system, or in a container, with access to its token file, to the wallet's port and,
 if it follows the chain, to `neptune-defi`. The second way is open even then, and to
 anything that can reach the port. `neptune-core`'s JSON-RPC stays as it is, so
 approval protects the coins of a 24-word phrase, which `neptune-core` cannot spend,
 and not those of an 18-word phrase from a program that calls `neptune-core`
-directly. Third-party contracts belong with a 24-word phrase, in an account that
+directly. Third-party dapps belong with a 24-word phrase, in an account that
 holds no more than they need.
 
 ### 4.7 Vaults, in `neptune-sofun`
@@ -813,7 +822,7 @@ Vaults are more general than SOFuN, but SOFuN is for now their only user, so
 `Vault(NativeCurrency, Bearer)` for vNPT among them, registers them with the
 wallet, and computes their witnesses with `Vault::type_script_and_witness`.
 Spending vNPT therefore needs `neptune-sofun` running (§4). Should another
-contract come to use vaults, they move to a contract of their own.
+dapp come to use vaults, they move to a dapp of their own.
 
 Every vault is announced on chain, with its UTXO and both randomnesses, so that
 anyone can spend it. `neptune-sofun` records every vault announcement of its
@@ -852,10 +861,10 @@ one of the two transactions can be confirmed.
 ### 5.1 Building
 
 The wallet builds a primitive witness with
-`PrimitiveWitness::generate_primitive_witness_with`. In a contract's transaction
-a placeholder stands for the witness of each of the contract's type scripts until
-the contract hands it in (§4). Lock scripts are the standard ones of each key
-type. Inputs are chosen among the tracked UTXOs, besides those a contract names,
+`PrimitiveWitness::generate_primitive_witness_with`. In a dapp's transaction
+a placeholder stands for the witness of each of the dapp's type scripts until
+the dapp hands it in (§4). Lock scripts are the standard ones of each key
+type. Inputs are chosen among the tracked UTXOs, besides those a dapp names,
 such as the vault of a withdrawal (§4.7). The wallet validates the primitive
 witness before proving it.
 
@@ -1033,7 +1042,7 @@ A transaction retires before the mempool's age limit of 10 hours.
 
 - Send NPT to any address.
 - Send the coins of a registered type script, such as vNPT, to any address.
-- Build, prove and submit a contract's transaction, such as a deposit into a
+- Build, prove and submit a dapp's transaction, such as a deposit into a
   vault or a withdrawal from one (§4.7).
 - Consolidate small UTXOs into one (§5.1).
 
@@ -1043,7 +1052,7 @@ The wallet daemon serves a JSON-RPC interface built like `neptune-core`'s, with
 `neptune-rpc`'s transport and its convention of namespaced methods, on a port of
 its configuration on 127.0.0.1. The user's client authenticates with a cookie in
 the wallet's directory that only the user can read, as plugins authenticate to
-`neptune-defi`, and a contract with its token (§4.2). Graphical wallets are its
+`neptune-defi`, and a dapp with its token (§4.2). Graphical wallets are its
 clients, as they are `neptune-core`'s today; `neptune-defi-wallet-cli` is one
 more.
 
@@ -1057,39 +1066,39 @@ method takes an account, 0 is the default. The user's client calls these:
 | `defi_createAccount` | a label | the account's number |
 | `defi_labelAccount` | an account and a label | |
 | `defi_balance` | an account | the NPT that is available, that is time-locked, that unconfirmed transactions hold, and that shares a UTXO with other coins; and the other coins by type script (§3.4) |
-| `defi_receive` | an account | an address to receive a payment |
+| `defi_receivingAddress` | an account | an address to receive a payment |
 | `defi_send` | an account; payments, each an address and an amount; optionally a fee; the password | the transaction's id, its fee and when it retires |
 | `defi_consolidate` | an account; optionally a fee; the password | as `defi_send` |
 | `defi_cancel` | an id | |
 | `defi_history` | an account; optionally a page, of 100 entries of each list | the UTXOs received, and the transactions, each with its state |
 | `defi_rescan` | | |
-| `defi_connect` | a contract's name and an account | the path of the token file |
-| `defi_disconnect` | a contract's name and an account | |
-| `defi_alwaysAllow` | a contract's name, an account, whether to allow, and to turn it on the password | |
+| `defi_connect` | a dapp's name and an account | the path of the token file |
+| `defi_disconnect` | a dapp's name and an account | |
+| `defi_alwaysAllow` | a dapp's name, an account, whether to allow, and to turn it on the password | |
 | `defi_connections` | | the connections, each with its type scripts and whether it is always allowed |
 | `defi_pending` | | the transactions that wait for approval, each as §4.4 describes, with its MAST hash |
 | `defi_approve` | an id, a MAST hash and the password | as `defi_send` |
 
-A contract calls these, for its connection's account:
+A dapp calls these, for its connection's account:
 
 | Method | Takes | Returns |
 |---|---|---|
-| `contract_register` | its name, its type scripts, and optionally the port and token of its server | the account and the network |
-| `contract_address` | | an address of the account |
-| `contract_utxos` | | the account's UTXOs that the contract can spend now, each with an id and its coins |
-| `contract_transact` | the ids of inputs; inputs that are not the account's, with what unlocks them; outputs; announcements; optionally a fee and a note | an id, the kernel, and the salted inputs and outputs |
-| `contract_prove` | the id, and the witnesses of its type scripts | |
-| `contract_transaction` | the id of one of its transactions | its state |
-| `contract_cancel` | the id of one of its transactions | |
-| `contract_key` | an index | the contract key (§4.5) |
-| `contract_hashLock` | a hash function's code and an index | the image of the hash-lock secret |
-| `contract_hashLockSecret` | a hash function's code and an index | the hash-lock secret |
+| `dapp_register` | its name, its type scripts, and optionally the port and token of its server | the account and the network |
+| `dapp_receivingAddress` | | the account's receiving address, as `defi_receivingAddress` gives it |
+| `dapp_utxos` | | the account's UTXOs that the dapp can spend now, each with an id and its coins |
+| `dapp_transact` | the ids of inputs; inputs that are not the account's, with what unlocks them; outputs; announcements; optionally a fee and a note | an id, the kernel, and the salted inputs and outputs |
+| `dapp_prove` | the id, and the witnesses of its type scripts | |
+| `dapp_transaction` | the id of one of its transactions | its state |
+| `dapp_cancel` | the id of one of its transactions | |
+| `dapp_key` | an index | the dapp key (§4.5) |
+| `dapp_hashLock` | a hash function's code and an index | the image of the hash-lock secret |
+| `dapp_hashLockSecret` | a hash function's code and an index | the hash-lock secret |
 
 An output goes to an address, goes back to the account, or is a UTXO that the
-contract gives in full. A contract's server answers one method, `describe`, which
+dapp gives in full. A dapp's server answers one method, `dapp_describe`, which
 takes a list of coins, grouped by type script, and returns a text for each group.
 
-The user rejects a contract's transaction with `defi_cancel`. The command-line
+The user rejects a dapp's transaction with `defi_cancel`. The command-line
 client shows a waiting transaction in full and asks for the password to approve
 it.
 
@@ -1100,14 +1109,14 @@ may be spent. The wallet proves one transaction at a time, because one proof can
 take 50 GiB, and the others wait in a queue. A transaction's id is the hash of
 its inputs' absolute index sets and its announcements, which updating, merging
 and chaining keep (§5.1). Its state is drafted, while it waits for its
-contract's witnesses, waiting for approval, queued, proving, submitted,
+dapp's witnesses, waiting for approval, queued, proving, submitted,
 confirmed, conflicted, retired, or failed with a reason. `defi_cancel` drops one
 that was not submitted, and is refused after that. A restart drops those not
 submitted, and forgets those that failed.
 
-`defi_receive` gives the receiving address at the first index at which no UTXO
-was found, the key type for payments from others. It gives the same address until
-a payment to it is confirmed, so two payers asked before then can be linked.
+`defi_receivingAddress` gives the receiving address at the first index at which no
+UTXO was found, the key type for payments from others. It gives the same address
+until a payment to it is confirmed, so two payers asked before then can be linked.
 
 `defi_rescan` forgets the blocks applied and scans the chain again from the
 birthday, as the wallet does by itself after a reorganization deeper than the
@@ -1117,7 +1126,7 @@ Importing UTXOs notified off-chain (§3.1) is left for later. Until then the
 balance for an 18-word phrase may be lower than `neptune-core`'s.
 
 Depositing into a vault and withdrawing from one are `neptune-sofun`'s
-operations (§4.7), not the wallet's; how a graphical wallet reaches a contract's
+operations (§4.7), not the wallet's; how a graphical wallet reaches a dapp's
 operations is open (§9). The daemon itself takes `--guesser-fraction`, the
 fraction of a composed block's reward that the user's composer gave the guesser,
 for recovering composer rewards (§3.1).
@@ -1245,12 +1254,12 @@ Each phase ends with its tests passing and is committed separately.
    nothing; after a reorganization too deep to follow, the wallet scans the
    chain again; the files of a phrase with a password open only with it; a
    second daemon on the same directory is refused.
-9. **Plugging in.** The methods of §4, without a contract's key type,
+9. **Plugging in.** The methods of §4, without a dapp's key type,
    which comes with step 14. Steps 10 and 11 change the methods' names and who
-   may call them. Tests, with a test contract on RegTest that uses
+   may call them. Tests, with a test dapp on RegTest that uses
    vNPT: a deposit, a send and a withdrawal from a vault are confirmed; the
-   contract works without a server, and the wallet shows its descriptions once it
-   has one; coins and type scripts that are not the contract's, malformed NPT,
+   dapp works without a server, and the wallet shows its descriptions once it
+   has one; coins and type scripts that are not the dapp's, malformed NPT,
    a spent or unknown input, and a transaction that the type script rejects are
    refused and reserve nothing.
 10. **Accounts.** Those of §2.6, one driver over all accounts, the state
@@ -1265,14 +1274,14 @@ Each phase ends with its tests passing and is committed separately.
 11. **Connections and approval.** The two namespaces, tokens, `defi_connect` and
    what follows from it, the summary of §4.4, approval and the time limit. Tests:
    each credential is refused in the other's namespace; a disconnected token is
-   refused and its waiting transactions are dropped; a contract sees and spends
-   nothing of another account or another contract; nothing is proven before
+   refused and its waiting transactions are dropped; a dapp sees and spends
+   nothing of another account or another dapp; nothing is proven before
    approval; an approval without the password or with a wrong one is refused,
    and so are a send, a consolidation and turning on always allowing; a connection that is always allowed
-   needs no approval, the same contract in another account does, and so does
-   the first one once the setting is off again; the contract's token cannot
+   needs no approval, the same dapp in another account does, and so does
+   the first one once the setting is off again; the dapp's token cannot
    change the setting; an approval with another MAST hash is refused, such as after the
-   contract drafted another transaction under the same id; the summary of a
+   dapp drafted another transaction under the same id; the summary of a
    deposit, a send, a withdrawal, and an output that only looks like change is
    right; a transaction not approved in time is dropped and its inputs are
    available again; connections outlive a restart.
@@ -1293,8 +1302,8 @@ Each phase ends with its tests passing and is committed separately.
 14. **SOFuN.** `neptune-sofun` asks the wallet for its address, and the SOFuN
     proposer plugs into the wallet (§4), which takes the proposer side of
     `sofun-design.md` (its progress phase 3), and the secrets of §4.5. Tests: the
-    secrets of distinct contracts, accounts, hash functions and indices are
-    distinct, and equal fixed vectors; a contract gets those of its own connection
+    secrets of distinct dapps, accounts, hash functions and indices are
+    distinct, and equal fixed vectors; a dapp gets those of its own connection
     only.
 15. **Coin type.** Freeze `C` at the coin type the SLIP-44 registry assigns.
 
@@ -1311,4 +1320,4 @@ Each phase ends with its tests passing and is committed separately.
 - Whether hardware wallets take the depth of a hash-lock secret's path, 9 for
   SOFuN and more for a longer purpose, and which hash functions they compute
   on request (§2.2).
-- How a graphical wallet reaches a contract's operations, such as a deposit.
+- How a graphical wallet reaches a dapp's operations, such as a deposit.

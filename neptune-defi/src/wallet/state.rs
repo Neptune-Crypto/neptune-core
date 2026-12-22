@@ -37,7 +37,7 @@ use tasm_lib::prelude::Tip5;
 use tasm_lib::triton_vm::prelude::BFieldCodec;
 use zeroize::Zeroizing;
 
-use super::api::ContractServer;
+use super::api::DappServer;
 use super::keys::CoinTypeNode;
 use super::keys::SeedManager;
 use super::keys::StateKey;
@@ -68,7 +68,7 @@ pub struct WalletUtxo {
 impl WalletUtxo {
     /// The UTXO's coins of type scripts that `neptune-core` does not know,
     /// such as tokens. The wallet spends a UTXO that carries one only in a
-    /// transaction that the coins' contract asks for, since only the contract
+    /// transaction that the coins' dapp asks for, since only the dapp
     /// can compute the witness that their type script takes.
     pub fn other_coins(&self) -> impl Iterator<Item = &Coin> + '_ {
         self.utxo
@@ -77,7 +77,7 @@ impl WalletUtxo {
             .filter(|coin| !is_known_type_script(coin.type_script_hash))
     }
 
-    /// What names the UTXO to a contract: the hash of its absolute index set.
+    /// What names the UTXO to a dapp: the hash of its absolute index set.
     pub fn id(&self) -> Digest {
         Tip5::hash(&self.absolute_index_set)
     }
@@ -103,7 +103,7 @@ pub struct Payment {
     pub address: String,
     pub amount: NativeCurrencyAmount,
 
-    /// What is paid besides NPT, in a contract's transaction.
+    /// What is paid besides NPT, in a dapp's transaction.
     #[serde(default)]
     pub other_coins: Vec<Coin>,
 }
@@ -132,9 +132,10 @@ pub struct SentTransaction {
     /// The payments asked for; none for a consolidation.
     pub payments: Vec<Payment>,
 
-    /// The name of the contract that asked for the transaction, if one did.
-    #[serde(default)]
-    pub contract: Option<String>,
+    /// The name of the dapp that asked for the transaction, if one did. State
+    /// files written before dapps were called that call the field `contract`.
+    #[serde(default, alias = "contract")]
+    pub dapp: Option<String>,
     pub fee: NativeCurrencyAmount,
     pub timestamp: Timestamp,
 
@@ -233,17 +234,17 @@ impl WalletState {
     }
 
     /// Record the transaction with kernel `kernel`, which the wallet built to
-    /// make `payments`, for `contract` if a contract asked for it, and so
+    /// make `payments`, for `dapp` if a dapp asked for it, and so
     /// reserve its inputs.
     pub fn record(
         &mut self,
         kernel: &TransactionKernel,
         payments: Vec<Payment>,
-        contract: Option<String>,
+        dapp: Option<String>,
     ) {
         self.transactions.push(SentTransaction {
             payments,
-            contract,
+            dapp,
             fee: kernel.fee,
             timestamp: kernel.timestamp,
             inputs: inputs_of(kernel),
@@ -328,27 +329,30 @@ pub struct Accounts {
     /// None for an 18-word phrase.
     open: Option<OpenAccount>,
 
-    /// The contracts that the user connected.
+    /// The dapps that the user connected.
     pub connections: Vec<Connection>,
 }
 
-/// A contract that the user connected to an account. No two have the same name
+/// A dapp that the user connected to an account. No two have the same name
 /// and account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Connection {
-    pub contract: String,
+    /// The dapp's name. State files written before dapps were called that call
+    /// the field `contract`.
+    #[serde(alias = "contract")]
+    pub dapp: String,
     pub account: u32,
 
-    /// The hash of the contract's token.
+    /// The hash of the dapp's token.
     pub token_hash: Digest,
 
-    /// The type scripts that the contract registered.
+    /// The type scripts that the dapp registered.
     pub type_scripts: Vec<Digest>,
 
-    /// Where the contract answers requests, if it does.
-    pub server: Option<ContractServer>,
+    /// Where the dapp answers requests, if it does.
+    pub server: Option<DappServer>,
 
-    /// Whether the contract's transactions need no approval.
+    /// Whether the dapp's transactions need no approval.
     pub always_allowed: bool,
 }
 
@@ -889,7 +893,7 @@ mod tests {
                 amount: NativeCurrencyAmount::coins(1_000_000),
                 other_coins: vec![],
             }],
-            contract: None,
+            dapp: None,
             fee: NativeCurrencyAmount::from_nau(1),
             timestamp: Timestamp::default(),
             inputs: vec![index_set(), index_set()],
@@ -1384,6 +1388,43 @@ mod tests {
         assert!(single.first().has_history());
         assert_eq!(None, single.create("second".to_owned()));
         assert_eq!(1, single.shown().count());
+    }
+
+    /// A state file that calls a dapp's name `contract`, as they did before
+    /// dapps were called that, loads with the names of its connections and of
+    /// its transactions' dapps.
+    #[test]
+    fn a_state_file_with_the_old_field_name_opens() {
+        let transaction = SentTransaction {
+            dapp: Some("sofun".to_owned()),
+            ..sent()
+        };
+        let mut accounts = single(state_with(vec![transaction.clone()]));
+        let connection = Connection {
+            dapp: "sofun".to_owned(),
+            account: 0,
+            token_hash: Digest::default(),
+            type_scripts: vec![],
+            server: None,
+            always_allowed: true,
+        };
+        accounts.connections.push(connection.clone());
+
+        let (_, directory) = saved_driver();
+        let path = directory.join("old-field-name");
+        save(&Driver::resume(accounts, vec![], 10), &path, None).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let (header, json) = bytes.split_at(2);
+        let json = std::str::from_utf8(json).unwrap();
+        assert_eq!(2, json.matches(r#""dapp":"#).count());
+        let old = json.replace(r#""dapp":"#, r#""contract":"#);
+        std::fs::write(&path, [header, old.as_bytes()].concat()).unwrap();
+
+        let loaded = load(&path, None, Accounts::single(scanner()), 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(vec![connection], loaded.state().connections);
+        assert_eq!([transaction], loaded.state().first().transactions());
     }
 
     /// A state file of version 1, which held one account, loads as account 0,

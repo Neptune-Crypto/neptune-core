@@ -98,7 +98,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let settings = service::Settings {
         wallet_url: format!("http://127.0.0.1:{}", args.wallet_port),
         wallet_directory: api::wallet_directory(&data_directory),
-        server: api::ContractServer {
+        server: api::DappServer {
             port: args.port,
             token: plugin::cookie_hex(&cookie),
         },

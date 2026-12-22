@@ -1,5 +1,5 @@
 //! Building the wallet's transactions, as primitive witnesses: sends and
-//! consolidations of NPT, and the transactions that contracts ask for.
+//! consolidations of NPT, and the transactions that dapps ask for.
 //!
 //! A transaction spends the account's unspent UTXOs that are released by its
 //! timestamp, at most [`MAX_NPT_INPUTS`] of them, which bounds the memory
@@ -486,7 +486,7 @@ pub async fn consolidate(
     Ok(witness)
 }
 
-/// A contract's transaction that lacks the witnesses of the contract's type
+/// A dapp's transaction that lacks the witnesses of the dapp's type
 /// scripts.
 #[derive(Debug, Clone)]
 pub struct Draft {
@@ -540,11 +540,11 @@ impl Draft {
     }
 }
 
-/// The UTXOs of `utxos` that a contract whose type scripts are `type_scripts`
+/// The UTXOs of `utxos` that a dapp whose type scripts are `type_scripts`
 /// can spend at `timestamp`: those not spent, not `reserved`, released by then,
 /// and that carry coins of `type_scripts` and of no other type script that
 /// `neptune-core` does not know.
-pub fn spendable_by_contract<'a>(
+pub fn spendable_by_dapp<'a>(
     utxos: &'a [WalletUtxo],
     reserved: &HashSet<AbsoluteIndexSet>,
     timestamp: Timestamp,
@@ -580,7 +580,7 @@ fn npt_in<'a>(
     for utxo in utxos {
         if !are_of(utxo, type_scripts) {
             return Err(BuildError::Unpayable(
-                "a UTXO carries a coin whose type script the contract did not register",
+                "a UTXO carries a coin whose type script the dapp did not register",
             ));
         }
         for coin in with_known_coins(utxo).coins() {
@@ -598,19 +598,19 @@ fn npt_in<'a>(
     Ok(total)
 }
 
-/// The transaction that the contract `contract`, whose type scripts are
+/// The transaction that the dapp `dapp`, whose type scripts are
 /// `type_scripts`, asks for, recorded in `state`.
 ///
 /// The wallet adds NPT inputs, the largest first, if those of the request do not
 /// cover its outputs and the fee, and pays the rest to the account's change
-/// key. It does not look at what the contract's own coins are worth: if their
+/// key. It does not look at what the dapp's own coins are worth: if their
 /// type script lets them, they can be lost. The summary returned shows which
 /// leave the account.
 pub async fn transact(
     state: &mut WalletState,
     signer: Option<Signer<'_>>,
     client: &impl RpcApi,
-    contract: String,
+    dapp: String,
     request: api::TransactRequest,
     type_scripts: &HashSet<Digest>,
     network: Network,
@@ -620,20 +620,17 @@ pub async fn transact(
     check_fee(fee)?;
 
     let reserved = state.reserved();
-    let by_contract = spendable_by_contract(state.utxos(), &reserved, timestamp, type_scripts);
+    let by_dapp = spendable_by_dapp(state.utxos(), &reserved, timestamp, type_scripts);
     let named = request
         .inputs
         .iter()
         .map(|id| {
-            by_contract
+            by_dapp
                 .iter()
                 .find(|utxo| utxo.id() == *id)
                 .copied()
                 .ok_or_else(|| {
-                    BuildError::Invalid(format!(
-                        "the contract can spend no UTXO {} now",
-                        id.to_hex()
-                    ))
+                    BuildError::Invalid(format!("the dapp can spend no UTXO {} now", id.to_hex()))
                 })
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -753,7 +750,7 @@ pub async fn transact(
     .await?;
     let foreign: Vec<_> = foreign.iter().map(|(utxo, _)| utxo).collect();
     let summary = summary(state.scanner(), &draft.witness, &own, &foreign, addresses);
-    state.record(&draft.witness.kernel, payments, Some(contract));
+    state.record(&draft.witness.kernel, payments, Some(dapp));
     Ok((draft, summary))
 }
 
@@ -788,7 +785,7 @@ fn summary(
     };
 
     // Coins that the wallet cannot spend by itself at once do not count as NPT
-    // it has, be they time-locked or in a UTXO with a contract's coins.
+    // it has, be they time-locked or in a UTXO with a dapp's coins.
     let spendable = |utxo: &Utxo| {
         if others(utxo).is_empty() && utxo.can_spend_at(witness.kernel.timestamp) {
             utxo.get_native_currency_amount()
@@ -839,7 +836,7 @@ fn summary(
     }
 }
 
-/// The UTXO that a contract gives as an input, and what unlocks it.
+/// The UTXO that a dapp gives as an input, and what unlocks it.
 fn foreign_input(
     input: api::ForeignInput,
 ) -> Result<(WalletUtxo, LockScriptAndWitness), BuildError> {
@@ -946,7 +943,7 @@ fn change(key: &ChangeKey, coins: Vec<Coin>) -> (TxOutput, Option<Announcement>)
 }
 
 /// How each input is unlocked: by a lock script and witness that do not depend
-/// on the transaction, its key's own or those the contract gave, or, for an ML-DSA variant, by a signature of the signing key at its index.
+/// on the transaction, its key's own or those the dapp gave, or, for an ML-DSA variant, by a signature of the signing key at its index.
 enum Unlock {
     Fixed(LockScriptAndWitness),
     Signed { variant: MlDsaKey, index: u32 },

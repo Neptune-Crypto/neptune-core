@@ -5,7 +5,7 @@
 //! JSON-RPC request to `/`, its parameters are an array or an object, and an
 //! amount is a string that counts nau. Every request carries a bearer token. With
 //! the wallet's cookie, in hex, the user's client calls the methods `defi_*`. With
-//! the token of its connection, in hex, a contract calls the methods `contract_*`,
+//! the token of its connection, in hex, a dapp calls the methods `dapp_*`,
 //! which concern the connection's account. Where a method takes an account,
 //! account 0 is the default.
 
@@ -47,13 +47,11 @@ pub fn cookie_path(data_directory: &DataDirectory) -> PathBuf {
     wallet_directory(data_directory).join(".cookie")
 }
 
-/// The file that holds the token of the contract `contract` connected to the
+/// The file that holds the token of the dapp `dapp` connected to the
 /// account `account`, as 32 bytes, in the wallet's directory `directory`. Only
 /// the user can read it.
-pub fn token_path(directory: &Path, contract: &str, account: u32) -> PathBuf {
-    directory
-        .join("contracts")
-        .join(format!("{account}-{contract}"))
+pub fn token_path(directory: &Path, dapp: &str, account: u32) -> PathBuf {
+    directory.join("dapps").join(format!("{account}-{dapp}"))
 }
 
 /// The amount of coins that the user typed, for command-line clients.
@@ -150,7 +148,7 @@ pub struct LabelAccountRequest {
     pub label: String,
 }
 
-/// The parameters of `defi_balance` and of `defi_receive`.
+/// The parameters of `defi_balance` and of `defi_receivingAddress`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccountRequest {
@@ -189,16 +187,16 @@ pub struct OtherCoins {
     pub type_script_hash: Digest,
 
     /// The state of each coin. What it means, such as an amount, only the type
-    /// script's contract can tell.
+    /// script's dapp can tell.
     pub states: Vec<RpcBFieldElements>,
 
-    /// What the coins are, in the words of the type script's contract, such as
-    /// "12.5 vNPT"; none if no contract that answers requests registered it.
+    /// What the coins are, in the words of the type script's dapp, such as
+    /// "12.5 vNPT"; none if no dapp that answers requests registered it.
     #[serde(default)]
     pub description: Option<String>,
 }
 
-/// The result of `defi_receive`.
+/// The result of `defi_receivingAddress`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Receive {
@@ -258,8 +256,8 @@ pub struct Sent {
     pub retirement: Option<Timestamp>,
 }
 
-/// The parameters of `defi_cancel` and of `contract_cancel`, and of
-/// `contract_transaction`, whose result is a [`TransactionStatus`]. A contract
+/// The parameters of `defi_cancel` and of `dapp_cancel`, and of
+/// `dapp_transaction`, whose result is a [`TransactionStatus`]. A dapp
 /// names one of its own transactions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -320,8 +318,8 @@ pub struct Transaction {
     /// The payments asked for; none for a consolidation.
     pub payments: Vec<Paid>,
 
-    /// The name of the contract that asked for the transaction, if one did.
-    pub contract: Option<String>,
+    /// The name of the dapp that asked for the transaction, if one did.
+    pub dapp: Option<String>,
     pub fee: RpcNativeCurrencyAmount,
     pub timestamp: Timestamp,
     pub retirement: Option<Timestamp>,
@@ -343,7 +341,7 @@ pub struct Paid {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "state")]
 pub enum TransactionStatus {
-    /// It waits for the witnesses of its contract's type scripts.
+    /// It waits for the witnesses of its dapp's type scripts.
     Drafted,
 
     /// It waits for the user to approve it.
@@ -374,16 +372,16 @@ pub enum TransactionStatus {
 
 /// The parameters of `defi_connect` and of `defi_disconnect`.
 ///
-/// Disconnecting deletes the contract's token, and drops those of its
+/// Disconnecting deletes the dapp's token, and drops those of its
 /// transactions that were not submitted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConnectionRequest {
-    /// The contract's name, as its documentation gives it, of lowercase letters,
+    /// The dapp's name, as its documentation gives it, of lowercase letters,
     /// digits and hyphens.
-    pub contract: String,
+    pub dapp: String,
 
-    /// The account that the contract may use.
+    /// The account that the dapp may use.
     #[serde(default)]
     pub account: u32,
 }
@@ -392,17 +390,17 @@ pub struct ConnectionRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Connected {
-    /// The file that holds the contract's token, as [`token_path`] gives it.
+    /// The file that holds the dapp's token, as [`token_path`] gives it.
     pub token_file: PathBuf,
 }
 
 /// The parameters of `defi_alwaysAllow`, which says whether the wallet proves a
-/// contract's transactions without the user's approval. Transactions that wait
+/// dapp's transactions without the user's approval. Transactions that wait
 /// for approval already go on waiting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AlwaysAllowRequest {
-    pub contract: String,
+    pub dapp: String,
     pub account: u32,
     pub allow: bool,
 
@@ -414,14 +412,14 @@ pub struct AlwaysAllowRequest {
 /// One entry of the result of `defi_connections`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ConnectedContract {
-    pub contract: String,
+pub struct ConnectedDapp {
+    pub dapp: String,
     pub account: u32,
     pub type_scripts: Vec<Digest>,
     pub always_allowed: bool,
 }
 
-/// One entry of the result of `defi_pending`, the contracts' transactions that
+/// One entry of the result of `defi_pending`, the dapps' transactions that
 /// wait for the user's approval.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -430,7 +428,7 @@ pub struct Pending {
 
     /// The MAST hash of the transaction's kernel, which an approval names.
     pub mast_hash: Digest,
-    pub contract: String,
+    pub dapp: String,
     pub account: u32,
 
     /// When the wallet drops the transaction.
@@ -439,13 +437,13 @@ pub struct Pending {
     /// What the transaction does, which the wallet computed.
     pub summary: Summary,
 
-    /// What the contract says the transaction is for. The wallet cannot check
+    /// What the dapp says the transaction is for. The wallet cannot check
     /// it.
     pub note: Option<String>,
 }
 
 /// What a transaction does to an account. The descriptions of coins in it are in
-/// the words of the contract that registered their type scripts.
+/// the words of the dapp that registered their type scripts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Summary {
@@ -501,23 +499,23 @@ pub struct ApproveRequest {
     pub password: Option<Password>,
 }
 
-/// The parameters of `contract_register`, which replaces what the contract
+/// The parameters of `dapp_register`, which replaces what the dapp
 /// registered before under its connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RegisterRequest {
-    /// The contract's name, which must be the one it was connected under.
-    pub contract: String,
+    /// The dapp's name, which must be the one it was connected under.
+    pub dapp: String,
 
-    /// The type scripts whose coins are the contract's.
+    /// The type scripts whose coins are the dapp's.
     pub type_scripts: Vec<Digest>,
 
-    /// Where the contract answers requests, if it does.
+    /// Where the dapp answers requests, if it does.
     #[serde(default)]
-    pub server: Option<ContractServer>,
+    pub server: Option<DappServer>,
 }
 
-/// The result of `contract_register`.
+/// The result of `dapp_register`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Registered {
@@ -525,36 +523,36 @@ pub struct Registered {
     pub network: Network,
 }
 
-/// A JSON-RPC server of a contract's, on 127.0.0.1. It answers
-/// `contract_describe`, whose parameter `coins` is a list of [`OtherCoins`] and
+/// A JSON-RPC server of a dapp's, on 127.0.0.1. It answers
+/// `dapp_describe`, whose parameter `coins` is a list of [`OtherCoins`] and
 /// whose result is a list of as many descriptions, each a string or null.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ContractServer {
+pub struct DappServer {
     pub port: u16,
 
     /// The bearer token that the wallet sends with every request.
     pub token: String,
 }
 
-/// One entry of the result of `contract_utxos`, the UTXOs that the contract can
+/// One entry of the result of `dapp_utxos`, the UTXOs that the dapp can
 /// spend now: those that carry coins of type scripts that it registered, and of
-/// no other contract's.
+/// no other dapp's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ContractUtxo {
+pub struct DappUtxo {
     pub id: Digest,
 
     /// All the UTXO's coins, NPT among them.
     pub coins: Vec<RpcCoin>,
 }
 
-/// The parameters of `contract_transact`: a transaction to which the wallet adds
+/// The parameters of `dapp_transact`: a transaction to which the wallet adds
 /// NPT inputs, if it needs any, and the rest of the NPT as an output to itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TransactRequest {
-    /// The wallet's UTXOs to spend, by the ids that `contract_utxos` gives.
+    /// The wallet's UTXOs to spend, by the ids that `dapp_utxos` gives.
     #[serde(default)]
     pub inputs: Vec<Digest>,
 
@@ -574,7 +572,7 @@ pub struct TransactRequest {
     #[serde(default)]
     pub fee: Option<RpcNativeCurrencyAmount>,
 
-    /// What the transaction is for, shown to the user as the contract's claim.
+    /// What the transaction is for, shown to the user as the dapp's claim.
     #[serde(default)]
     pub note: Option<String>,
 }
@@ -592,7 +590,7 @@ pub struct ForeignInput {
     pub lock_script_and_witness: RpcBFieldElements,
 }
 
-/// An output of a contract's transaction.
+/// An output of a dapp's transaction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     rename_all = "camelCase",
@@ -618,10 +616,10 @@ pub enum Output {
     },
 }
 
-/// The result of `contract_transact`: a transaction whose inputs are reserved, and
-/// which lacks the witnesses of the contract's type scripts. The contract
-/// computes them from the fields below and sends them with `contract_prove`, or
-/// gives the transaction up with `contract_cancel`.
+/// The result of `dapp_transact`: a transaction whose inputs are reserved, and
+/// which lacks the witnesses of the dapp's type scripts. The dapp
+/// computes them from the fields below and sends them with `dapp_prove`, or
+/// gives the transaction up with `dapp_cancel`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Drafted {
@@ -635,8 +633,8 @@ pub struct Drafted {
     pub salted_outputs: RpcBFieldElements,
 }
 
-/// The parameters of `contract_prove`. The transaction then waits for the user's
-/// approval, unless the user always allows the contract.
+/// The parameters of `dapp_prove`. The transaction then waits for the user's
+/// approval, unless the user always allows the dapp.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProveRequest {
