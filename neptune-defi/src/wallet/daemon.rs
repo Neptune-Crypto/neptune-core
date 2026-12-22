@@ -110,7 +110,7 @@ pub struct Settings {
     pub state_path: PathBuf,
     pub state_key: Option<StateKey>,
 
-    /// The key file, if it is encrypted. Its passphrase authorizes what spends.
+    /// The key file, if it is encrypted. Its password authorizes what spends.
     pub encrypted_key: Option<PathBuf>,
 
     /// How long after its draft a contract's transaction is dropped unless the
@@ -290,20 +290,20 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
     }
 
     /// Refuse a request that spends, or lets a contract spend, unless `typed` is
-    /// the passphrase of the key file. If the key file is not encrypted there is
+    /// the password of the key file. If the key file is not encrypted there is
     /// none to ask for.
-    async fn check_passphrase(&self, typed: Option<api::Passphrase>) -> Result<(), Failure> {
+    async fn check_password(&self, typed: Option<api::Password>) -> Result<(), Failure> {
         let Some(path) = self.settings.encrypted_key.clone() else {
             return Ok(());
         };
-        let typed = typed.ok_or_else(|| Failure::wallet("this takes the passphrase"))?;
+        let typed = typed.ok_or_else(|| Failure::wallet("this takes the password"))?;
         let stored = tokio::task::spawn_blocking(move || read_key_file(&path, &typed.0))
             .await
             .map_err(Failure::wallet)?
             .map_err(Failure::wallet)?;
 
         // Another key file, put in the place of the one this wallet was started
-        // with, has another passphrase.
+        // with, has another password.
         let is_ours = matches!(
             (&stored, &self.settings.signer),
             (StoredNode::CoinType(stored), Some(signer)) if stored == signer
@@ -426,7 +426,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
             block: inner.driver.tip(),
             node_height: node_height.map(|response| response.height.value()),
             is_synced: inner.is_synced,
-            needs_passphrase: self.settings.encrypted_key.is_some(),
+            needs_password: self.settings.encrypted_key.is_some(),
         }
     }
 
@@ -541,7 +541,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
     }
 
     async fn send(&self, request: api::SendRequest) -> Result<api::Sent, Failure> {
-        self.check_passphrase(request.passphrase).await?;
+        self.check_password(request.password).await?;
         let network = self.settings.network;
         let payments = request
             .payments
@@ -569,7 +569,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
     }
 
     async fn consolidate(&self, request: api::ConsolidateRequest) -> Result<api::Sent, Failure> {
-        self.check_passphrase(request.passphrase).await?;
+        self.check_password(request.password).await?;
         let mut inner = self.inner.lock().await;
         inner.check_synced()?;
         let witness = build::consolidate(
@@ -655,7 +655,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
 
     async fn always_allow(&self, request: api::AlwaysAllowRequest) -> Result<(), Failure> {
         if request.allow {
-            self.check_passphrase(request.passphrase).await?;
+            self.check_password(request.password).await?;
         }
         let mut inner = self.inner.lock().await;
         inner
@@ -716,7 +716,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
 
     /// Queue a contract's transaction, which the user saw and approves.
     async fn approve(&self, request: api::ApproveRequest) -> Result<api::Sent, Failure> {
-        self.check_passphrase(request.passphrase).await?;
+        self.check_password(request.password).await?;
         let mut inner = self.inner.lock().await;
         let is_waiting = inner.waiting.get(&request.id).is_some_and(|waiting| {
             waiting.mast_hash == request.mast_hash && waiting.witness.is_some()

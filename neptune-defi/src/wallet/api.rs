@@ -73,19 +73,19 @@ pub fn exact(amount: NativeCurrencyAmount) -> String {
         .to_owned()
 }
 
-/// The passphrase that the key file is encrypted under.
+/// The password that the key file is encrypted under.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct Passphrase(pub String);
+pub struct Password(pub String);
 
-impl fmt::Debug for Passphrase {
+impl fmt::Debug for Password {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Passphrase(..)")
+        f.write_str("Password(..)")
     }
 }
 
 // ponytail: the request's text and its parsed JSON are not wiped from memory.
-impl Drop for Passphrase {
+impl Drop for Password {
     fn drop(&mut self) {
         self.0.zeroize();
     }
@@ -107,9 +107,9 @@ pub struct Status {
     /// balance is not up to date and the wallet builds no transaction.
     pub is_synced: bool,
 
-    /// Whether sending, approving and always allowing take the passphrase.
+    /// Whether sending, approving and always allowing take the password.
     /// They do if and only if the key file is encrypted.
-    pub needs_passphrase: bool,
+    pub needs_password: bool,
 }
 
 /// One entry of the result of `defi_accounts`, the accounts that have a history
@@ -227,7 +227,7 @@ pub struct SendRequest {
     pub account: u32,
 
     #[serde(default)]
-    pub passphrase: Option<Passphrase>,
+    pub password: Option<Password>,
 }
 
 /// The parameters of `defi_consolidate`.
@@ -242,7 +242,7 @@ pub struct ConsolidateRequest {
     pub account: u32,
 
     #[serde(default)]
-    pub passphrase: Option<Passphrase>,
+    pub password: Option<Password>,
 }
 
 /// The result of `defi_send`, of `defi_consolidate` and of `defi_approve`: a
@@ -408,7 +408,7 @@ pub struct AlwaysAllowRequest {
 
     /// Needed only to allow.
     #[serde(default)]
-    pub passphrase: Option<Passphrase>,
+    pub password: Option<Password>,
 }
 
 /// One entry of the result of `defi_connections`.
@@ -498,7 +498,7 @@ pub struct ApproveRequest {
     pub mast_hash: Digest,
 
     #[serde(default)]
-    pub passphrase: Option<Passphrase>,
+    pub password: Option<Password>,
 }
 
 /// The parameters of `contract_register`, which replaces what the contract

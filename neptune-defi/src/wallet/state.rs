@@ -1153,12 +1153,12 @@ mod tests {
         }
     }
 
-    /// The state key of the stored node of `phrase`, with `passphrase` the
-    /// BIP-39 passphrase.
-    fn state_key(phrase: &str, passphrase: &str) -> StateKey {
+    /// The state key of the stored node of `phrase`, with `password` the
+    /// BIP-39 password.
+    fn state_key(phrase: &str, password: &str) -> StateKey {
         let node = Phrase::parse(phrase)
             .unwrap()
-            .coin_type_node(passphrase)
+            .coin_type_node(password)
             .unwrap();
         StoredNode::CoinType(node).state_key()
     }
@@ -1227,7 +1227,7 @@ mod tests {
     fn a_state_file_loads_only_under_its_own_key() {
         let (driver, directory) = saved_driver();
         let key = state_key(PHRASE, "");
-        let other = state_key(PHRASE, "another passphrase");
+        let other = state_key(PHRASE, "another password");
 
         let encrypted = directory.join("encrypted.json");
         save(&driver, &encrypted, Some(&key)).unwrap();

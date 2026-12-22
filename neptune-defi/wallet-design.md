@@ -101,7 +101,7 @@ contracts of third parties.
 The *phrase* is the mnemonic of BIP-39 words that the wallet takes as input.
 The *`SecretKeyMaterial`* is `neptune-core`'s secret, which `wallet.dat` stores
 and an 18-word phrase encodes. The *BIP-39 seed* is the 64 bytes that BIP-39
-computes from a phrase's text and a passphrase (§2.2). A key *authorizes
+computes from a phrase's text and a password (§2.2). A key *authorizes
 spending* if whoever holds it can spend the UTXOs under it.
 
 The *seed manager* holds the wallet's *entropy* and derives keys from it. For
@@ -135,7 +135,7 @@ of entropy. `neptune-core` uses 192 bits because its secret is an
 The result is the `SecretKeyMaterial` of a `WalletEntropy`
 (`neptune-wallet/src/wallet_entropy.rs`). The key types of the built-in wallet
 are receiving-address, symmetric, elliptic-curve hybrid and viewing keys. No
-passphrase enters, and no BIP-32 or SLIP-44 derivation.
+password enters, and no BIP-32 or SLIP-44 derivation.
 
 For these key types the seed manager calls `WalletEntropy`'s own functions, so
 compatibility holds by construction and not by a second implementation. For the
@@ -149,7 +149,7 @@ wallet. Further accounts would hold coins that `neptune-core` does not find from
 the same phrase, against what the phrase is for. Accounts (§2.6) are BIP-44's, so
 they take a 24-word phrase.
 
-**An 18-word phrase takes no passphrase,** as in `neptune-core`, so that it
+**An 18-word phrase takes no password,** as in `neptune-core`, so that it
 alone restores everything.
 
 **An 18-word phrase comes from `wallet.dat` only.** The wallet reads the
@@ -174,13 +174,13 @@ tip, finds no UTXO.
 
 The standard derivation is BIP-32's, along paths that begin with BIP-44's
 `44' / C'`, where `C` is Neptune's coin type in the SLIP-44 registry (§2.4).
-Fix a passphrase `pw`, optional and by default empty (§2.5), and an account
+Fix a password `pw`, optional and by default empty (§2.5), and an account
 number `a`, 0 by default.
 
 1. `seed = PBKDF2-HMAC-SHA512(phrase, "mnemonic" ‖ pw, 2048 rounds, 64 bytes)`,
    the BIP-39 seed. A phrase typed in is first lowercased and its words joined
    by single spaces; then the phrase and `pw` are normalized to NFKD, as BIP-39
-   requires, so a passphrase with non-ASCII characters gives the seed a
+   requires, so a password with non-ASCII characters gives the seed a
    hardware wallet gives.
 2. `(k_0, c_0)` is `HMAC-SHA512("Bitcoin seed", seed)`, split into two halves
    of 32 bytes, BIP-32's master key and chain code.
@@ -304,15 +304,15 @@ follows the hash function and the purpose.
 The viewing entropy is a `Digest` and not a `SecretKeyMaterial` so that it
 keeps the node's 256 bits: a `SecretKeyMaterial` holds about 192 (§2.5).
 
-**A 24-word phrase takes an optional passphrase**, as BIP-39 allows and as
-hardware wallets offer. The keys depend on the passphrase. A hardware wallet
-handles its passphrase itself. A wallet into which the phrase was typed asks
-for the passphrase at every start, and never stores it. Every string is a
-valid passphrase and gives a valid BIP-39 seed, and nothing in the phrase
-records which one was used, so a mistyped passphrase would silently open empty
+**A 24-word phrase takes an optional password**, as BIP-39 allows and as
+hardware wallets offer. The keys depend on the password. A hardware wallet
+handles its password itself. A wallet into which the phrase was typed asks
+for the password at every start, and never stores it. Every string is a
+valid password and gives a valid BIP-39 seed, and nothing in the phrase
+records which one was used, so a mistyped password would silently open empty
 accounts. The wallet's key file (§3.5) prevents that: it is encrypted under the
-passphrase, so a wrong passphrase fails to decrypt it and is refused. When the
-phrase is first typed in, the wallet asks for the passphrase twice. A 24-word
+password, so a wrong password fails to decrypt it and is refused. When the
+phrase is first typed in, the wallet asks for the password twice. A 24-word
 phrase comes from the user.
 
 ### 2.3 Which keys it hands out
@@ -367,7 +367,7 @@ before any release.
 The wallet accepts a phrase of 18 or of 24 BIP-39 words.
 
 - A **24-word phrase** is the standard one. It has the standard derivation
-  and an optional passphrase (§2.2). Its 256 bits of entropy fit no
+  and an optional password (§2.2). Its 256 bits of entropy fit no
   `SecretKeyMaterial`, so no `neptune-core` wallet has it.
 - An **18-word phrase** exists for legacy use. It is the phrase of a
   `neptune-core` wallet, its entropy is that wallet's `WalletEntropy` (§2.1),
@@ -534,12 +534,12 @@ signing keys it can ask for again.
 
 The node is kept in the *key file*, a file of its own in the wallet's
 directory, never in `wallet.dat`, readable only by the user, as `wallet.dat`
-is. Without a passphrase, the key file holds the node in plaintext. With one,
+is. Without a password, the key file holds the node in plaintext. With one,
 it holds the node encrypted with AES-256-GCM under a key derived from the
-passphrase and a random 16-byte salt by PBKDF2-HMAC-SHA512 with 210,000
+password and a random 16-byte salt by PBKDF2-HMAC-SHA512 with 210,000
 rounds. This key
-derivation takes the passphrase alone; it is separate from the BIP-39 seed's,
-which salts with the passphrase. A hardware wallet's passphrase never reaches
+derivation takes the password alone; it is separate from the BIP-39 seed's,
+which salts with the password. A hardware wallet's password never reaches
 the wallet, so its viewing node is kept in plaintext; it authorizes no
 spending. The file is, byte for byte:
 
@@ -552,7 +552,7 @@ spending. The file is, byte for byte:
   AES-256-GCM ciphertext and 16-byte tag, with the version, flag, content and
   salt bytes as associated data.
 
-The phrase, the passphrase, the BIP-39 seed, every BIP-32 node, the stored
+The phrase, the password, the BIP-39 seed, every BIP-32 node, the stored
 one included, the signing keys and the viewing entropy are zeroized when
 dropped, as `WalletEntropy`'s secret is.
 
@@ -574,7 +574,7 @@ UTXOs, so it is encrypted whenever the key file is. It is, byte for byte:
   version and flag bytes as associated data.
 
 The state is saved after every block, so its key is not derived from the
-passphrase by PBKDF2 each time. It is the first 32 bytes of HMAC-SHA512, under
+password by PBKDF2 each time. It is the first 32 bytes of HMAC-SHA512, under
 the key of the node in the key file, of the label `neptune-defi wallet state`.
 The wallet decrypts the key file at start, so the state key costs no further
 prompt. A state file is read only under the key it was written with, and an
@@ -692,7 +692,7 @@ shows the coins' states.
 **No transaction of a contract is proven unless the user approved it, or always
 allows the connection it came from.**
 A transaction that the user's client asks for itself, with `defi_send` or
-`defi_consolidate`, needs no second approval, but takes the passphrase as an
+`defi_consolidate`, needs no second approval, but takes the password as an
 approval does.
 
 The wallet computes what the user is shown from the transaction, not from what the
@@ -729,16 +729,16 @@ another one with the same id. The MAST hash commits to the whole kernel, and the
 kernel to every output. The wallet refuses an approval whose hash is not that of
 the waiting transaction.
 
-**Approving takes the passphrase** under which the key file is encrypted (§3.5),
+**Approving takes the password** under which the key file is encrypted (§3.5),
 and so do `defi_send` and `defi_consolidate`, so that the cookie alone spends nothing.
 The wallet checks it by decrypting the key file, and keeps no copy. If the key
 file is not encrypted, or the phrase is neptune-core's 18-word phrase, there is no
-passphrase to ask for. Rejecting takes none.
+password to ask for. Rejecting takes none.
 
 **Always allowing** is a setting of a connection, and so of one contract in one
 account. It is off when the connection is made. Only the user's client can change
 it, with `defi_alwaysAllow`, and no method of the namespace `contract` reads or
-changes it. Turning it on takes the passphrase, as an approval does, and turning it
+changes it. Turning it on takes the password, as an approval does, and turning it
 off does not. While it is on, a transaction of the connection is proven as soon as
 its witnesses are valid, and the history shows it as any other. It has no limit on
 the amount: the contract can spend all the NPT of its account. Turning it on
@@ -788,7 +788,7 @@ that runs as the same user of the operating system can, in two ways.
 
 - It can read the user's files, the wallet's cookie and an 18-word phrase's
   `wallet.dat` among them. An encrypted key file resists this. The cookie does
-  not, but its reader can neither approve nor send without the passphrase, if
+  not, but its reader can neither approve nor send without the password, if
   there is one.
 - It can call `neptune-core`'s JSON-RPC, which asks for no credential, and in which
   `neptune-defi` turns on `personal_send`. That spends the coins of account 0 of an
@@ -1058,17 +1058,17 @@ method takes an account, 0 is the default. The user's client calls these:
 | `defi_labelAccount` | an account and a label | |
 | `defi_balance` | an account | the NPT that is available, that is time-locked, that unconfirmed transactions hold, and that shares a UTXO with other coins; and the other coins by type script (§3.4) |
 | `defi_receive` | an account | an address to receive a payment |
-| `defi_send` | an account; payments, each an address and an amount; optionally a fee; the passphrase | the transaction's id, its fee and when it retires |
-| `defi_consolidate` | an account; optionally a fee; the passphrase | as `defi_send` |
+| `defi_send` | an account; payments, each an address and an amount; optionally a fee; the password | the transaction's id, its fee and when it retires |
+| `defi_consolidate` | an account; optionally a fee; the password | as `defi_send` |
 | `defi_cancel` | an id | |
 | `defi_history` | an account; optionally a page, of 100 entries of each list | the UTXOs received, and the transactions, each with its state |
 | `defi_rescan` | | |
 | `defi_connect` | a contract's name and an account | the path of the token file |
 | `defi_disconnect` | a contract's name and an account | |
-| `defi_alwaysAllow` | a contract's name, an account, whether to allow, and to turn it on the passphrase | |
+| `defi_alwaysAllow` | a contract's name, an account, whether to allow, and to turn it on the password | |
 | `defi_connections` | | the connections, each with its type scripts and whether it is always allowed |
 | `defi_pending` | | the transactions that wait for approval, each as §4.4 describes, with its MAST hash |
-| `defi_approve` | an id, a MAST hash and the passphrase | as `defi_send` |
+| `defi_approve` | an id, a MAST hash and the password | as `defi_send` |
 
 A contract calls these, for its connection's account:
 
@@ -1090,7 +1090,7 @@ contract gives in full. A contract's server answers one method, `describe`, whic
 takes a list of coins, grouped by type script, and returns a text for each group.
 
 The user rejects a contract's transaction with `defi_cancel`. The command-line
-client shows a waiting transaction in full and asks for the passphrase to approve
+client shows a waiting transaction in full and asks for the password to approve
 it.
 
 `defi_send` and `defi_consolidate` build the transaction, which reserves its
@@ -1122,11 +1122,11 @@ operations is open (§9). The daemon itself takes `--guesser-fraction`, the
 fraction of a composed block's reward that the user's composer gave the guesser,
 for recovering composer rewards (§3.1).
 
-The interface hands out no phrase, passphrase or key file, as `neptune-core`'s
+The interface hands out no phrase, password or key file, as `neptune-core`'s
 hands out no seed. A wallet with a 24-word phrase is created either by pairing
 with a hardware wallet, which hands it the viewing node and signs for it, or by
-typing the phrase and its passphrase into the terminal, at
-`neptune-defi-wallet --import-phrase`, after which the passphrase is typed at
+typing the phrase and its password into the terminal, at
+`neptune-defi-wallet --import-phrase`, after which the password is typed at
 every start (§2.2). The daemon holds the accounts of the phrase that was typed in,
 if there is one, and otherwise those of `neptune-core`'s phrase.
 
@@ -1179,20 +1179,20 @@ Each phase ends with its tests passing and is committed separately.
      of a `Digest`'s, return `WalletEntropy`'s keys of every type, which shows
      the formulas are the same;
    - distinct accounts give distinct viewing entropies, signing seeds and
-     hash-lock secrets, and so do distinct passphrases of a 24-word phrase, and
+     hash-lock secrets, and so do distinct passwords of a 24-word phrase, and
      distinct indices give distinct signing seeds and hash-lock secrets;
    - `enc` is injective, also where zero padding makes two purposes' bytes
      agree, and distinct purposes give distinct hash-lock secrets;
    - a key type of `neptune-defi`'s own gives key seeds distinct from those of
      every type `neptune-core` knows, for either phrase length;
-   - a passphrase with non-ASCII characters gives BIP-39's seed for its NFKD
+   - a password with non-ASCII characters gives BIP-39's seed for its NFKD
      form, and a phrase typed with capitals or extra spaces gives the seed of
      the same phrase written plainly;
    - a typed 18-word phrase is refused with a message naming
      `import-seed-phrase`, and so is every length but 24 typed in;
-   - the key file, holding either node, without a passphrase gives the same
+   - the key file, holding either node, without a password gives the same
      viewing entropy and signing seeds as the phrase; with one, it gives them
-     with the passphrase and is refused with any other; a file whose version
+     with the password and is refused with any other; a file whose version
      or flag was altered is refused, and so is an encrypted one whose content
      byte or salt was altered;
    - account `a` derived from the stored node `m/44'/C'` equals account `a`
@@ -1243,7 +1243,7 @@ Each phase ends with its tests passing and is committed separately.
    know; a transaction can be cancelled until it is submitted; one that cannot
    be saved is reported and not sent; a wallet that has not caught up sends
    nothing; after a reorganization too deep to follow, the wallet scans the
-   chain again; the files of a phrase with a passphrase open only with it; a
+   chain again; the files of a phrase with a password open only with it; a
    second daemon on the same directory is refused.
 9. **Plugging in.** The methods of §4, without a contract's key type,
    which comes with step 14. Steps 10 and 11 change the methods' names and who
@@ -1267,7 +1267,7 @@ Each phase ends with its tests passing and is committed separately.
    each credential is refused in the other's namespace; a disconnected token is
    refused and its waiting transactions are dropped; a contract sees and spends
    nothing of another account or another contract; nothing is proven before
-   approval; an approval without the passphrase or with a wrong one is refused,
+   approval; an approval without the password or with a wrong one is refused,
    and so are a send, a consolidation and turning on always allowing; a connection that is always allowed
    needs no approval, the same contract in another account does, and so does
    the first one once the setting is off again; the contract's token cannot

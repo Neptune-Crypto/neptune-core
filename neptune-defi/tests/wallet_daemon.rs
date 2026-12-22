@@ -472,16 +472,16 @@ async fn every_method_works_through_the_command_line() {
 }
 
 /// An imported 24-word phrase gives the wallet an account of its own, whose
-/// files open only with the passphrase. It is imported only if the passphrase
+/// files open only with the password. It is imported only if the password
 /// is typed twice alike, and never over another one.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_imported_phrase_is_opened_by_its_passphrase() {
+async fn an_imported_phrase_is_opened_by_its_password() {
     let setup = Setup::new().await;
     let user = Programs::new(&setup).await;
     let import = ["--import-phrase"];
 
     for (input, reason) in [
-        (format!("{PHRASE}\none\nother\n"), "passphrases differ"),
+        (format!("{PHRASE}\none\nother\n"), "passwords differ"),
         (format!("abandon {PHRASE}\n\n\n"), "24 words"),
     ] {
         let (success, error) = user.run_wallet(&import, &input).await;
@@ -494,7 +494,7 @@ async fn an_imported_phrase_is_opened_by_its_passphrase() {
     assert!(!success && error.contains("already"), "{error}");
 
     let (success, error) = user.run_wallet(&[], "guess\n").await;
-    assert!(!success && error.contains("passphrase"), "{error}");
+    assert!(!success && error.contains("password"), "{error}");
 
     let _wallet = user.start_wallet("secret\n").await;
     let address = user.ok(&["receive"]).await;
@@ -505,8 +505,8 @@ async fn an_imported_phrase_is_opened_by_its_passphrase() {
     user.refused(&["create-account", "trading"]).await;
     user.refused(&["balance", "--account", "1"]).await;
     for (typed, reason) in [
-        ("", "passphrase"),
-        ("guess\n", "passphrase"),
+        ("", "password"),
+        ("guess\n", "password"),
         ("secret\n", "at most 0"),
     ] {
         let send = ["send", address.trim(), "1"];
@@ -518,7 +518,7 @@ async fn an_imported_phrase_is_opened_by_its_passphrase() {
     assert_eq!(32, std::fs::read(token_file.trim()).unwrap().len());
     let always_allow = ["always-allow", CONTRACT];
     let (success, error) = user.cli_typing(&always_allow, "guess\n").await;
-    assert!(!success && error.contains("passphrase"), "{error}");
+    assert!(!success && error.contains("password"), "{error}");
     assert_eq!("vaults in account 0\n", user.ok(&["connections"]).await);
     let (success, output) = user.cli_typing(&always_allow, "secret\n").await;
     assert!(success, "{output}");
@@ -1386,7 +1386,7 @@ fn paying(address: &str, amount: u32) -> api::TransactRequest {
 
 /// A contract reaches only the account it is connected to, and only through its
 /// own methods, and nothing of its is proven unless the user approves exactly
-/// that transaction, with the passphrase, or always allows that connection. What
+/// that transaction, with the password, or always allows that connection. What
 /// the user is shown counts as returning only what the account will find, and as
 /// NPT only what it can spend. Connections outlive a restart, and a contract that
 /// was disconnected is refused.
@@ -1554,7 +1554,7 @@ async fn a_contract_spends_only_what_the_user_allows() {
     in_first.refused("contract_transaction", json!([id])).await;
     wait_for(0, npt(10)).await;
 
-    // Whatever spends takes the passphrase, and the hash of what was shown.
+    // Whatever spends takes the password, and the hash of what was shown.
     let drafted = in_second.transact(&paying(&elsewhere(), 1)).await;
     let id = drafted.id;
     assert_eq!(TransactionStatus::Drafted, in_second.status(id).await);
@@ -1583,7 +1583,7 @@ async fn a_contract_spends_only_what_the_user_allows() {
             ("defi_alwaysAllow", json!([CONTRACT, 1, true, typed])),
         ] {
             let error = wallet.refused(method, params).await;
-            assert!(format!("{error:?}").contains("passphrase"), "{error:?}");
+            assert!(format!("{error:?}").contains("password"), "{error:?}");
         }
     }
     let another_hash = json!([id, Digest::default(), "secret"]);

@@ -79,7 +79,7 @@ struct Args {
     #[clap(long, default_value = "100", value_parser = clap::value_parser!(u64).range(1..))]
     depth: u64,
 
-    /// Ask for a 24-word phrase and its passphrase, store the key they give,
+    /// Ask for a 24-word phrase and its password, store the key they give,
     /// and exit.
     #[clap(long)]
     import_phrase: bool,
@@ -139,22 +139,22 @@ fn import_phrase(args: &Args) -> Result<(), Box<dyn Error>> {
     }
 
     let phrase = Phrase::parse(&ask("24-word phrase (not shown): ")?)?;
-    let passphrase = ask("Passphrase (empty for none): ")?;
-    if passphrase != ask("The same passphrase again: ")? {
-        return Err("the two passphrases differ".into());
+    let password = ask("Password (empty for none): ")?;
+    if password != ask("The same password again: ")? {
+        return Err("the two passwords differ".into());
     }
-    let node = phrase.coin_type_node(&passphrase)?;
+    let node = phrase.coin_type_node(&password)?;
 
     create_directory(&directory)?;
-    write_key_file(&path, &StoredNode::CoinType(node), &passphrase)?;
+    write_key_file(&path, &StoredNode::CoinType(node), &password)?;
     eprintln!(
         "neptune-defi-wallet: stored the key in {}. It does not give the phrase back, so keep the \
          phrase{}.",
         path.display(),
-        if passphrase.is_empty() {
+        if password.is_empty() {
             ""
         } else {
-            " and the passphrase"
+            " and the password"
         }
     );
     Ok(())
@@ -197,7 +197,7 @@ fn open_accounts(
     }
 
     let (stored, is_encrypted) = match read_key_file(&path, "") {
-        Err(KeyError::WrongPassphrase) => (read_key_file(&path, &ask("Passphrase: ")?)?, true),
+        Err(KeyError::WrongPassword) => (read_key_file(&path, &ask("Password: ")?)?, true),
         stored => (stored?, false),
     };
     let state_key = is_encrypted.then(|| stored.state_key());

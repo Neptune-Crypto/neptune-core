@@ -153,14 +153,14 @@ async fn main() -> ExitCode {
 struct Client(HttpClient);
 
 impl Client {
-    /// The passphrase, if the wallet has one, which the user types.
-    async fn passphrase(&self) -> Result<Option<api::Passphrase>, Box<dyn Error>> {
+    /// The password, if the wallet has one, which the user types.
+    async fn password(&self) -> Result<Option<api::Password>, Box<dyn Error>> {
         let status: api::Status = self.call("defi_status", json!([])).await?;
-        if !status.needs_passphrase {
+        if !status.needs_password {
             return Ok(None);
         }
-        let typed = ask("Passphrase: ")?;
-        Ok(Some(api::Passphrase(typed.to_string())))
+        let typed = ask("Password: ")?;
+        Ok(Some(api::Password(typed.to_string())))
     }
 
     async fn call<R: DeserializeOwned>(
@@ -272,7 +272,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
                 }],
                 fee: fee(typed_fee),
                 account,
-                passphrase: client.passphrase().await?,
+                password: client.password().await?,
             };
             print_sent(client.call("defi_send", request).await?);
         }
@@ -280,7 +280,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             let request = api::ConsolidateRequest {
                 fee: fee(typed_fee),
                 account,
-                passphrase: client.passphrase().await?,
+                password: client.password().await?,
             };
             print_sent(client.call("defi_consolidate", request).await?);
         }
@@ -307,16 +307,12 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             println!("disconnected");
         }
         Command::AlwaysAllow { contract, off } => {
-            let passphrase = if off {
-                None
-            } else {
-                client.passphrase().await?
-            };
+            let password = if off { None } else { client.password().await? };
             let request = api::AlwaysAllowRequest {
                 contract,
                 account,
                 allow: !off,
-                passphrase,
+                password,
             };
             let _: serde_json::Value = client.call("defi_alwaysAllow", request).await?;
             println!(
@@ -356,8 +352,8 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
                 .find(|pending| pending.id == id)
                 .ok_or("no such transaction waits for approval")?;
             print_pending(&pending);
-            let passphrase = client.passphrase().await?;
-            if passphrase.is_none() {
+            let password = client.password().await?;
+            if password.is_none() {
                 println!("Approve? [y/N]");
                 let mut answer = String::new();
                 std::io::stdin().read_line(&mut answer)?;
@@ -368,7 +364,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             let request = api::ApproveRequest {
                 id,
                 mast_hash: pending.mast_hash,
-                passphrase,
+                password,
             };
             print_sent(client.call("defi_approve", request).await?);
         }

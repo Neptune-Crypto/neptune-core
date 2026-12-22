@@ -75,18 +75,18 @@ pub const COIN_TYPE: u32 = 1031;
 const HARDENED: u32 = 1 << 31;
 
 /// The number of PBKDF2-HMAC-SHA512 rounds that derive the key file's
-/// encryption key from the passphrase.
+/// encryption key from the password.
 const KEY_FILE_PBKDF2_ROUNDS: u32 = 210_000;
 
 /// The only version of the key file.
 const KEY_FILE_VERSION: u8 = 1;
 
 /// The key file's flag for a node in plaintext, which a wallet without a
-/// passphrase writes.
+/// password writes.
 const KEY_FILE_PLAINTEXT: u8 = 0;
 
 /// The key file's flag for an encrypted node, which a wallet with a
-/// passphrase writes.
+/// password writes.
 const KEY_FILE_ENCRYPTED: u8 = 1;
 
 const KEY_FILE_SALT_LEN: usize = 16;
@@ -135,8 +135,8 @@ pub enum KeyError {
     /// The key file is not one this wallet writes, or it was altered.
     MalformedKeyFile,
 
-    /// The passphrase is not the one the key file was written with.
-    WrongPassphrase,
+    /// The password is not the one the key file was written with.
+    WrongPassword,
 }
 
 impl fmt::Display for KeyError {
@@ -160,7 +160,7 @@ impl fmt::Display for KeyError {
             Self::WalletFile(error) => write!(f, "cannot read wallet.dat: {error}"),
             Self::KeyFileIo(error) => write!(f, "cannot access the key file: {error}"),
             Self::MalformedKeyFile => write!(f, "the key file is malformed"),
-            Self::WrongPassphrase => write!(f, "the passphrase does not open the key file"),
+            Self::WrongPassword => write!(f, "the password does not open the key file"),
         }
     }
 }
@@ -200,17 +200,17 @@ impl Phrase {
             .map_err(|_| KeyError::InvalidPhrase)
     }
 
-    /// The BIP-39 seed under `passphrase`, the empty string for none.
+    /// The BIP-39 seed under `password`, the empty string for none.
     ///
-    /// The phrase and the passphrase enter in NFKD, as BIP-39 requires.
-    fn seed(&self, passphrase: &str) -> Seed {
-        Seed::new(&self.0, passphrase)
+    /// The phrase and the password enter in NFKD, as BIP-39 requires.
+    fn seed(&self, password: &str) -> Seed {
+        Seed::new(&self.0, password)
     }
 
-    /// The BIP-32 node `m/44'/C'` under `passphrase`, the empty string for
+    /// The BIP-32 node `m/44'/C'` under `password`, the empty string for
     /// none.
-    pub fn coin_type_node(&self, passphrase: &str) -> Result<CoinTypeNode, KeyError> {
-        Bip32Node::master(self.seed(passphrase).as_bytes())?
+    pub fn coin_type_node(&self, password: &str) -> Result<CoinTypeNode, KeyError> {
+        Bip32Node::master(self.seed(password).as_bytes())?
             .hardened_child(44)?
             .hardened_child(COIN_TYPE)
             .map(CoinTypeNode)
@@ -678,19 +678,19 @@ impl fmt::Debug for StateKey {
     }
 }
 
-/// The key file's bytes for `stored` under `passphrase`, the empty string for
-/// none, with `salt` and `nonce` used only if there is a passphrase.
+/// The key file's bytes for `stored` under `password`, the empty string for
+/// none, with `salt` and `nonce` used only if there is a password.
 ///
 /// The bytes are a version byte, 1, a flag byte and a content byte, 0 for the
-/// node `m/44'/C'` and 1 for a viewing node. If there is no passphrase, the
+/// node `m/44'/C'` and 1 for a viewing node. If there is no password, the
 /// flag is 0, and the node's key and chain code follow in plaintext. Otherwise
 /// the flag is 1, and the salt, the nonce, and the AES-256-GCM encryption of
 /// the key and chain code follow, with its tag, under the key that
-/// PBKDF2-HMAC-SHA512 derives from the passphrase and the salt, and with the
+/// PBKDF2-HMAC-SHA512 derives from the password and the salt, and with the
 /// version, flag, content and salt bytes as associated data.
 fn encode_key_file(
     stored: &StoredNode,
-    passphrase: &str,
+    password: &str,
     salt: [u8; KEY_FILE_SALT_LEN],
     nonce: [u8; KEY_FILE_NONCE_LEN],
 ) -> Zeroizing<Vec<u8>> {
@@ -698,7 +698,7 @@ fn encode_key_file(
     let mut node_bytes = Zeroizing::new(Vec::with_capacity(NODE_LEN));
     node_bytes.extend_from_slice(&node.key);
     node_bytes.extend_from_slice(&node.chain_code);
-    if passphrase.is_empty() {
+    if password.is_empty() {
         let mut bytes = Zeroizing::new(vec![
             KEY_FILE_VERSION,
             KEY_FILE_PLAINTEXT,
@@ -710,7 +710,7 @@ fn encode_key_file(
 
     let mut bytes = vec![KEY_FILE_VERSION, KEY_FILE_ENCRYPTED, stored.content_byte()];
     bytes.extend_from_slice(&salt);
-    let ciphertext = key_file_cipher(passphrase, &salt)
+    let ciphertext = key_file_cipher(password, &salt)
         .encrypt(
             Nonce::from_slice(&nonce),
             Payload {
@@ -725,13 +725,13 @@ fn encode_key_file(
     Zeroizing::new(bytes)
 }
 
-/// The node in the key file whose bytes are `bytes`, under `passphrase`, the
+/// The node in the key file whose bytes are `bytes`, under `password`, the
 /// empty string for none.
 ///
-/// Refuses a passphrase that is not the one the file was written with,
-/// including a passphrase for a file written without one, so that a mistyped
-/// passphrase never opens other accounts.
-fn decode_key_file(bytes: &[u8], passphrase: &str) -> Result<StoredNode, KeyError> {
+/// Refuses a password that is not the one the file was written with,
+/// including a password for a file written without one, so that a mistyped
+/// password never opens other accounts.
+fn decode_key_file(bytes: &[u8], password: &str) -> Result<StoredNode, KeyError> {
     const HEADER_LEN: usize = 3;
     const ENCRYPTED_LEN: usize =
         HEADER_LEN + KEY_FILE_SALT_LEN + KEY_FILE_NONCE_LEN + NODE_LEN + KEY_FILE_TAG_LEN;
@@ -744,8 +744,8 @@ fn decode_key_file(bytes: &[u8], passphrase: &str) -> Result<StoredNode, KeyErro
     };
     let node_bytes = match bytes[1] {
         KEY_FILE_PLAINTEXT if bytes.len() == HEADER_LEN + NODE_LEN => {
-            if !passphrase.is_empty() {
-                return Err(KeyError::WrongPassphrase);
+            if !password.is_empty() {
+                return Err(KeyError::WrongPassword);
             }
             Zeroizing::new(bytes[HEADER_LEN..].to_vec())
         }
@@ -754,7 +754,7 @@ fn decode_key_file(bytes: &[u8], passphrase: &str) -> Result<StoredNode, KeyErro
             let (nonce, ciphertext) = rest.split_at(KEY_FILE_NONCE_LEN);
             let salt = &header[HEADER_LEN..];
             Zeroizing::new(
-                key_file_cipher(passphrase, salt)
+                key_file_cipher(password, salt)
                     .decrypt(
                         Nonce::from_slice(nonce),
                         Payload {
@@ -762,7 +762,7 @@ fn decode_key_file(bytes: &[u8], passphrase: &str) -> Result<StoredNode, KeyErro
                             aad: header,
                         },
                     )
-                    .map_err(|_| KeyError::WrongPassphrase)?,
+                    .map_err(|_| KeyError::WrongPassword)?,
             )
         }
         _ => return Err(KeyError::MalformedKeyFile),
@@ -783,12 +783,12 @@ fn decode_key_file(bytes: &[u8], passphrase: &str) -> Result<StoredNode, KeyErro
     })
 }
 
-/// The cipher under the key that PBKDF2-HMAC-SHA512 derives from `passphrase`
+/// The cipher under the key that PBKDF2-HMAC-SHA512 derives from `password`
 /// and `salt`.
-fn key_file_cipher(passphrase: &str, salt: &[u8]) -> Aes256Gcm {
+fn key_file_cipher(password: &str, salt: &[u8]) -> Aes256Gcm {
     let mut key = Zeroizing::new([0u8; 32]);
     pbkdf2::pbkdf2::<Hmac<Sha512>>(
-        passphrase.as_bytes(),
+        password.as_bytes(),
         salt,
         KEY_FILE_PBKDF2_ROUNDS,
         key.as_mut(),
@@ -809,11 +809,11 @@ pub fn ask(prompt: &str) -> std::io::Result<Zeroizing<String>> {
     Ok(Zeroizing::new(secret.to_owned()))
 }
 
-/// Write the key file at `path`, holding `stored` under `passphrase`, the
+/// Write the key file at `path`, holding `stored` under `password`, the
 /// empty string for none. Refuses to overwrite a file. On Unix, only the user
 /// may read or write the file.
-pub fn write_key_file(path: &Path, stored: &StoredNode, passphrase: &str) -> Result<(), KeyError> {
-    let bytes = encode_key_file(stored, passphrase, rand::random(), rand::random());
+pub fn write_key_file(path: &Path, stored: &StoredNode, password: &str) -> Result<(), KeyError> {
+    let bytes = encode_key_file(stored, password, rand::random(), rand::random());
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -827,12 +827,12 @@ pub fn write_key_file(path: &Path, stored: &StoredNode, passphrase: &str) -> Res
         .map_err(|error| KeyError::KeyFileIo(error.to_string()))
 }
 
-/// The node in the key file at `path`, under `passphrase`, the empty string
+/// The node in the key file at `path`, under `password`, the empty string
 /// for none.
-pub fn read_key_file(path: &Path, passphrase: &str) -> Result<StoredNode, KeyError> {
+pub fn read_key_file(path: &Path, password: &str) -> Result<StoredNode, KeyError> {
     let bytes =
         Zeroizing::new(fs::read(path).map_err(|error| KeyError::KeyFileIo(error.to_string()))?);
-    decode_key_file(&bytes, passphrase)
+    decode_key_file(&bytes, password)
 }
 
 #[cfg(test)]
@@ -864,15 +864,15 @@ mod tests {
         SecretKeyMaterial(XFieldElement::new(limbs.map(BFieldElement::new)))
     }
 
-    fn coin_type_node(passphrase: &str) -> CoinTypeNode {
+    fn coin_type_node(password: &str) -> CoinTypeNode {
         Phrase::parse(ZERO_PHRASE)
             .unwrap()
-            .coin_type_node(passphrase)
+            .coin_type_node(password)
             .unwrap()
     }
 
-    fn account(passphrase: &str, account: u32) -> SeedManager {
-        let entropy = coin_type_node(passphrase)
+    fn account(password: &str, account: u32) -> SeedManager {
+        let entropy = coin_type_node(password)
             .viewing_node(account)
             .unwrap()
             .viewing_entropy();
@@ -888,7 +888,7 @@ mod tests {
             SeedManager::legacy(secret_key_material([1, 2, 4])).account_name(),
             account("", 0).account_name(),
             account("", 1).account_name(),
-            account("passphrase", 0).account_name(),
+            account("password", 0).account_name(),
         ];
         assert_eq!(names[2], account("", 0).account_name());
         let distinct: std::collections::HashSet<_> = names.iter().collect();
@@ -1017,15 +1017,15 @@ mod tests {
     }
 
     /// Distinct accounts give distinct viewing entropies, signing seeds and
-    /// hash-lock secrets, and so do distinct passphrases of one 24-word
+    /// hash-lock secrets, and so do distinct passwords of one 24-word
     /// phrase; distinct indices give distinct signing seeds and hash-lock
     /// secrets. The viewing entropy gives no spending key.
     #[test]
-    fn accounts_passphrases_and_indices_give_distinct_secrets() {
+    fn accounts_passwords_and_indices_give_distinct_secrets() {
         let mut viewing = vec![];
         let mut signing = vec![];
-        for (passphrase, account) in [("", 0), ("", 1), ("passphrase", 0)] {
-            let node = coin_type_node(passphrase);
+        for (password, account) in [("", 0), ("", 1), ("password", 0)] {
+            let node = coin_type_node(password);
             viewing.push(node.viewing_node(account).unwrap().viewing_entropy());
             for index in 0..3 {
                 signing.push(node.signing_seed(account, index).unwrap());
@@ -1095,21 +1095,21 @@ mod tests {
         }
     }
 
-    /// A passphrase gives BIP-39's seed for its NFKD form, and a phrase typed
+    /// A password gives BIP-39's seed for its NFKD form, and a phrase typed
     /// with capitals or extra spaces gives the seed of the phrase written
     /// plainly.
     #[test]
-    fn phrase_and_passphrase_are_normalized() {
+    fn phrase_and_password_are_normalized() {
         let phrase = Phrase::parse(ZERO_PHRASE).unwrap();
-        let composed = "p\u{e4}ssphrase";
-        let decomposed = "pa\u{308}ssphrase";
+        let composed = "p\u{e4}ssword";
+        let decomposed = "pa\u{308}ssword";
         assert_eq!(
             phrase.seed(composed).as_bytes(),
             phrase.seed(decomposed).as_bytes()
         );
         assert_ne!(
             phrase.seed(composed).as_bytes(),
-            phrase.seed("passphrase").as_bytes()
+            phrase.seed("password").as_bytes()
         );
 
         let untidy = format!(
@@ -1156,21 +1156,21 @@ mod tests {
         );
     }
 
-    /// The key file, holding either node, without a passphrase gives the
-    /// phrase's secrets and refuses any passphrase; with one, it gives them
-    /// under that passphrase and refuses any other. A file whose version or
+    /// The key file, holding either node, without a password gives the
+    /// phrase's secrets and refuses any password; with one, it gives them
+    /// under that password and refuses any other. A file whose version or
     /// flag was altered is refused, and so is an encrypted one whose content
     /// byte or salt was altered.
     #[test]
     fn key_file_gives_the_phrases_secrets() {
-        for passphrase in ["", "passphrase"] {
-            let node = coin_type_node(passphrase);
+        for password in ["", "password"] {
+            let node = coin_type_node(password);
             for stored in [
                 StoredNode::CoinType(node.clone()),
                 StoredNode::Viewing(node.viewing_node(0).unwrap()),
             ] {
-                let bytes = encode_key_file(&stored, passphrase, [7; 16], [9; 12]);
-                let decoded = decode_key_file(&bytes, passphrase).unwrap();
+                let bytes = encode_key_file(&stored, password, [7; 16], [9; 12]);
+                let decoded = decode_key_file(&bytes, password).unwrap();
                 match &decoded {
                     StoredNode::CoinType(read) => {
                         for account in [0, 1] {
@@ -1192,10 +1192,10 @@ mod tests {
                 }
                 assert_eq!(stored, decoded);
 
-                for wrong in ["", "passphrase", "Passphrase"] {
-                    if wrong != passphrase {
+                for wrong in ["", "password", "Password"] {
+                    if wrong != password {
                         assert_eq!(
-                            KeyError::WrongPassphrase,
+                            KeyError::WrongPassword,
                             decode_key_file(&bytes, wrong).unwrap_err()
                         );
                     }
@@ -1205,16 +1205,16 @@ mod tests {
                     altered[position] = value;
                     assert_eq!(
                         KeyError::MalformedKeyFile,
-                        decode_key_file(&altered, passphrase).unwrap_err()
+                        decode_key_file(&altered, password).unwrap_err()
                     );
                 }
-                if !passphrase.is_empty() {
+                if !password.is_empty() {
                     for position in [2, 3] {
                         let mut altered = bytes.to_vec();
                         altered[position] ^= 1;
                         assert_eq!(
-                            KeyError::WrongPassphrase,
-                            decode_key_file(&altered, passphrase).unwrap_err()
+                            KeyError::WrongPassword,
+                            decode_key_file(&altered, password).unwrap_err()
                         );
                     }
                 }
@@ -1232,13 +1232,13 @@ mod tests {
         let path = directory.join("keys");
         let _ = fs::remove_file(&path);
 
-        let node = StoredNode::CoinType(coin_type_node("passphrase"));
-        write_key_file(&path, &node, "passphrase").unwrap();
+        let node = StoredNode::CoinType(coin_type_node("password"));
+        write_key_file(&path, &node, "password").unwrap();
         assert!(matches!(
-            write_key_file(&path, &node, "passphrase"),
+            write_key_file(&path, &node, "password"),
             Err(KeyError::KeyFileIo(_))
         ));
-        assert_eq!(node, read_key_file(&path, "passphrase").unwrap());
+        assert_eq!(node, read_key_file(&path, "password").unwrap());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

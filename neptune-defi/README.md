@@ -75,7 +75,7 @@ Then start the wallet while `neptune-defi` runs, with the same `--network` and
 ```
 neptune-defi-wallet --network main
 ```
-It asks for the phrase's passphrase, if it has one. On its first start it reads
+It asks for the phrase's password, if it has one. On its first start it reads
 the whole chain; `--birthday <HEIGHT>` starts at a later block.
 
 In another terminal, use the client:
@@ -110,7 +110,7 @@ not approved within 30 minutes is dropped. `always-allow <NAME>` lets a contract
 spend without approval, which can cost all the NPT of its account, and
 `always-allow <NAME> --off` ends that.
 
-If the 24-word phrase has a passphrase, then sending, consolidating, approving and
+If the 24-word phrase has a password, then sending, consolidating, approving and
 always allowing ask for it. A program that runs as your user of the operating
 system can still do much harm, so run a contract you do not trust as another user,
 and connect it to an account of a 24-word phrase that holds no more than it needs.
