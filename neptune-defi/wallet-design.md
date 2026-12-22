@@ -57,8 +57,9 @@ parties.
 
 - **`neptune-defi`** runs `neptune-core`, relays its notifications of blocks,
   transactions and proposals, and serves *plugins*: separate processes that
-  connect to it over a TCP socket on 127.0.0.1, authenticate with a cookie
-  that only the user can read, and open with a *handshake*, their first message.
+  connect to it over a TCP socket on 127.0.0.1, and open with a
+  *handshake*, in which the plugin and `neptune-defi` prove to each other that
+  they know a cookie that only the user can read. The cookie is never sent.
 - **A dapp** is a program that implements a protocol on top of Neptune Cash, of
   which `neptune-core` knows nothing. It may connect to `neptune-defi`, to
   `neptune-defi-wallet`, or to both. If it connects to `neptune-defi`, it is a

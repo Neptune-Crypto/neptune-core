@@ -919,11 +919,12 @@ is to accept a coinbase transaction someone else built (§4.9). So the index
 lives in the SOFuN plugin, a separate process that `neptune-defi` serves.
 `neptune-defi` spawns the node, receives its notifications of new blocks,
 mempool transactions and block proposals, and relays them to every plugin
-connected to it. A plugin proves that it runs as the user who started
-`neptune-defi` with a cookie that `neptune-defi` writes anew at every start,
-next to the node's own RPC cookie in its data directory, where only that user
-can read it. A plugin reads whatever else it needs from the node over
-JSON-RPC. The two facts the index needs from a block are fields of its
+connected to it. A plugin and `neptune-defi` prove to each other that they know
+a cookie that `neptune-defi` writes anew at every start, next to the node's own
+RPC cookie in its data directory, where only the user who started it can read
+it. The cookie itself is never sent, so a process of another user that listens in
+`neptune-defi`'s place does not learn it, and the plugin disconnects from it. A
+plugin reads whatever else it needs from the node over JSON-RPC. The two facts the index needs from a block are fields of its
 transaction kernel: the announcements it carries, and the removal records that
 tell which order UTXOs have just been spent. The plugin that fills orders is
 also the one that consults the index, so the index sits where it is used.

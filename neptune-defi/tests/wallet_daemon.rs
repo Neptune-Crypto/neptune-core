@@ -30,7 +30,6 @@ use neptune_defi::plugin::cookie_hex;
 use neptune_defi::plugin::Kind;
 use neptune_defi::plugin::Notification;
 use neptune_defi::plugin::ToPlugin;
-use neptune_defi::plugin::Welcome;
 use neptune_defi::vault::service;
 use neptune_defi::vault::service::VaultService;
 use neptune_defi::vault::vault_lock_script;
@@ -67,10 +66,8 @@ use serde_json::json;
 use serde_json::Value;
 use tasm_lib::prelude::Digest;
 use tasm_lib::triton_vm::prelude::BFieldCodec;
-use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
-use tokio::io::BufReader;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 use tokio::process::Child;
@@ -114,12 +111,12 @@ impl Setup {
             (cli.data_dir.clone().unwrap(), cli.listen_rpc.unwrap())
         };
         let data_directory = DataDirectory::get(Some(data_dir.clone()), NETWORK).unwrap();
-        cookie::write(&plugin::cookie_path(&data_directory)).unwrap();
+        let cookie = cookie::write(&plugin::cookie_path(&data_directory)).unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let defi = listener.local_addr().unwrap();
         let (notifications, _) = broadcast::channel(100);
-        tokio::spawn(serve_plugins(listener, rpc, notifications.clone()));
+        tokio::spawn(serve_plugins(listener, cookie, rpc, notifications.clone()));
         Self {
             state,
             data_directory,
@@ -169,26 +166,20 @@ impl Setup {
 /// Welcome every plugin, and send it the notifications.
 async fn serve_plugins(
     listener: TcpListener,
+    cookie: cookie::Cookie,
     rpc: SocketAddr,
     notifications: broadcast::Sender<Notification>,
 ) {
     loop {
-        let (stream, _) = listener.accept().await.unwrap();
+        let (mut stream, _) = listener.accept().await.unwrap();
         let mut notifications = notifications.subscribe();
         tokio::spawn(async move {
-            let (read, mut write) = stream.into_split();
-            let mut hello = String::new();
-            BufReader::new(read).read_line(&mut hello).await.unwrap();
-            let mut message = ToPlugin::Welcome(Welcome {
-                protocol: plugin::PROTOCOL_VERSION,
-                rpc,
-            });
+            plugin::admit(&mut stream, &cookie, rpc).await.unwrap();
             loop {
-                let line = serde_json::to_string(&message).unwrap() + "\n";
-                if write.write_all(line.as_bytes()).await.is_err() {
+                let message = ToPlugin::Notification(notifications.recv().await.unwrap());
+                if plugin::send(&mut stream, &message).await.is_err() {
                     return;
                 }
-                message = ToPlugin::Notification(notifications.recv().await.unwrap());
             }
         });
     }
