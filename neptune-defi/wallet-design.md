@@ -20,8 +20,8 @@ submits them to `neptune-core` over JSON-RPC.
 It reads `neptune-core` through namespaces that a node does not expose to the
 internet: the archival namespace, and the unrestricted limits of `--unsafe-rpc`
 (§3.3, §3.6). So it runs on the same host as `neptune-core`. It holds no user
-interface of its own: graphical wallets talk to it over a JSON-RPC interface of
-the kind through which they talk to `neptune-core` today (§6).
+interface of its own: graphical wallets connect to it over TCP and send it
+JSON-RPC requests (§6).
 
 Its seed is a phrase of 18 or of 24 BIP-39 words, and it is defined by two
 requirements, one for each length.
@@ -49,7 +49,7 @@ belongs to this wallet alone.
 
 The wallet itself knows NPT and nothing of any smart contract. The programs
 that do are *dapps* (§1.1), and every dapp that uses the wallet's coins connects
-to it over the same JSON-RPC interface (§4): `neptune-sofun`, which holds the
+to it in the same way, through `neptune-defi` (§4): `neptune-sofun`, which holds the
 vaults that issue vNPT as well as SOFuN's orders, and the token dapps of third
 parties.
 
@@ -636,8 +636,8 @@ defi wallet there are no SOFuN trades.
 ### 4.1 Two kinds of caller
 
 The *user's client*, such as a graphical wallet, connects to the port of
-`neptune-defi-wallet`, sends its cookie and calls the methods of the namespace
-`defi`. A *dapp* opens a session through `neptune-defi` (§4.2), proves that it
+`neptune-defi-wallet`, proves that it knows the cookie of `neptune-defi-wallet`
+(§6), and calls the methods of the namespace `defi`. A *dapp* opens a session through `neptune-defi` (§4.2), proves that it
 knows a token of its own, and calls the methods of the namespace `dapp`. Neither
 credential opens the other namespace. §6 lists the methods.
 
@@ -808,7 +808,7 @@ amounts of the NPT inputs that the wallet adds.
 These limits bind a program only if it cannot get around the interface, and one
 that runs as the same user of the operating system can, in two ways.
 
-- It can read the user's files, the wallet's cookie and an 18-word phrase's
+- It can read the user's files, the cookie of `neptune-defi-wallet` and an 18-word phrase's
   `wallet.dat` among them. An encrypted key file resists this. The cookie does
   not, but its reader can neither approve nor send without the password, if
   there is one.
@@ -1063,12 +1063,77 @@ A transaction retires before the mempool's age limit of 10 hours.
 
 ## 6. Interface
 
-The wallet daemon serves a JSON-RPC interface built like `neptune-core`'s, with
-`neptune-rpc`'s transport and its convention of namespaced methods, on a port of
-its configuration on 127.0.0.1. The user's client authenticates with a cookie in
-the wallet's directory that only the user can read. Graphical wallets are its
-clients, as they are `neptune-core`'s today; `neptune-defi-wallet-cli` is one
-more. No dapp uses this port.
+A *user's client* is a program with which the user operates
+`neptune-defi-wallet`. It connects over TCP to port 9803 of 127.0.0.1, unless
+`neptune-defi-wallet` is told to use another. No dapp uses this port.
+
+```
+browser page
+     |  HTTP
+web server      desktop wallet      neptune-defi-wallet-cli
+     |                 |                 |
+     +-----------------+-----------------+
+                       |  127.0.0.1:9803
+neptune-defi-wallet ------ neptune-defi ------ neptune-sofun
+                    plugin              plugin  \--- other dapps
+```
+
+**The connection.** The two exchange JSON objects, one per line, and begin with a
+handshake. It is the one between `neptune-defi` and a plugin, but its key is the
+cookie of `neptune-defi-wallet`, 32 random bytes in a file that only the user can
+read, which `neptune-defi-wallet` writes anew at every start.
+
+```
+client                                 neptune-defi-wallet
+   |-- hello: protocol, nonce C ----------->|
+   |<- challenge: protocol, nonce W, proof -|
+   |   checks the proof, else disconnects   |
+   |-- proof ------------------------------>|
+   |        checks the proof, else refuses  |
+   |<- welcome -----------------------------|
+   |-- JSON-RPC request ------------------->|
+   |<- JSON-RPC response -------------------|
+```
+```
+{"hello":{"protocol":1,"nonce":"…"}}
+{"challenge":{"protocol":1,"nonce":"…","proof":"…"}}
+{"proof":"…"}
+{"welcome":{}}
+{"jsonrpc":"2.0","id":1,"method":"defi_balance","params":[0]}
+{"jsonrpc":"2.0","id":1,"result":{…}}
+```
+
+A proof is HMAC-SHA256 under the cookie, of these lines: the name of its author,
+which is `neptune-defi-wallet` or `neptune-defi-wallet-client`; C; W; and the
+address and port of `neptune-defi-wallet`, which each side takes from its own end
+of the connection. So the cookie is never sent, a program without it is refused,
+and a client does not mistake another program that listens on the port, or that
+forwards the handshake from another port, for `neptune-defi-wallet`. The handshake
+takes at most 5 seconds, and a message has at most 64 MiB.
+
+The requests of one connection are answered one after another. A client that
+wants several answered at once opens several connections.
+
+**The web server.** A browser cannot open a TCP connection of this kind. So a
+wallet in the browser takes a web server, which is one more user's client:
+`neptune-defi-wallet` cannot tell which kind of client it serves. It is not
+written yet. It must do the following.
+
+- It runs on the user's machine as the user, serves the page on 127.0.0.1, and
+  passes the page's requests on to `neptune-defi-wallet`.
+- It authenticates the browser, since any website or program could otherwise send
+  it requests. At its start it opens a link such as
+  `http://127.0.0.1:9805/#<key>`. A browser does not send what follows the `#`, so
+  the page has the key without its crossing a connection, and proves with HMAC
+  that it knows it.
+- It refuses requests with another `Host` or `Origin` than its own.
+
+This does not protect the user from a false page. If the web server is not
+running, another program can listen on its port and serve a page that looks the
+same. So the user opens the page by the web server's link, not by a bookmark.
+
+The messages after the handshake are not encrypted. Whoever is allowed to capture
+packets on this machine can read them.
 
 An amount is a string that counts nau, as in `neptune-core`'s interface. Where a
 method takes an account, 0 is the default. The user's client calls these:
@@ -1275,8 +1340,8 @@ Each phase ends with its tests passing and is committed separately.
    the same inputs; a submission without an answer, then a restart, then a
    refusal, of a transaction confirmed meanwhile; a state that cannot be saved.
 8. **Daemon and client.** The `neptune-defi-wallet` binary on the driver, its
-   JSON-RPC interface and cookie, and `neptune-defi-wallet-cli`. Tests: every
-   method end to end on RegTest through the command line; a request without
+   interface and cookie, and `neptune-defi-wallet-cli`. Tests: every
+   method end to end on RegTest through the command line; a client without
    the cookie is refused, and so is one with a parameter the method does not
    know; a transaction can be cancelled until it is submitted; one that cannot
    be saved is reported and not sent; a wallet that has not caught up sends
@@ -1334,6 +1399,11 @@ Each phase ends with its tests passing and is committed separately.
     answer that `neptune-defi-wallet` did not write is an error; a token opens no
     session of another connection, and nothing on the port of the user's clients;
     a dapp cannot call the user's methods; a disconnected dapp's session ends.
+    *The user's clients* (§6). Tests: a client without the cookie is refused, and
+    so is an HTTP request; a handshake forwarded from another port fails, and the
+    client sends no proof; a proof of an earlier connection, or one that
+    `neptune-defi-wallet` sent, is refused; the cookie is never sent; both proofs
+    equal fixed vectors.
 14. **SOFuN.** `neptune-sofun` asks the wallet for its address, and the SOFuN
     proposer plugs into the wallet (§4), which takes the proposer side of
     `sofun-design.md` (its progress phase 3), and the secrets of §4.5. Tests: the

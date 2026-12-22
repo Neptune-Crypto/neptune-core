@@ -261,7 +261,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, args.port))
         .await
         .map_err(|error| format!("cannot listen on port {}: {error}", args.port))?;
-    let token = plugin::cookie_hex(&cookie::write(&api::cookie_path(&data_directory))?);
+    let cookie = cookie::write(&api::cookie_path(&data_directory))?;
 
     let settings = Settings {
         network: args.network,
@@ -275,7 +275,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let client = HttpClient::new(format!("http://{}", connection.rpc()));
     let (wallet, jobs) = Wallet::new(settings, client, driver);
     eprintln!(
-        "neptune-defi-wallet: serving JSON-RPC on {}",
+        "neptune-defi-wallet: serving the user's clients on {}",
         listener.local_addr()?
     );
 
@@ -283,7 +283,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     // of them ends, also if it panics.
     let server = tokio::spawn({
         let wallet = wallet.clone();
-        async move { wallet.serve(listener, &token).await }
+        async move { wallet.serve(listener, cookie).await }
     });
     let prover = tokio::spawn({
         let wallet = wallet.clone();
@@ -295,7 +295,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             eprintln!("neptune-defi-wallet: neptune-defi closed the connection");
             Ok(())
         }
-        result = server => Err(format!("the JSON-RPC server stopped: {result:?}").into()),
+        result = server => Err(format!("the server for clients stopped: {result:?}").into()),
         result = prover => Err(format!("the prover stopped: {result:?}").into()),
     }
 }

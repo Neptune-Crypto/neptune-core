@@ -1,7 +1,7 @@
 //! A cookie: a secret that only the user who started a program can read, which a
-//! client sends to prove it runs as that user. `neptune-defi` writes one for its
-//! plugins, and `neptune-defi-wallet` one for the clients of its JSON-RPC
-//! interface.
+//! client proves to know, and so to run as that user, without sending it.
+//! `neptune-defi` writes one for its plugins, and `neptune-defi-wallet` one for
+//! the user's clients.
 
 use std::fs;
 use std::io;

@@ -26,7 +26,6 @@ use neptune_defi::chain::ObservedBlock;
 use neptune_defi::cookie;
 use neptune_defi::driver::Driver;
 use neptune_defi::plugin;
-use neptune_defi::plugin::cookie_hex;
 use neptune_defi::plugin::relay::Relay;
 use neptune_defi::plugin::relay::ANSWER_LIMIT;
 use neptune_defi::plugin::server;
@@ -41,6 +40,7 @@ use neptune_defi::vault::VaultState;
 use neptune_defi::wallet::address::LockScriptHashAddress;
 use neptune_defi::wallet::api;
 use neptune_defi::wallet::api::TransactionStatus;
+use neptune_defi::wallet::client::UserClient;
 use neptune_defi::wallet::daemon::Failure;
 use neptune_defi::wallet::daemon::Job;
 use neptune_defi::wallet::daemon::Settings;
@@ -553,7 +553,7 @@ async fn an_imported_phrase_is_opened_by_its_password() {
 struct InProcess {
     wallet: Arc<Wallet<HttpClient>>,
     jobs: Option<mpsc::UnboundedReceiver<Job>>,
-    client: HttpClient,
+    client: Arc<UserClient>,
     address: SocketAddr,
     gate: watch::Sender<bool>,
     plugins: Plugins,
@@ -602,11 +602,12 @@ impl InProcess {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = wallet.clone();
-        tokio::spawn(async move { server.serve(listener, "token").await });
+        let cookie = rand::random();
+        tokio::spawn(async move { server.serve(listener, cookie).await });
         Self {
             wallet,
             jobs: Some(jobs),
-            client: HttpClient::with_bearer_token(format!("http://{address}"), "token"),
+            client: Arc::new(UserClient::connect(address, &cookie).await.unwrap()),
             address,
             gate,
             plugins: setup.plugins(),
@@ -638,12 +639,14 @@ impl InProcess {
     }
 
     async fn ok<R: serde::de::DeserializeOwned>(&self, method: &str, params: Value) -> R {
-        let result = self.client.call(method, params).await.unwrap();
-        serde_json::from_value(result).unwrap()
+        self.client.call(method, params).await.unwrap()
     }
 
-    async fn refused(&self, method: &str, params: Value) -> JsonError {
-        self.client.call(method, params).await.unwrap_err()
+    async fn refused(&self, method: &str, params: Value) -> Failure {
+        match self.client.call::<Value>(method, params).await {
+            Err(CallError::Refused(failure)) => failure,
+            other => panic!("{method} is not refused: {other:?}"),
+        }
     }
 
     async fn send(&self) -> Digest {
@@ -797,7 +800,10 @@ async fn a_reorganization_too_deep_to_follow_is_scanned_again() {
     assert!(fresh.balance().await.available.0 > NativeCurrencyAmount::coins(0));
     let history = |wallet: &InProcess| {
         let client = wallet.client.clone();
-        async move { client.call("defi_history", json!([])).await.unwrap() }
+        async move {
+            let history: Value = client.call("defi_history", json!([])).await.unwrap();
+            history
+        }
     };
     assert_eq!(history(&fresh).await, history(&reorganized).await);
 }
@@ -812,19 +818,9 @@ async fn requests_without_the_cookie_and_malformed_ones_are_refused() {
     let wallet = InProcess::new(&setup, driver, setup.data_dir.join("state")).await;
     wallet.follow().await;
 
-    let url = format!("http://{}", wallet.address);
     let payments = json!([{ "address": elsewhere(), "amount": "1" }]);
-    for client in [
-        HttpClient::new(url.clone()),
-        HttpClient::with_bearer_token(url.clone(), "other"),
-        HttpClient::with_bearer_token(url.clone(), ""),
-    ] {
-        let error = client.call("defi_send", json!([payments])).await;
-        assert!(
-            matches!(&error, Err(JsonError::HttpError { message }) if message.contains("401")),
-            "{error:?}"
-        );
-    }
+    let other = UserClient::connect(wallet.address, &rand::random()).await;
+    assert!(other.is_err());
 
     for (method, params, code) in [
         ("defi_steal", json!([]), -32601),
@@ -1346,7 +1342,7 @@ async fn accounts_are_apart() {
         async move {
             eventually(&format!("{expected:?}"), || async {
                 let accounts = client.call("defi_accounts", json!([])).await.unwrap();
-                (available(serde_json::from_value(accounts).unwrap()) == expected).then_some(())
+                (available(accounts) == expected).then_some(())
             })
             .await;
         }
@@ -1454,8 +1450,8 @@ async fn a_dapp_spends_only_what_the_user_allows() {
         let client = client.clone();
         async move {
             eventually(&format!("{amount} in account {account}"), || async {
-                let balance = client.call("defi_balance", json!([account])).await.ok()?;
-                let balance: api::Balance = serde_json::from_value(balance).unwrap();
+                let balance: api::Balance =
+                    client.call("defi_balance", json!([account])).await.ok()?;
                 (balance.available.0 == amount).then_some(())
             })
             .await;
@@ -1517,13 +1513,9 @@ async fn a_dapp_spends_only_what_the_user_allows() {
         let opened = Dapp::open(&wallet.plugins, &wallet.name, name, account, token_file);
         assert!(opened.await.is_err(), "{name} in {account}");
     }
-    let token = cookie_hex(&std::fs::read(&in_first.token_file).unwrap());
-    let client = HttpClient::with_bearer_token(format!("http://{}", wallet.address), &token);
-    let error = client.call("dapp_receivingAddress", json!([])).await;
-    assert!(
-        matches!(&error, Err(JsonError::HttpError { message }) if message.contains("401")),
-        "{error:?}"
-    );
+    let token = std::fs::read(&in_first.token_file).unwrap();
+    let client = UserClient::connect(wallet.address, &token.try_into().unwrap()).await;
+    assert!(client.is_err());
 
     // One type script belongs to one dapp in each account.
     let vnpt_hash = Vault::vnpt().hash();

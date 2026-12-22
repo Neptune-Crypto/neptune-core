@@ -1,11 +1,12 @@
 //! The JSON-RPC interface of `neptune-defi-wallet`: where it is served, and the
 //! parameters and results of its methods.
 //!
-//! The interface follows `neptune-core`'s: a method is called by a `POST` of a
-//! JSON-RPC request to `/`, its parameters are an array or an object, and an
-//! amount is a string that counts nau. Every request carries the cookie of
-//! `neptune-defi-wallet`, in hex, as its bearer token, and calls one of the
-//! methods `defi_*`. Where a method takes an account, account 0 is the default.
+//! The user's client connects over TCP and proves that it knows the cookie of
+//! `neptune-defi-wallet`, as [`UserClient`](super::client::UserClient) does. It
+//! then sends JSON-RPC requests, one per line, that call the methods `defi_*`. As
+//! in `neptune-core`'s interface, the parameters are an array or an object, and
+//! an amount is a string that counts nau. Where a method takes an account,
+//! account 0 is the default.
 //!
 //! A dapp calls the methods `dapp_*`, which concern the account it is connected
 //! to, not here but through `neptune-defi`, in a
@@ -43,8 +44,9 @@ pub fn wallet_directory(data_directory: &DataDirectory) -> PathBuf {
     data_directory.root_dir_path().join("defi-wallet")
 }
 
-/// The file that holds the cookie every request carries. The wallet writes a
-/// new one at every start, and only the user can read it.
+/// The file that holds the cookie that a user's client proves to know, as 32
+/// bytes. `neptune-defi-wallet` writes a new one at every start, and only the
+/// user can read it.
 pub fn cookie_path(data_directory: &DataDirectory) -> PathBuf {
     wallet_directory(data_directory).join(".cookie")
 }

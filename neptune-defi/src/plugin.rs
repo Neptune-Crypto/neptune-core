@@ -69,6 +69,7 @@ use std::time::Duration;
 use hmac::Hmac;
 use hmac::Mac;
 use neptune_primitives::data_directory::DataDirectory;
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Sha256;
@@ -116,11 +117,11 @@ pub type Nonce = [u8; 32];
 /// A proof of knowing the cookie.
 pub type Proof = [u8; 32];
 
-/// How long a plugin has, after connecting, to complete the handshake.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a program has, after connecting, to complete the handshake.
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The most bytes of a plugin's handshake that `neptune-defi` reads.
-const MAX_HANDSHAKE_LENGTH: u64 = 64 * 1024;
+/// The most bytes of a handshake that the listener reads.
+pub(crate) const MAX_HANDSHAKE_LENGTH: u64 = 64 * 1024;
 
 /// The longest message after the handshake, in bytes. The witness of a type
 /// script, in hex, takes megabytes.
@@ -243,15 +244,16 @@ pub struct Challenge {
     pub proof: Proof,
 }
 
-/// What both sides of a handshake prove their knowledge of the cookie over.
-#[derive(Debug, Clone, Copy)]
-struct Transcript<'a> {
-    cookie: &'a Cookie,
-    plugin_nonce: Nonce,
-    defi_nonce: Nonce,
+/// What both sides of a handshake prove their knowledge of a cookie over. One
+/// side, such as a plugin, opened the connection, and the other listens.
+#[derive(Clone, Copy)]
+pub(crate) struct Transcript<'a> {
+    pub(crate) cookie: &'a Cookie,
+    pub(crate) opener_nonce: Nonce,
+    pub(crate) listener_nonce: Nonce,
 
-    /// `neptune-defi`'s end of the connection.
-    address: SocketAddr,
+    /// The listener's end of the connection.
+    pub(crate) address: SocketAddr,
 }
 
 impl Transcript<'_> {
@@ -260,8 +262,8 @@ impl Transcript<'_> {
     fn mac(&self, role: &str, rest: &str) -> Hmac<Sha256> {
         let text = format!(
             "{role}\n{}\n{}\n{}{rest}",
-            cookie_hex(&self.plugin_nonce),
-            cookie_hex(&self.defi_nonce),
+            cookie_hex(&self.opener_nonce),
+            cookie_hex(&self.listener_nonce),
             self.address,
         );
         <Hmac<Sha256> as Mac>::new_from_slice(self.cookie)
@@ -269,17 +271,25 @@ impl Transcript<'_> {
             .chain_update(text)
     }
 
+    /// The proof that `role` knows the cookie, over nothing else.
+    pub(crate) fn proof(&self, role: &str) -> Proof {
+        self.mac(role, "").finalize().into_bytes().into()
+    }
+
+    /// Whether `proof` is that of `role`, compared in constant time.
+    pub(crate) fn is_proof(&self, role: &str, proof: &Proof) -> bool {
+        self.mac(role, "").verify_slice(proof).is_ok()
+    }
+
     /// The MAC with which `neptune-defi` proves that it knows the cookie, and
     /// that `neptune-core` serves JSON-RPC on `rpc`.
     fn of_defi(&self, rpc: SocketAddr) -> Hmac<Sha256> {
         self.mac("neptune-defi", &format!("\n{rpc}"))
     }
-
-    /// The MAC with which the plugin proves that it knows the cookie.
-    fn of_plugin(&self) -> Hmac<Sha256> {
-        self.mac("neptune-plugin", "")
-    }
 }
+
+/// What a plugin's proof begins with.
+const PLUGIN_ROLE: &str = "neptune-plugin";
 
 /// What a plugin asks of another, as the answerer gets it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -532,8 +542,8 @@ pub async fn connect(
     };
     let transcript = Transcript {
         cookie: &cookie,
-        plugin_nonce: nonce,
-        defi_nonce: challenge.nonce,
+        opener_nonce: nonce,
+        listener_nonce: challenge.nonce,
         address,
     };
     transcript
@@ -541,7 +551,7 @@ pub async fn connect(
         .verify_slice(&challenge.proof)
         .map_err(|_| ConnectError::WrongCookie(address))?;
 
-    let proof = transcript.of_plugin().finalize().into_bytes().into();
+    let proof = transcript.proof(PLUGIN_ROLE);
     send(&mut stream, &FromPlugin::Proof(proof)).await?;
     match receive_in_handshake(&mut stream).await? {
         ToPlugin::Welcome {} => Ok(Connection::new(challenge.rpc, stream)),
@@ -616,13 +626,13 @@ async fn check(stream: &mut TcpStream, cookie: &Cookie, rpc: SocketAddr) -> Resu
 
     let transcript = Transcript {
         cookie,
-        plugin_nonce: hello.nonce,
-        defi_nonce: rand::random(),
+        opener_nonce: hello.nonce,
+        listener_nonce: rand::random(),
         address,
     };
     let challenge = ToPlugin::Challenge(Challenge {
         protocol: PROTOCOL_VERSION,
-        nonce: transcript.defi_nonce,
+        nonce: transcript.listener_nonce,
         rpc,
         proof: transcript.of_defi(rpc).finalize().into_bytes().into(),
     });
@@ -635,16 +645,16 @@ async fn check(stream: &mut TcpStream, cookie: &Cookie, rpc: SocketAddr) -> Resu
         Ok(_) => return Err("not a proof, but another message".to_owned()),
         Err(error) => return Err(format!("not a proof: {error}")),
     };
-    transcript
-        .of_plugin()
-        .verify_slice(&proof)
-        .map_err(|_| "wrong cookie".to_owned())?;
-
+    if !transcript.is_proof(PLUGIN_ROLE, &proof) {
+        return Err("wrong cookie".to_owned());
+    }
     Ok(hello)
 }
 
-/// The next line from a plugin in its handshake, as a message.
-async fn read_message(read: &mut (impl AsyncBufRead + Unpin)) -> Result<FromPlugin, String> {
+/// The next line of a handshake, as a message.
+pub(crate) async fn read_message<M: DeserializeOwned>(
+    read: &mut (impl AsyncBufRead + Unpin),
+) -> Result<M, String> {
     let mut line = String::new();
     read.read_line(&mut line)
         .await
@@ -970,8 +980,8 @@ mod tests {
         let cookie = std::array::from_fn(|i| i as u8);
         let transcript = Transcript {
             cookie: &cookie,
-            plugin_nonce: [0x11; 32],
-            defi_nonce: [0x22; 32],
+            opener_nonce: [0x11; 32],
+            listener_nonce: [0x22; 32],
             address: "127.0.0.1:9802".parse().unwrap(),
         };
         let hex = |mac: Hmac<Sha256>| cookie_hex(&mac.finalize().into_bytes());
@@ -981,7 +991,7 @@ mod tests {
         );
         assert_eq!(
             "7c9d7cdddcf2c2a84266b981e31c83823b319300e3f3dcd5847618eb7cde3b28",
-            hex(transcript.of_plugin())
+            cookie_hex(&transcript.proof(PLUGIN_ROLE))
         );
     }
 
@@ -1050,8 +1060,8 @@ mod tests {
             let rpc = RPC.parse().unwrap();
             let transcript = Transcript {
                 cookie,
-                plugin_nonce: hello.nonce,
-                defi_nonce: nonce,
+                opener_nonce: hello.nonce,
+                listener_nonce: nonce,
                 address,
             };
             Challenge {

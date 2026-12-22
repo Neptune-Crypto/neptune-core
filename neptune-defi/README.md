@@ -13,8 +13,8 @@ This crate builds five programs:
   step with the chain and has `neptune-core` fill the best order in every
   block it composes. It also turns NPT into vaulted NPT (vNPT) and back.
 - `neptune-sofun-cli`, the command-line client for vNPT.
-- `neptune-defi-wallet`, the wallet plugin, a daemon that serves wallets over
-  JSON-RPC.
+- `neptune-defi-wallet`, the wallet plugin, a daemon that serves graphical wallets
+  and other clients of the user.
 - `neptune-defi-wallet-cli`, its command-line client.
 
 ## Installing
@@ -94,10 +94,11 @@ account a command is about. The phrase alone restores them all.
 `send` returns at once, and the wallet then proves the transaction, which takes
 minutes, and submits it. `history` shows how far it is.
 
-Graphical wallets reach the wallet as the client does: by JSON-RPC on
-`127.0.0.1:9803`, with the hex of the 32 bytes in `defi-wallet/.cookie`, in
-`neptune-core`'s data directory, as the bearer token. `src/wallet/api.rs`
-documents the methods' parameters and results.
+Graphical wallets reach `neptune-defi-wallet` as the client does: over TCP on
+`127.0.0.1:9803`. They prove that they know the cookie in `defi-wallet/.cookie`,
+in `neptune-core`'s data directory, without sending it, and then send JSON-RPC
+requests, one per line. `src/wallet/client.rs` documents the connection, and
+`src/wallet/api.rs` the methods' parameters and results.
 
 A dapp is a program that implements a protocol on top of Neptune Cash, of which
 `neptune-core` knows nothing. It can use the coins of one account of the wallet

@@ -1,23 +1,22 @@
 //! `neptune-defi-wallet-cli`, a command-line client of `neptune-defi-wallet`.
 
 use std::error::Error;
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
 use clap::Subcommand;
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
-use neptune_defi::plugin::cookie_hex;
 use neptune_defi::wallet::api;
 use neptune_defi::wallet::api::TransactionStatus;
+use neptune_defi::wallet::client::UserClient;
 use neptune_defi::wallet::keys::ask;
+use neptune_defi::wallet::session::CallError;
 use neptune_primitives::data_directory::DataDirectory;
 use neptune_primitives::network::Network;
 use neptune_primitives::timestamp::Timestamp;
-use neptune_rpc_api::api::client::transport::Transport;
 use neptune_rpc_api::model::common::RpcNativeCurrencyAmount;
-use neptune_rpc_api::model::json::JsonError;
-use neptune_rpc_client::http::HttpClient;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::json;
@@ -150,7 +149,7 @@ async fn main() -> ExitCode {
     }
 }
 
-struct Client(HttpClient);
+struct Client(UserClient);
 
 impl Client {
     /// The password, if the wallet has one, which the user types.
@@ -168,15 +167,13 @@ impl Client {
         method: &str,
         params: impl Serialize,
     ) -> Result<R, Box<dyn Error>> {
-        let result = self.0.call(method, serde_json::to_value(params)?).await;
-        let value = result.map_err(|error| match error {
-            JsonError::Custom { message, .. } => message,
-            JsonError::ConnectionFailed { message } => {
-                format!("cannot reach neptune-defi-wallet; is it running? {message}")
+        self.0.call(method, params).await.map_err(|error| {
+            match error {
+                CallError::Refused(failure) => failure.to_string(),
+                error @ CallError::Unanswered(_) => error.to_string(),
             }
-            error => error.to_string(),
-        })?;
-        Ok(serde_json::from_value(value)?)
+            .into()
+        })
     }
 }
 
@@ -189,10 +186,13 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             cookie_path.display()
         )
     })?;
-    let client = Client(HttpClient::with_bearer_token(
-        format!("http://127.0.0.1:{}", args.port),
-        &cookie_hex(&cookie),
-    ));
+    let cookie = cookie
+        .try_into()
+        .map_err(|_| format!("{} does not hold 32 bytes", cookie_path.display()))?;
+    let client = UserClient::connect((Ipv4Addr::LOCALHOST, args.port).into(), &cookie)
+        .await
+        .map_err(|error| format!("cannot reach neptune-defi-wallet; is it running? {error}"))?;
+    let client = Client(client);
     let fee = |fee: Option<NativeCurrencyAmount>| fee.map(RpcNativeCurrencyAmount::from);
     let account = args.account;
 

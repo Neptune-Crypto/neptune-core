@@ -10,16 +10,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::DefaultBodyLimit;
-use axum::extract::State;
-use axum::http::header::AUTHORIZATION;
-use axum::http::HeaderMap;
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use axum::response::Response;
-use axum::routing::post;
-use axum::Json;
-use axum::Router;
 use neptune_consensus::transaction::primitive_witness::PrimitiveWitness;
 use neptune_consensus::transaction::utxo::Coin;
 use neptune_consensus::type_scripts::known_type_scripts::is_known_type_script;
@@ -44,7 +34,9 @@ use tasm_lib::prelude::Tip5;
 use tasm_lib::triton_vm::prelude::bfe;
 use tasm_lib::triton_vm::prelude::BFieldCodec;
 use tasm_lib::triton_vm::prelude::BFieldElement;
+use tokio::io::BufReader;
 use tokio::net::TcpListener;
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::Mutex;
@@ -56,6 +48,7 @@ use super::build;
 use super::build::Draft;
 use super::build::Recipient;
 use super::build::Signer;
+use super::client;
 use super::keys::read_key_file;
 use super::keys::CoinTypeNode;
 use super::keys::StateKey;
@@ -84,6 +77,9 @@ use crate::driver::DriverError;
 use crate::driver::RpcChain;
 use crate::plugin;
 use crate::plugin::cookie_hex;
+use crate::plugin::read_line;
+use crate::plugin::send;
+use crate::plugin::server::ACCEPT_RETRY_DELAY;
 use crate::plugin::Answer;
 use crate::plugin::ConnectError;
 use crate::plugin::Event;
@@ -99,10 +95,6 @@ pub const APPROVAL_LIMIT: Timestamp = Timestamp::minutes(30);
 
 /// How long the wallet waits for a dapp to describe its coins.
 const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// The longest request. The witness of a type script, in hex, is longer than
-/// `axum` takes by default.
-const MAX_REQUEST_LEN: usize = 64 << 20;
 
 /// What a [`Wallet`] is given.
 #[derive(Debug)]
@@ -1143,15 +1135,51 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         Ok(self.sessions.lock().unwrap().open(request, token, hash))
     }
 
-    /// Serve the JSON-RPC interface on `listener` to the user's clients, whose
-    /// bearer token is `token`.
-    pub async fn serve(self: Arc<Self>, listener: TcpListener, token: &str) -> io::Result<()> {
-        let cookie: Arc<str> = token.into();
-        let app = Router::new()
-            .route("/", post(handle))
-            .layer(DefaultBodyLimit::max(MAX_REQUEST_LEN))
-            .with_state((self, cookie));
-        axum::serve(listener, app).await
+    /// Serve the interface of [`super::api`] on `listener` to the user's clients,
+    /// which prove that they know `cookie`. This does not end.
+    pub async fn serve(self: Arc<Self>, listener: TcpListener, cookie: Cookie) {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let wallet = self.clone();
+                    tokio::spawn(async move { wallet.serve_client(stream, &cookie).await });
+                }
+                Err(error) => {
+                    eprintln!("neptune-defi-wallet: cannot accept a client: {error}");
+                    tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                }
+            }
+        }
+    }
+
+    /// Answer the requests on `stream`, one after another, until the client
+    /// disconnects or sends a line that is too long or not text. A request that
+    /// has arrived is carried out even if the client disconnects.
+    async fn serve_client(&self, mut stream: TcpStream, cookie: &Cookie) {
+        if let Err(reason) = client::admit(&mut stream, cookie).await {
+            eprintln!("neptune-defi-wallet: refused a client: {reason}");
+            return;
+        }
+        let mut stream = BufReader::new(stream);
+        while let Ok(Some(line)) = read_line(&mut stream).await {
+            let response = self.respond(&line).await;
+            if send(&mut stream, &response).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// The JSON-RPC response to `request`.
+    async fn respond(&self, request: &str) -> Value {
+        self.inner.lock().await.drop_expired();
+        let (id, result) = match serde_json::from_str(request) {
+            Ok(Request { method, params, id }) => (id, self.call(&method, params).await),
+            Err(error) => (Value::Null, Err(Failure::new(Failure::PARSE_ERROR, error))),
+        };
+        match result {
+            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": error }),
+        }
     }
 }
 
@@ -1420,35 +1448,6 @@ struct Request {
     params: Value,
     #[serde(default)]
     id: Value,
-}
-
-/// Answer one request, if it carries the cookie.
-///
-/// A web page that the user visits can post to the port, but cannot know the
-/// cookie.
-async fn handle<C: RpcApi + Clone + Send + Sync + 'static>(
-    State((wallet, cookie)): State<(Arc<Wallet<C>>, Arc<str>)>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
-    let token = headers
-        .get(AUTHORIZATION)
-        .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
-        .unwrap_or_default();
-    if token != cookie.as_bytes() {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    wallet.inner.lock().await.drop_expired();
-
-    let (id, result) = match serde_json::from_slice::<Request>(&body) {
-        Ok(Request { method, params, id }) => (id, wallet.call(&method, params).await),
-        Err(error) => (Value::Null, Err(Failure::new(Failure::PARSE_ERROR, error))),
-    };
-    let response = match result {
-        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-        Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": error }),
-    };
-    Json(response).into_response()
 }
 
 #[cfg(test)]

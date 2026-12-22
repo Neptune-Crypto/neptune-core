@@ -3,6 +3,7 @@
 pub mod address;
 pub mod api;
 pub mod build;
+pub mod client;
 pub mod daemon;
 pub mod keys;
 pub mod prove;

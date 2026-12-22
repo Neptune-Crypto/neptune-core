@@ -257,13 +257,13 @@ impl Sessions {
     }
 }
 
-/// Why a dapp's call gave no result.
+/// Why a call gave no result, of a dapp or of a user's client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallError {
     /// `neptune-defi-wallet` refused the call.
     Refused(Failure),
 
-    /// There is no answer that `neptune-defi-wallet` proved to be its own, so the
+    /// There is no answer that is known to be from `neptune-defi-wallet`, so the
     /// call may or may not have been carried out.
     Unanswered(String),
 }
