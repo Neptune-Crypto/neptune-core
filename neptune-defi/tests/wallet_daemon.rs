@@ -10,8 +10,6 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::http::HeaderMap;
-use axum::Json;
 use neptune_cash::api::export::GlobalStateLock;
 use neptune_consensus::proof_abstractions::tasm::program::TritonProgram;
 use neptune_consensus::transaction::lock_script::LockScriptAndWitness;
@@ -30,6 +28,7 @@ use neptune_defi::plugin;
 use neptune_defi::plugin::relay::Relay;
 use neptune_defi::plugin::relay::ANSWER_LIMIT;
 use neptune_defi::plugin::server;
+use neptune_defi::plugin::Event;
 use neptune_defi::plugin::Kind;
 use neptune_defi::plugin::Notification;
 use neptune_defi::vault::service;
@@ -55,8 +54,12 @@ use neptune_defi::wallet::keys::Phrase;
 use neptune_defi::wallet::keys::SeedManager;
 use neptune_defi::wallet::keys::StoredNode;
 use neptune_defi::wallet::scan::Scanner;
+use neptune_defi::wallet::session;
+use neptune_defi::wallet::session::Answerer;
+use neptune_defi::wallet::session::Asker;
 use neptune_defi::wallet::session::CallError;
 use neptune_defi::wallet::session::DappSession;
+use neptune_defi::wallet::session::Sessions;
 use neptune_defi::wallet::session::WALLET;
 use neptune_defi::wallet::state::load;
 use neptune_defi::wallet::state::Accounts;
@@ -64,9 +67,7 @@ use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::data_directory::DataDirectory;
 use neptune_primitives::mast_hash::MastHash;
 use neptune_primitives::timestamp::Timestamp;
-use neptune_rpc_api::api::client::transport::Transport;
 use neptune_rpc_api::model::common::RpcBFieldElements;
-use neptune_rpc_api::model::json::JsonError;
 use neptune_rpc_api::model::wallet::transaction::RpcCoin;
 use neptune_rpc_client::http::HttpClient;
 use neptune_wallet::address::generation_address::GenerationSpendingKey;
@@ -915,12 +916,48 @@ fn vnpt_witness(drafted: &api::Drafted) -> RpcBFieldElements {
     witness.encode().into()
 }
 
-/// A dapp's server, which describes vNPT to whoever has its token.
-async fn describe(headers: HeaderMap, Json(request): Json<Value>) -> Json<Value> {
-    assert_eq!("Bearer dapp-token", headers["authorization"]);
-    assert_eq!("dapp_describe", request["method"]);
-    let coins: Vec<api::OtherCoins> =
-        serde_json::from_value(request["params"]["coins"].clone()).unwrap();
+/// A dapp that describes vNPT to `neptune-defi-wallet`.
+struct Describer {
+    sessions: std::sync::Mutex<Sessions>,
+    token_file: PathBuf,
+}
+
+impl Answerer for Describer {
+    const ASKER: Asker = Asker::Wallet;
+
+    fn sessions(&self) -> &std::sync::Mutex<Sessions> {
+        &self.sessions
+    }
+
+    async fn token(&self, dapp: &str, account: u32) -> Result<Cookie, String> {
+        assert_eq!((DAPP, 0), (dapp, account));
+        Ok(std::fs::read(&self.token_file).unwrap().try_into().unwrap())
+    }
+
+    async fn call(
+        &self,
+        _: &Cookie,
+        _: u32,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, Failure> {
+        assert_eq!("dapp_describe", method);
+        Ok(describe(serde_json::from_value(params).unwrap()))
+    }
+}
+
+/// Have `answerer` answer the requests that arrive on `plugin`.
+fn answer_on<A: Answerer>(mut plugin: plugin::Connection, answerer: Arc<A>) {
+    tokio::spawn(async move {
+        while let Some(event) = plugin.next().await.unwrap() {
+            if let Event::Request(request) = event {
+                session::answer(&answerer, request, plugin.requester());
+            }
+        }
+    });
+}
+
+fn describe(api::DescribeRequest { coins }: api::DescribeRequest) -> Value {
     let descriptions: Vec<_> = coins
         .iter()
         .map(|coins| {
@@ -936,7 +973,7 @@ async fn describe(headers: HeaderMap, Json(request): Json<Value>) -> Json<Value>
             format!("{} vNPT", tokens.sum::<NativeCurrencyAmount>())
         })
         .collect();
-    Json(json!({ "jsonrpc": "2.0", "id": request["id"], "result": descriptions }))
+    json!(descriptions)
 }
 
 /// A dapp connected to an account.
@@ -1056,8 +1093,8 @@ impl InProcess {
 
 /// A dapp deposits NPT for vNPT, sends some of the vNPT to another wallet
 /// and withdraws the rest from its vault, and a block confirms each of the
-/// three. It does so before it runs a server, and the wallet then shows the
-/// vNPT's state; once it runs one, the wallet shows the server's description.
+/// three. It does so before it answers any call, and the wallet then shows the
+/// vNPT's state; once it answers, the wallet shows its description.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dapp_deposits_sends_and_withdraws() {
     let setup = Setup::new().await;
@@ -1106,14 +1143,11 @@ async fn a_dapp_deposits_sends_and_withdraws() {
     let vault_leaf = block.first_leaf_index + u64::try_from(position).unwrap();
 
     // Send 3 and keep 7.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let app = axum::Router::new().route("/", axum::routing::post(describe));
-    tokio::spawn(async move { axum::serve(listener, app).await });
-    let server = json!({ "port": port, "token": "dapp-token" });
-    let _: api::Registered = dapp
-        .ok("dapp_register", json!([DAPP, type_scripts, server]))
-        .await;
+    let describer = Describer {
+        sessions: Default::default(),
+        token_file: dapp.token_file.clone(),
+    };
+    answer_on(wallet.plugins.connect(DAPP).await, Arc::new(describer));
     let description = |amount| Some(format!("{} vNPT", npt(amount)));
     assert_eq!(description(10), wallet.tokens().await[0].1);
     let [held] = dapp.utxos().await.try_into().unwrap();
@@ -1241,7 +1275,6 @@ async fn a_dapps_mistakes_are_refused() {
     for params in [
         json!(["another", [vnpt_hash]]),
         json!(["another", [native_hash]]),
-        json!(["another", [], { "port": 1, "token": "a\nb" }]),
         json!([DAPP, []]),
     ] {
         let error = another.refused("dapp_register", params.clone()).await;
@@ -1779,31 +1812,24 @@ async fn the_vault_service_deposits_sends_and_withdraws() {
     wallet.follow().await;
     wallet.start_prover();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let sofun = wallet.plugins.connect("sofun").await;
+    let sofun = wallet.plugins.connect(service::DAPP).await;
     let settings = service::Settings {
         requester: sofun.requester(),
         wallet_directory: setup.data_dir.clone(),
-        server: api::DappServer {
-            port: address.port(),
-            token: "service-token".to_owned(),
-        },
         birthday: BlockHeight::genesis(),
         depth: 10,
     };
     let vaults = VaultService::new(settings, HttpClient::new(format!("http://{}", setup.rpc)));
-    tokio::spawn(vaults.clone().serve(listener));
-    let url = format!("http://{address}");
-    let client = HttpClient::with_bearer_token(url.clone(), "service-token");
-    let stranger = HttpClient::with_bearer_token(url, "guess");
+    answer_on(sofun, vaults.clone());
 
     let nau = |amount| npt(amount).to_nau().to_string();
+    let client = wallet.client.clone();
     let ask = |method: &'static str, params: Value| {
         let client = client.clone();
         async move {
-            let asked = client.call(method, params).await?;
-            Ok::<_, JsonError>(serde_json::from_value::<service::Asked>(asked).unwrap().id)
+            let params = json!(["sofun", 0, method, params]);
+            let asked: service::Asked = client.call("defi_askDapp", params).await?;
+            Ok::<_, CallError>(asked.id)
         }
     };
     // The user approves what waits, and the node confirms it.
@@ -1832,8 +1858,8 @@ async fn the_vault_service_deposits_sends_and_withdraws() {
                 largest_vault: npt(largest_vault).into(),
             };
             eventually(&format!("{expected:?}"), || async {
-                let balance = client.call("vault_balance", json!([])).await.unwrap();
-                let balance: service::Balance = serde_json::from_value(balance).unwrap();
+                let params = json!(["sofun", 0, "vault_balance"]);
+                let balance: service::Balance = client.call("defi_askDapp", params).await.unwrap();
                 (balance == expected).then_some(())
             })
             .await;
@@ -1867,7 +1893,8 @@ async fn the_vault_service_deposits_sends_and_withdraws() {
     let following = vaults.clone();
     tokio::spawn(async move { following.follow().await });
     holds(10, 10).await;
-    assert!(stranger.call("vault_balance", json!([])).await.is_err());
+    let no_method = ask("vault_steal", json!([])).await.unwrap_err();
+    assert!(matches!(no_method, CallError::Refused(failure) if failure.code() == -32601));
     ask("vault_deposit", json!([nau(6)])).await.unwrap();
     approve().await;
     holds(16, 10).await;
@@ -1913,13 +1940,11 @@ async fn neptune_sofun_works_through_the_command_line() {
     let setup = Setup::new().await;
     let user = Programs::new(&setup).await;
     let _wallet = user.start_wallet("").await;
-    let port = free_port().await;
     let command = |program: &str| {
         let mut command = Command::new(program);
         command
             .args(["--network", "regtest", "--data-dir"])
             .arg(&setup.data_dir)
-            .arg(format!("--port={port}"))
             .kill_on_drop(true);
         command
     };
@@ -1931,16 +1956,17 @@ async fn neptune_sofun_works_through_the_command_line() {
         .unwrap();
     let sofun = |args: &'static [&'static str]| {
         let mut command = command(env!("CARGO_BIN_EXE_neptune-sofun-cli"));
+        command.arg(format!("--port={}", user.port));
         async move { result(command.args(args).output().await.unwrap()) }
     };
 
-    eventually("neptune-sofun says that it is not connected", || async {
-        let (success, output) = sofun(&["balance"]).await;
-        assert!(!success, "{output}");
-        output.contains("connect sofun").then_some(())
+    let (success, error) = sofun(&["balance"]).await;
+    assert!(!success && error.contains("connect sofun"), "{error}");
+    user.ok(&["connect", "sofun"]).await;
+    eventually("neptune-sofun answers", || async {
+        sofun(&["balance"]).await.0.then_some(())
     })
     .await;
-    user.ok(&["connect", "sofun"]).await;
     let (success, error) = sofun(&["deposit", "."]).await;
     assert!(!success && error.contains("not an amount"), "{error}");
 

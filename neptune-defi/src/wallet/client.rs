@@ -37,8 +37,10 @@
 //! answered at once opens several connections.
 
 use std::io;
+use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 
+use neptune_primitives::data_directory::DataDirectory;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde::Serialize;
@@ -49,6 +51,7 @@ use tokio::io::BufReader;
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
+use super::api;
 use super::approval::prove;
 use super::session::CallError;
 use super::session::Outcome;
@@ -122,6 +125,24 @@ struct Open {
 }
 
 impl UserClient {
+    /// Connect to the `neptune-defi-wallet` that runs on this machine, listens on
+    /// `port`, and keeps its files in `data_directory`. The error is for the user.
+    pub async fn open(data_directory: &DataDirectory, port: u16) -> Result<Self, String> {
+        let path = api::cookie_path(data_directory);
+        let cookie = std::fs::read(&path).map_err(|error| {
+            format!(
+                "cannot read neptune-defi-wallet's cookie in {}; is it running? {error}",
+                path.display()
+            )
+        })?;
+        let cookie = cookie
+            .try_into()
+            .map_err(|_| format!("{} does not hold 32 bytes", path.display()))?;
+        Self::connect((Ipv4Addr::LOCALHOST, port).into(), &cookie)
+            .await
+            .map_err(|error| format!("cannot reach neptune-defi-wallet; is it running? {error}"))
+    }
+
     /// Connect to the `neptune-defi-wallet` that listens on `address` and wrote
     /// `cookie`.
     ///

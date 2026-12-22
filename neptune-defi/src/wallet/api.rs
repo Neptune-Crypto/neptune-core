@@ -14,7 +14,8 @@
 //!
 //! A dapp calls the methods `dapp_*`, which concern the account it is connected
 //! to, not here but through `neptune-defi`, in a
-//! [session](super::session::DappSession).
+//! [session](super::session::DappSession). The user's client reaches a dapp's own
+//! methods with `defi_askDapp`.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -29,6 +30,7 @@ use neptune_rpc_api::model::wallet::transaction::RpcCoin;
 use neptune_rpc_api::model::wallet::transaction::RpcUtxo;
 use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Value;
 use tasm_lib::prelude::Digest;
 
 use super::keys::KEY_FILE_SALT_LEN;
@@ -411,6 +413,29 @@ pub struct Connected {
     pub token_file: PathBuf,
 }
 
+/// The parameters of `defi_askDapp`, whose result is that of the dapp's method
+/// `method`. The dapp must be running, as the plugin of its name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskDappRequest {
+    pub dapp: String,
+
+    /// The account that the dapp is connected to, and that the call is about.
+    #[serde(default)]
+    pub account: u32,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+/// The parameters of `dapp_describe`, a method that `neptune-defi-wallet` calls on
+/// the dapps. The result is a list of as many descriptions, each a string or null.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DescribeRequest {
+    pub coins: Vec<OtherCoins>,
+}
+
 /// The parameters of `defi_alwaysAllow`, which says whether the wallet proves a
 /// dapp's transactions without the user's approval. Transactions that wait
 /// for approval already go on waiting.
@@ -519,10 +544,6 @@ pub struct RegisterRequest {
 
     /// The type scripts whose coins are the dapp's.
     pub type_scripts: Vec<Digest>,
-
-    /// Where the dapp answers requests, if it does.
-    #[serde(default)]
-    pub server: Option<DappServer>,
 }
 
 /// The result of `dapp_register`.
@@ -531,18 +552,6 @@ pub struct RegisterRequest {
 pub struct Registered {
     pub account: u32,
     pub network: Network,
-}
-
-/// A JSON-RPC server of a dapp's, on 127.0.0.1. It answers
-/// `dapp_describe`, whose parameter `coins` is a list of [`OtherCoins`] and
-/// whose result is a list of as many descriptions, each a string or null.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DappServer {
-    pub port: u16,
-
-    /// The bearer token that the wallet sends with every request.
-    pub token: String,
 }
 
 /// One entry of the result of `dapp_utxos`, the UTXOs that the dapp can

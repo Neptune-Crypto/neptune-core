@@ -107,8 +107,9 @@ once you connect it to that account.
 file with the token that the dapp needs. The dapp is a plugin of `neptune-defi`,
 through which it calls the methods `dapp_*` of `neptune-defi-wallet`, proving that
 it knows the token without sending it. It can neither call the other methods nor
-see another account. `src/wallet/session.rs` documents how. It
-needs no server of its own, but may run one to describe its coins to the wallet.
+see another account. `src/wallet/session.rs` documents how. In the same way
+`neptune-defi-wallet` can call the dapp, to have it describe its coins or to pass
+on what you ask of it.
 
 The wallet proves a dapp's transaction only once you approve it. `pending`
 shows those that wait, `approve <ID>` approves one and `cancel <ID>` rejects it. One
@@ -130,7 +131,7 @@ so both must run. Connect them once, for each account that is to hold vNPT:
 ```
 neptune-defi-wallet-cli connect sofun
 ```
-Then use the client:
+Then use the client, which reaches `neptune-sofun` through `neptune-defi-wallet`:
 ```
 neptune-sofun-cli deposit <AMOUNT>
 neptune-sofun-cli withdraw <AMOUNT>

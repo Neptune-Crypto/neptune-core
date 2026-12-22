@@ -666,6 +666,29 @@ place of `neptune-defi-wallet`, for instance with an address of its own, whateve
 name it takes. A session ends when either program stops or the user disconnects the
 dapp. `src/wallet/session.rs` documents the messages.
 
+`neptune-defi-wallet` can call a dapp too, and then it opens the session, with
+the plugin that has the dapp's name. The proofs are the same but for the texts that
+say who wrote the message, so nothing said in a session of one kind passes in one
+of the other. It does this for `dapp_describe`, and for `defi_askDapp`, with which
+the user's client calls a method of the dapp's own, such as `vault_deposit`:
+
+```
+neptune-sofun-cli     neptune-defi-wallet       neptune-sofun
+     |-- defi_askDapp ------->|                      |
+     |   sofun, account 0,    |-- vault_deposit ---->|
+     |   vault_deposit, 5 NPT |<- dapp_transact -----|
+     |                        |-- the draft -------->|
+     |                        |<- dapp_prove --------|
+     |                        |-- accepted --------->|
+     |<- the transaction's id |<- its id ------------|
+     |-- approval (§4.4) ---->|                      |
+```
+
+`neptune-defi` passes the messages between the last two on. So a dapp needs no port
+and no credential besides its token, and a client reaches all dapps over its one
+connection. A dapp that is not running, or that does not answer within 60 seconds,
+yields an error.
+
 The name is the one the dapp's documentation gives, of lowercase letters,
 digits and hyphens. Keys are derived from it (§4.5), so a dapp connected under
 another name would not find its own orders after a restore. `dapp_register`
@@ -703,11 +726,9 @@ the dapp did not register in this account, since it could not tell whether the
 coin is lost. It does not check that the dapp's own coins are kept; the
 approval shows those that leave.
 
-A dapp needs no server, and its coins cannot be spent while it is not running.
-It may run a JSON-RPC server on 127.0.0.1, and register its port and a bearer
-token for it. The wallet then asks it to describe its coins, as in "12.5 vNPT".
-Without a server, or if the server does not answer within two seconds, the wallet
-shows the coins' states.
+A dapp's coins cannot be spent while it is not running. The wallet asks a dapp to
+describe its coins, as in "12.5 vNPT", with the method `dapp_describe` (§4.2). If the
+dapp does not answer within two seconds, the wallet shows the coins' states.
 
 ### 4.4 Approval
 
@@ -860,8 +881,8 @@ outputs a new vault with the rest, announced like every vault, and a
 withdrawal of more than any one vault holds takes several transactions.
 
 The user asks for deposits, withdrawals and vNPT sends with
-`neptune-sofun-cli`, which calls the methods `vault_*` that `neptune-sofun`
-serves as JSON-RPC on 127.0.0.1:9804, with a cookie of its own. The same server
+`neptune-sofun-cli`, which calls the methods `vault_*` of `neptune-sofun` through
+`neptune-defi-wallet`, with `defi_askDapp` (§4.2). `neptune-sofun` also
 describes vNPT and vaults to the wallet. The user approves the transactions in
 the wallet.
 
@@ -1192,6 +1213,7 @@ marked P are called through `defi_withPassword` if there is a password:
 | `defi_connect` | a dapp's name and an account | the path of the token file |
 | `defi_disconnect` | a dapp's name and an account | |
 | `defi_alwaysAllow` | a dapp's name, an account, and whether to allow (P, if so) | |
+| `defi_askDapp` | a dapp's name, an account, a method of the dapp's and its parameters | the result of the method |
 | `defi_connections` | | the connections, each with its type scripts and whether it is always allowed |
 | `defi_pending` | | the transactions that wait for approval, each as §4.4 describes, with its MAST hash |
 | `defi_approve` | an id and a MAST hash (P) | as `defi_send` |
@@ -1202,7 +1224,7 @@ A dapp calls these in its session (§4.2), for its connection's account:
 
 | Method | Takes | Returns |
 |---|---|---|
-| `dapp_register` | its name, its type scripts, and optionally the port and token of its server | the account and the network |
+| `dapp_register` | its name and its type scripts | the account and the network |
 | `dapp_receivingAddress` | | the account's receiving address, as `defi_receivingAddress` gives it |
 | `dapp_utxos` | | the account's UTXOs that the dapp can spend now, each with an id and its coins |
 | `dapp_transact` | the ids of inputs; inputs that are not the account's, with what unlocks them; outputs; announcements; optionally a fee and a note | an id, the kernel, and the salted inputs and outputs |
@@ -1214,7 +1236,7 @@ A dapp calls these in its session (§4.2), for its connection's account:
 | `dapp_hashLockSecret` | a hash function's code and an index | the hash-lock secret |
 
 An output goes to an address, goes back to the account, or is a UTXO that the
-dapp gives in full. A dapp's server answers one method, `dapp_describe`, which
+dapp gives in full. `neptune-defi-wallet` calls one method on a dapp by itself, `dapp_describe`, which
 takes a list of coins, grouped by type script, and returns a text for each group.
 
 The user rejects a dapp's transaction with `defi_cancel`. The command-line
@@ -1245,8 +1267,8 @@ Importing UTXOs notified off-chain (§3.1) is left for later. Until then the
 balance for an 18-word phrase may be lower than `neptune-core`'s.
 
 Depositing into a vault and withdrawing from one are `neptune-sofun`'s
-operations (§4.7), not the wallet's; how a graphical wallet reaches a dapp's
-operations is open (§9). The daemon itself takes `--guesser-fraction`, the
+operations (§4.7), not the wallet's. A graphical wallet reaches a dapp's
+operations with `defi_askDapp`. The daemon itself takes `--guesser-fraction`, the
 fraction of a composed block's reward that the user's composer gave the guesser,
 for recovering composer rewards (§3.1).
 
@@ -1392,8 +1414,8 @@ Each phase ends with its tests passing and is committed separately.
    which comes with step 14. Steps 10 and 11 change the methods' names and who
    may call them. Tests, with a test dapp on RegTest that uses
    vNPT: a deposit, a send and a withdrawal from a vault are confirmed; the
-   dapp works without a server, and the wallet shows its descriptions once it
-   has one; coins and type scripts that are not the dapp's, malformed NPT,
+   dapp works without answering calls, and the wallet shows its descriptions once it
+   answers; coins and type scripts that are not the dapp's, malformed NPT,
    a spent or unknown input, and a transaction that the type script rejects are
    refused and reserve nothing.
 10. **Accounts.** Those of §2.6, one driver over all accounts, the state
@@ -1444,7 +1466,10 @@ Each phase ends with its tests passing and is committed separately.
     client sends no proof; a proof of an earlier connection, or one that
     `neptune-defi-wallet` sent, is refused; neither the cookie nor the password is
     sent; a proof of the password that another program passes on is accepted,
-    works once, and fits one method with its parameters; all proofs equal fixed
+    works once, and fits one method with its parameters; a deposit asked for by a
+    client waits for approval, and is confirmed after it; without the token nobody
+    can call a dapp, and no message of a dapp's session passes in one of
+    `neptune-defi-wallet`'s, or the reverse; all proofs equal fixed
     vectors, those of the password computed with a browser's functions.
 14. **SOFuN.** `neptune-sofun` asks the wallet for its address, and the SOFuN
     proposer plugs into the wallet (§4), which takes the proposer side of
@@ -1467,4 +1492,3 @@ Each phase ends with its tests passing and is committed separately.
 - Whether hardware wallets take the depth of a hash-lock secret's path, 9 for
   SOFuN and more for a longer purpose, and which hash functions they compute
   on request (§2.2).
-- How a graphical wallet reaches a dapp's operations, such as a deposit.

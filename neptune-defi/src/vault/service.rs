@@ -3,33 +3,22 @@
 //!
 //! The service keeps the open vaults in step with the chain, and asks the wallet
 //! for transactions, through `neptune-defi`, in a session under the token the
-//! user gave it by connecting it. The user
-//! approves them in the wallet. It serves JSON-RPC, as the wallet does: the methods
-//! `vault_*` for the user's client, and `dapp_describe` for the wallet.
+//! user gave it by connecting it. The user approves them in the wallet. It
+//! answers `neptune-defi-wallet`, which opens sessions too: the methods `vault_*`,
+//! which the user's client calls with `defi_askDapp`, and `dapp_describe`.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::State;
-use axum::http::header::AUTHORIZATION;
-use axum::http::HeaderMap;
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use axum::response::Response;
-use axum::routing::post;
-use axum::Json;
-use axum::Router;
 use neptune_consensus::transaction::lock_script::LockScriptAndWitness;
 use neptune_consensus::transaction::primitive_witness::SaltedUtxos;
 use neptune_consensus::transaction::transaction_kernel::TransactionKernel;
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
 use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
 use neptune_primitives::block_height::BlockHeight;
-use neptune_primitives::data_directory::DataDirectory;
 use neptune_rpc_api::api::rpc::RpcApi;
 use neptune_rpc_api::model::common::RpcNativeCurrencyAmount;
 use neptune_rpc_api::model::wallet::transaction::RpcCoin;
@@ -43,7 +32,6 @@ use serde_json::json;
 use serde_json::Value;
 use tasm_lib::prelude::Digest;
 use tasm_lib::triton_vm::prelude::BFieldCodec;
-use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio::sync::Notify;
 
@@ -52,30 +40,25 @@ use super::vault_lock_script;
 use super::Vault;
 use super::VaultAnnouncement;
 use super::VaultState;
+use crate::cookie::Cookie;
 use crate::driver::Driver;
 use crate::driver::DriverError;
 use crate::driver::RpcChain;
 use crate::plugin::Requester;
 use crate::wallet::api;
 use crate::wallet::api::TransactionStatus;
+use crate::wallet::daemon;
+use crate::wallet::daemon::parse;
+use crate::wallet::daemon::NoParams;
+use crate::wallet::session::Answerer;
+use crate::wallet::session::Asker;
 use crate::wallet::session::CallError;
 use crate::wallet::session::DappSession;
+use crate::wallet::session::Sessions;
 use crate::wallet::session::WALLET;
 
 /// The name under which the user connects the service to the wallet.
 pub const DAPP: &str = "sofun";
-
-/// The port on 127.0.0.1 where the service listens unless told otherwise, the
-/// first one after the wallet's.
-pub const DEFAULT_PORT: u16 = 9804;
-
-/// The file that holds the cookie every request carries. The service writes a
-/// new one at every start, and only the user can read it.
-pub fn cookie_path(data_directory: &DataDirectory) -> PathBuf {
-    data_directory
-        .rpc_cookie_file_path()
-        .with_file_name(".cookie-sofun")
-}
 
 /// How long the service waits before it follows the chain again after it could
 /// not, unless a notification comes first.
@@ -91,10 +74,6 @@ pub struct Settings {
     /// The wallet's directory, which holds the service's tokens.
     pub wallet_directory: PathBuf,
 
-    /// Where the service listens, and the token that opens it, which it also
-    /// gives to the wallet.
-    pub server: api::DappServer,
-
     /// The height from which the service looks for vaults.
     pub birthday: BlockHeight,
 
@@ -108,10 +87,6 @@ pub struct Settings {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AmountRequest {
     pub amount: RpcNativeCurrencyAmount,
-
-    /// The account of the wallet.
-    #[serde(default)]
-    pub account: u32,
 }
 
 /// The parameters of `vault_send`.
@@ -120,8 +95,6 @@ pub struct AmountRequest {
 pub struct SendRequest {
     pub address: String,
     pub amount: RpcNativeCurrencyAmount,
-    #[serde(default)]
-    pub account: u32,
 }
 
 /// The result of `vault_deposit`, `vault_withdraw` and `vault_send`: the
@@ -155,6 +128,9 @@ pub struct VaultService<C> {
 
     /// Notified when there may be new blocks.
     blocks: Notify,
+
+    /// The sessions of `neptune-defi-wallet`'s.
+    sessions: std::sync::Mutex<Sessions>,
 }
 
 #[derive(Debug)]
@@ -187,6 +163,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
                 spending: HashMap::new(),
             }),
             blocks: Notify::new(),
+            sessions: std::sync::Mutex::default(),
         })
     }
 
@@ -252,19 +229,18 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
         }
     }
 
+    fn read_token(&self, account: u32) -> Result<Cookie, Failure> {
+        let path = api::token_path(&self.settings.wallet_directory, DAPP, account);
+        let token = std::fs::read(path).ok();
+        token
+            .and_then(|token| token.try_into().ok())
+            .ok_or_else(|| format!("there is no token for account {account}"))
+    }
+
     /// The wallet's interface for the account `account`, with which the service
     /// has registered.
     async fn wallet(&self, account: u32) -> Result<DappSession, Failure> {
-        let path = api::token_path(&self.settings.wallet_directory, DAPP, account);
-        let token = std::fs::read(path)
-            .ok()
-            .and_then(|token| token.try_into().ok());
-        let token = token.ok_or_else(|| {
-            format!(
-                "not connected to account {account} of the wallet; run \
-                 `neptune-defi-wallet-cli connect {DAPP} --account {account}`"
-            )
-        })?;
+        let token = self.read_token(account)?;
         let requester = self.settings.requester.clone();
         let wallet = DappSession::open(requester, WALLET, token, DAPP, account)
             .await
@@ -272,7 +248,6 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
         let registration = api::RegisterRequest {
             dapp: DAPP.to_owned(),
             type_scripts: vec![self.vault.hash()],
-            server: Some(self.settings.server.clone()),
         };
         let _: api::Registered = call(&wallet, "dapp_register", registration).await?;
         Ok(wallet)
@@ -345,9 +320,9 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
         Ok(())
     }
 
-    async fn deposit(&self, request: AmountRequest) -> Result<Asked, Failure> {
+    async fn deposit(&self, account: u32, request: AmountRequest) -> Result<Asked, Failure> {
         let amount = positive(request.amount)?;
-        let wallet = self.wallet(request.account).await?;
+        let wallet = self.wallet(account).await?;
         let mut transaction = with_note(format!("deposit {} NPT into a vault", api::exact(amount)));
         self.create_vault(amount, &mut transaction);
         transaction.outputs.push(api::Output::Change {
@@ -357,9 +332,9 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
         Ok(Asked { id })
     }
 
-    async fn send(&self, request: SendRequest) -> Result<Asked, Failure> {
+    async fn send(&self, account: u32, request: SendRequest) -> Result<Asked, Failure> {
         let amount = positive(request.amount)?;
-        let wallet = self.wallet(request.account).await?;
+        let wallet = self.wallet(account).await?;
         let mut transaction = with_note(format!("send {} vNPT", api::exact(amount)));
         self.spend_tokens(&wallet, amount, &mut transaction).await?;
         transaction.outputs.push(api::Output::Address {
@@ -370,9 +345,9 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
         Ok(Asked { id })
     }
 
-    async fn withdraw(&self, request: AmountRequest) -> Result<Asked, Failure> {
+    async fn withdraw(&self, account: u32, request: AmountRequest) -> Result<Asked, Failure> {
         let amount = positive(request.amount)?;
-        let wallet = self.wallet(request.account).await?;
+        let wallet = self.wallet(account).await?;
         let mut transaction =
             with_note(format!("withdraw {} NPT from a vault", api::exact(amount)));
         self.spend_tokens(&wallet, amount, &mut transaction).await?;
@@ -408,7 +383,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
             self.create_vault(rest, &mut transaction);
         }
         let id = self.ask_for(&wallet, transaction).await?;
-        let spent = (request.account, vault.absolute_index_set());
+        let spent = (account, vault.absolute_index_set());
         inner.spending.insert(id, spent);
         Ok(Asked { id })
     }
@@ -489,8 +464,8 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
             .type_script_and_witness(&kernel, &inputs, &outputs))
     }
 
-    async fn balance(&self, request: api::AccountRequest) -> Result<Balance, Failure> {
-        let wallet = self.wallet(request.account).await?;
+    async fn balance(&self, account: u32) -> Result<Balance, Failure> {
+        let wallet = self.wallet(account).await?;
         let utxos: Vec<api::DappUtxo> = call(&wallet, "dapp_utxos", json!([])).await?;
         let available: NativeCurrencyAmount =
             utxos.iter().map(|utxo| self.tokens(&utxo.coins)).sum();
@@ -527,31 +502,59 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
             })
             .collect()
     }
+}
 
-    async fn call(&self, method: &str, params: Value) -> Result<Value, (i32, Failure)> {
-        let failed = |error| (-32000, error);
-        Ok(match method {
-            "vault_balance" => json!(self.balance(parse(params)?).await.map_err(failed)?),
-            "vault_deposit" => json!(self.deposit(parse(params)?).await.map_err(failed)?),
-            "vault_withdraw" => json!(self.withdraw(parse(params)?).await.map_err(failed)?),
-            "vault_send" => json!(self.send(parse(params)?).await.map_err(failed)?),
-            "dapp_describe" => {
-                #[derive(Deserialize)]
-                struct Described {
-                    coins: Vec<api::OtherCoins>,
-                }
-                let Described { coins } = parse(params)?;
-                json!(self.describe(&coins))
-            }
-            _ => return Err((-32601, format!("there is no method {method}"))),
-        })
+impl<C: RpcApi + Clone + Send + Sync + 'static> Answerer for VaultService<C> {
+    const ASKER: Asker = Asker::Wallet;
+
+    fn sessions(&self) -> &std::sync::Mutex<Sessions> {
+        &self.sessions
     }
 
-    /// Serve the JSON-RPC interface on `listener` to whoever has the token in the
-    /// settings.
-    pub async fn serve(self: Arc<Self>, listener: TcpListener) -> io::Result<()> {
-        let app = Router::new().route("/", post(handle)).with_state(self);
-        axum::serve(listener, app).await
+    async fn token(&self, dapp: &str, account: u32) -> Result<Cookie, String> {
+        if dapp != DAPP {
+            return Err(format!("this is the dapp {DAPP}"));
+        }
+        self.read_token(account)
+    }
+
+    async fn call(
+        &self,
+        _token: &Cookie,
+        account: u32,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, daemon::Failure> {
+        let failed = |error| daemon::Failure::new(daemon::Failure::REFUSED, error);
+        Ok(match method {
+            "vault_balance" => {
+                let NoParams {} = parse(params)?;
+                json!(self.balance(account).await.map_err(failed)?)
+            }
+            "vault_deposit" => {
+                json!(self
+                    .deposit(account, parse(params)?)
+                    .await
+                    .map_err(failed)?)
+            }
+            "vault_withdraw" => {
+                json!(self
+                    .withdraw(account, parse(params)?)
+                    .await
+                    .map_err(failed)?)
+            }
+            "vault_send" => json!(self.send(account, parse(params)?).await.map_err(failed)?),
+            "dapp_describe" => {
+                let api::DescribeRequest { coins } = parse(params)?;
+                json!(self.describe(&coins))
+            }
+            _ => {
+                return Err(daemon::Failure::new(
+                    daemon::Failure::METHOD_NOT_FOUND,
+                    format!("there is no method {method}"),
+                ))
+            }
+        })
     }
 }
 
@@ -584,10 +587,6 @@ fn with_note(note: String) -> api::TransactRequest {
     }
 }
 
-fn parse<P: DeserializeOwned>(params: Value) -> Result<P, (i32, Failure)> {
-    serde_json::from_value(params).map_err(|error| (-32602, error.to_string()))
-}
-
 /// The result of a method of `neptune-defi-wallet`'s, or why there is none, for the
 /// user.
 async fn call<R: DeserializeOwned>(
@@ -597,39 +596,4 @@ async fn call<R: DeserializeOwned>(
 ) -> Result<R, Failure> {
     let result = wallet.call(method, params).await;
     result.map_err(|error| error.to_string())
-}
-
-#[derive(Deserialize)]
-struct Request {
-    method: String,
-    #[serde(default)]
-    params: Value,
-    #[serde(default)]
-    id: Value,
-}
-
-/// Answer one request, if it carries the token.
-async fn handle<C: RpcApi + Clone + Send + Sync + 'static>(
-    State(service): State<Arc<VaultService<C>>>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
-    let token = format!("Bearer {}", service.settings.server.token);
-    let is_authorized = headers
-        .get(AUTHORIZATION)
-        .is_some_and(|value| value.as_bytes() == token.as_bytes());
-    if !is_authorized {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    let (id, result) = match serde_json::from_slice::<Request>(&body) {
-        Ok(Request { method, params, id }) => (id, service.call(&method, params).await),
-        Err(error) => (Value::Null, Err((-32700, error.to_string()))),
-    };
-    let response = match result {
-        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-        Err((code, message)) => {
-            json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
-        }
-    };
-    Json(response).into_response()
 }

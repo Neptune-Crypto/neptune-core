@@ -37,7 +37,6 @@ use tasm_lib::prelude::Tip5;
 use tasm_lib::triton_vm::prelude::BFieldCodec;
 use zeroize::Zeroizing;
 
-use super::api::DappServer;
 use super::keys::CoinTypeNode;
 use super::keys::SeedManager;
 use super::keys::StateKey;
@@ -348,9 +347,6 @@ pub struct Connection {
 
     /// The type scripts that the dapp registered.
     pub type_scripts: Vec<Digest>,
-
-    /// Where the dapp answers requests, if it does.
-    pub server: Option<DappServer>,
 
     /// Whether the dapp's transactions need no approval.
     pub always_allowed: bool,
@@ -1391,10 +1387,11 @@ mod tests {
     }
 
     /// A state file that calls a dapp's name `contract`, as they did before
-    /// dapps were called that, loads with the names of its connections and of
-    /// its transactions' dapps.
+    /// dapps were called that, and that has the server of a dapp, as they did while
+    /// dapps had servers, loads with the names of its connections and of its
+    /// transactions' dapps.
     #[test]
-    fn a_state_file_with_the_old_field_name_opens() {
+    fn a_state_file_with_the_old_fields_opens() {
         let transaction = SentTransaction {
             dapp: Some("sofun".to_owned()),
             ..sent()
@@ -1405,7 +1402,6 @@ mod tests {
             account: 0,
             token_hash: Digest::default(),
             type_scripts: vec![],
-            server: None,
             always_allowed: true,
         };
         accounts.connections.push(connection.clone());
@@ -1417,7 +1413,11 @@ mod tests {
         let (header, json) = bytes.split_at(2);
         let json = std::str::from_utf8(json).unwrap();
         assert_eq!(2, json.matches(r#""dapp":"#).count());
-        let old = json.replace(r#""dapp":"#, r#""contract":"#);
+        let old = json.replace(r#""dapp":"#, r#""contract":"#).replace(
+            r#""always_allowed":"#,
+            r#""server":{"port":9804,"token":"a"},"always_allowed":"#,
+        );
+        assert!(old.contains("9804"));
         std::fs::write(&path, [header, old.as_bytes()].concat()).unwrap();
 
         let loaded = load(&path, None, Accounts::single(scanner()), 10)

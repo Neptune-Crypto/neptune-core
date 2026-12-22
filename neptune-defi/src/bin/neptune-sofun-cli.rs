@@ -7,18 +7,16 @@ use std::process::ExitCode;
 use clap::Parser;
 use clap::Subcommand;
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
-use neptune_defi::plugin::cookie_hex;
 use neptune_defi::vault::service;
 use neptune_defi::wallet::api;
+use neptune_defi::wallet::client::UserClient;
+use neptune_defi::wallet::session::CallError;
 use neptune_primitives::data_directory::DataDirectory;
 use neptune_primitives::network::Network;
-use neptune_rpc_api::api::client::transport::Transport;
-use neptune_rpc_api::model::json::JsonError;
-use neptune_rpc_client::http::HttpClient;
 use serde_json::json;
 
-/// A client of neptune-sofun, which must be running, as must
-/// neptune-defi-wallet.
+/// A client of neptune-sofun, which it reaches through neptune-defi-wallet. Both
+/// must be running.
 ///
 /// Connect neptune-sofun to the wallet first, with
 /// `neptune-defi-wallet-cli connect sofun`.
@@ -32,8 +30,8 @@ struct Args {
     #[clap(long, value_name = "DIR")]
     data_dir: Option<PathBuf>,
 
-    /// The port on 127.0.0.1 where neptune-sofun serves its JSON-RPC interface.
-    #[clap(long, default_value_t = service::DEFAULT_PORT)]
+    /// The port on 127.0.0.1 where neptune-defi-wallet serves its clients.
+    #[clap(long, default_value_t = api::DEFAULT_PORT)]
     port: u16,
 
     /// The account of the wallet that the command is about.
@@ -82,49 +80,35 @@ async fn main() -> ExitCode {
 
 async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let data_directory = DataDirectory::get(args.data_dir, args.network)?;
-    let cookie_path = service::cookie_path(&data_directory);
-    let cookie = std::fs::read(&cookie_path).map_err(|error| {
-        format!(
-            "cannot read neptune-sofun's cookie in {}; is it running? {error}",
-            cookie_path.display()
-        )
-    })?;
-    let client = HttpClient::with_bearer_token(
-        format!("http://127.0.0.1:{}", args.port),
-        &cookie_hex(&cookie),
-    );
+    let client = UserClient::open(&data_directory, args.port).await?;
 
     let account = args.account;
     let of_amount = |amount: NativeCurrencyAmount| {
         json!(service::AmountRequest {
             amount: amount.into(),
-            account,
         })
     };
     let (method, params) = match args.command {
-        Command::Balance => ("vault_balance", json!(api::AccountRequest { account })),
+        Command::Balance => ("vault_balance", json!([])),
         Command::Deposit { amount } => ("vault_deposit", of_amount(amount)),
         Command::Withdraw { amount } => ("vault_withdraw", of_amount(amount)),
         Command::Send { address, amount } => {
             let amount = amount.into();
-            let request = service::SendRequest {
-                address,
-                amount,
-                account,
-            };
+            let request = service::SendRequest { address, amount };
             ("vault_send", json!(request))
         }
     };
-    let result = client
-        .call(method, params)
-        .await
-        .map_err(|error| match error {
-            JsonError::Custom { message, .. } => message,
-            JsonError::ConnectionFailed { message } => {
-                format!("cannot reach neptune-sofun; is it running? {message}")
-            }
-            error => error.to_string(),
-        })?;
+    let request = api::AskDappRequest {
+        dapp: service::DAPP.to_owned(),
+        account,
+        method: method.to_owned(),
+        params,
+    };
+    let result = client.call("defi_askDapp", request).await;
+    let result = result.map_err(|error| match error {
+        CallError::Refused(failure) => failure.to_string(),
+        error @ CallError::Unanswered(_) => error.to_string(),
+    })?;
 
     if method == "vault_balance" {
         let balance: service::Balance = serde_json::from_value(result)?;

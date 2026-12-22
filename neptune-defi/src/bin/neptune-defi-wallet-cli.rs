@@ -1,7 +1,6 @@
 //! `neptune-defi-wallet-cli`, a command-line client of `neptune-defi-wallet`.
 
 use std::error::Error;
-use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -191,20 +190,7 @@ impl Client {
 
 async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let data_directory = DataDirectory::get(args.data_dir, args.network)?;
-    let cookie_path = api::cookie_path(&data_directory);
-    let cookie = std::fs::read(&cookie_path).map_err(|error| {
-        format!(
-            "cannot read neptune-defi-wallet's cookie in {}; is it running? {error}",
-            cookie_path.display()
-        )
-    })?;
-    let cookie = cookie
-        .try_into()
-        .map_err(|_| format!("{} does not hold 32 bytes", cookie_path.display()))?;
-    let client = UserClient::connect((Ipv4Addr::LOCALHOST, args.port).into(), &cookie)
-        .await
-        .map_err(|error| format!("cannot reach neptune-defi-wallet; is it running? {error}"))?;
-    let client = Client(client);
+    let client = Client(UserClient::open(&data_directory, args.port).await?);
     let fee = |fee: Option<NativeCurrencyAmount>| fee.map(RpcNativeCurrencyAmount::from);
     let account = args.account;
 
