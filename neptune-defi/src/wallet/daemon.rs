@@ -44,15 +44,14 @@ use tokio::sync::Notify;
 
 use super::api;
 use super::api::TransactionStatus;
+use super::approval::Approver;
 use super::build;
 use super::build::Draft;
 use super::build::Recipient;
 use super::build::Signer;
 use super::client;
-use super::keys::read_key_file;
 use super::keys::CoinTypeNode;
 use super::keys::StateKey;
-use super::keys::StoredNode;
 use super::prove::prove;
 use super::prove::submit;
 use super::prove::SubmitError;
@@ -112,8 +111,9 @@ pub struct Settings {
     pub state_path: PathBuf,
     pub state_key: Option<StateKey>,
 
-    /// The key file, if it is encrypted. Its password authorizes what spends.
-    pub encrypted_key: Option<PathBuf>,
+    /// What checks that the user typed the password, if the key file is
+    /// encrypted. The password authorizes what spends.
+    pub approver: Option<Approver>,
 
     /// How long after its draft a dapp's transaction is dropped unless the
     /// user approved it, [`APPROVAL_LIMIT`] but in tests.
@@ -133,6 +133,9 @@ pub struct Wallet<C> {
 
     /// The dapps' sessions.
     sessions: std::sync::Mutex<Sessions>,
+
+    /// Taken from the settings.
+    approver: Option<std::sync::Mutex<Approver>>,
 }
 
 /// What requests, the chain and the prover change.
@@ -249,12 +252,13 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
     /// The wallet with the state of `driver`, for the node that `client` reads,
     /// and the queue for [`Wallet::prove_and_submit`].
     pub fn new(
-        settings: Settings,
+        mut settings: Settings,
         client: C,
         driver: Driver<Accounts>,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<Job>) {
         let (queue, jobs) = mpsc::unbounded_channel();
         let wallet = Self {
+            approver: settings.approver.take().map(std::sync::Mutex::new),
             settings,
             client,
             inner: Mutex::new(Inner {
@@ -293,32 +297,6 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
                 "the change holds only until the wallet stops, since it cannot be saved: {error}"
             ))
         })
-    }
-
-    /// Refuse a request that spends, or lets a dapp spend, unless `typed` is
-    /// the password of the key file. If the key file is not encrypted there is
-    /// none to ask for.
-    async fn check_password(&self, typed: Option<api::Password>) -> Result<(), Failure> {
-        let Some(path) = self.settings.encrypted_key.clone() else {
-            return Ok(());
-        };
-        let typed = typed.ok_or_else(|| Failure::wallet("this takes the password"))?;
-        let stored = tokio::task::spawn_blocking(move || read_key_file(&path, &typed.0))
-            .await
-            .map_err(Failure::wallet)?
-            .map_err(Failure::wallet)?;
-
-        // Another key file, put in the place of the one this wallet was started
-        // with, has another password.
-        let is_ours = matches!(
-            (&stored, &self.settings.signer),
-            (StoredNode::CoinType(stored), Some(signer)) if stored == signer
-        );
-        if is_ours {
-            Ok(())
-        } else {
-            Err(Failure::wallet("the key file is not this wallet's"))
-        }
     }
 
     /// Follow the chain, as the notifications on `connection` tell, until
@@ -447,7 +425,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
             block: inner.driver.tip(),
             node_height: node_height.map(|response| response.height.value()),
             is_synced: inner.is_synced,
-            needs_password: self.settings.encrypted_key.is_some(),
+            needs_password: self.approver.is_some(),
         }
     }
 
@@ -562,7 +540,6 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
     }
 
     async fn send(&self, request: api::SendRequest) -> Result<api::Sent, Failure> {
-        self.check_password(request.password).await?;
         let network = self.settings.network;
         let payments = request
             .payments
@@ -590,7 +567,6 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
     }
 
     async fn consolidate(&self, request: api::ConsolidateRequest) -> Result<api::Sent, Failure> {
-        self.check_password(request.password).await?;
         let mut inner = self.inner.lock().await;
         inner.check_synced()?;
         let witness = build::consolidate(
@@ -675,9 +651,6 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
     }
 
     async fn always_allow(&self, request: api::AlwaysAllowRequest) -> Result<(), Failure> {
-        if request.allow {
-            self.check_password(request.password).await?;
-        }
         let mut inner = self.inner.lock().await;
         inner
             .connection_of(&request.dapp, request.account)?
@@ -737,7 +710,6 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
 
     /// Queue a dapp's transaction, which the user saw and approves.
     async fn approve(&self, request: api::ApproveRequest) -> Result<api::Sent, Failure> {
-        self.check_password(request.password).await?;
         let mut inner = self.inner.lock().await;
         let is_waiting = inner.waiting.get(&request.id).is_some_and(|waiting| {
             waiting.mast_hash == request.mast_hash && waiting.witness.is_some()
@@ -987,6 +959,40 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
     /// The result of the method `method` with parameters `params`, for the user's
     /// client.
     async fn call(&self, method: &str, params: Value) -> Result<Value, Failure> {
+        let Some(approver) = &self.approver else {
+            return self.call_user(method, params, true).await;
+        };
+        match method {
+            "defi_passwordNonce" => {
+                let NoParams {} = parse(params)?;
+                Ok(json!(approver.lock().unwrap().nonce()))
+            }
+            "defi_withPassword" => {
+                let request: api::WithPasswordRequest = parse(params)?;
+                let checked = approver.lock().unwrap().check(&request);
+                checked.map_err(Failure::wallet)?;
+                let params = serde_json::from_str(&request.params)
+                    .map_err(|error| Failure::new(Failure::INVALID_PARAMS, error))?;
+                self.call_user(&request.method, params, true).await
+            }
+            _ => self.call_user(method, params, false).await,
+        }
+    }
+
+    /// As [`Self::call`], for the methods other than those that prove the
+    /// password. What spends, or lets a dapp spend, is refused unless
+    /// `may_spend`, which says that the user typed the password, or that there is
+    /// none.
+    async fn call_user(
+        &self,
+        method: &str,
+        params: Value,
+        may_spend: bool,
+    ) -> Result<Value, Failure> {
+        let check_password = || match may_spend {
+            true => Ok(()),
+            false => Err(Failure::wallet("this takes the password")),
+        };
         let result = match method {
             "defi_status" => {
                 let NoParams {} = parse(params)?;
@@ -1003,8 +1009,16 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
             }
             "defi_balance" => json!(self.balance(parse(params)?).await?),
             "defi_receivingAddress" => json!(self.receive(parse(params)?).await?),
-            "defi_send" => json!(self.send(parse(params)?).await?),
-            "defi_consolidate" => json!(self.consolidate(parse(params)?).await?),
+            "defi_send" => {
+                let request = parse(params)?;
+                check_password()?;
+                json!(self.send(request).await?)
+            }
+            "defi_consolidate" => {
+                let request = parse(params)?;
+                check_password()?;
+                json!(self.consolidate(request).await?)
+            }
             "defi_cancel" => {
                 self.cancel(parse(params)?).await?;
                 json!({})
@@ -1021,7 +1035,11 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
                 json!({})
             }
             "defi_alwaysAllow" => {
-                self.always_allow(parse(params)?).await?;
+                let request: api::AlwaysAllowRequest = parse(params)?;
+                if request.allow {
+                    check_password()?;
+                }
+                self.always_allow(request).await?;
                 json!({})
             }
             "defi_connections" => {
@@ -1032,7 +1050,11 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
                 let NoParams {} = parse(params)?;
                 json!(self.pending().await)
             }
-            "defi_approve" => json!(self.approve(parse(params)?).await?),
+            "defi_approve" => {
+                let request = parse(params)?;
+                check_password()?;
+                json!(self.approve(request).await?)
+            }
             _ => return Err(no_method(method)),
         };
         Ok(result)

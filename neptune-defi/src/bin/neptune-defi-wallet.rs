@@ -17,6 +17,7 @@ use neptune_defi::driver::Driver;
 use neptune_defi::plugin;
 use neptune_defi::plugin::Kind;
 use neptune_defi::wallet::api;
+use neptune_defi::wallet::approval::Approver;
 use neptune_defi::wallet::daemon::Settings;
 use neptune_defi::wallet::daemon::Wallet;
 use neptune_defi::wallet::daemon::APPROVAL_LIMIT;
@@ -170,8 +171,8 @@ struct Opened {
     signer: Option<CoinTypeNode>,
     state_key: Option<StateKey>,
 
-    /// The key file, if it is encrypted.
-    encrypted_key: Option<PathBuf>,
+    /// What checks the password later, if the key file is encrypted.
+    approver: Option<Approver>,
 }
 
 /// The accounts of the imported phrase, if there is one, or else the account of
@@ -193,15 +194,19 @@ fn open_accounts(
             )),
             signer: None,
             state_key: None,
-            encrypted_key: None,
+            approver: None,
         });
     }
 
-    let (stored, is_encrypted) = match read_key_file(&path, "") {
-        Err(KeyError::WrongPassword) => (read_key_file(&path, &ask("Password: ")?)?, true),
-        stored => (stored?, false),
+    let (stored, approver) = match read_key_file(&path, "") {
+        Err(KeyError::WrongPassword) => {
+            let password = ask("Password: ")?;
+            let stored = read_key_file(&path, &password)?;
+            (stored, Some(Approver::new(&path, &password)?))
+        }
+        stored => (stored?, None),
     };
-    let state_key = is_encrypted.then(|| stored.state_key());
+    let state_key = approver.is_some().then(|| stored.state_key());
     let StoredNode::CoinType(node) = stored else {
         return Err("hardware wallets are not supported yet".into());
     };
@@ -211,7 +216,7 @@ fn open_accounts(
         name: seed_manager.account_name(),
         signer: Some(node),
         state_key,
-        encrypted_key: is_encrypted.then_some(path),
+        approver,
     })
 }
 
@@ -269,7 +274,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         signer: opened.signer,
         state_path,
         state_key: opened.state_key,
-        encrypted_key: opened.encrypted_key,
+        approver: opened.approver,
         approval_limit: APPROVAL_LIMIT,
     };
     let client = HttpClient::new(format!("http://{}", connection.rpc()));

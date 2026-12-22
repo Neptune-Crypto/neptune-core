@@ -49,6 +49,7 @@ use tokio::io::BufReader;
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
+use super::approval::prove;
 use super::session::CallError;
 use super::session::Outcome;
 use crate::cookie::Cookie;
@@ -195,6 +196,22 @@ impl UserClient {
     }
 }
 
+impl UserClient {
+    /// The result of `method` with the parameters `params`, which takes the
+    /// password that the user typed, `password`. The password is not sent.
+    pub async fn call_with_password<R: DeserializeOwned>(
+        &self,
+        password: &str,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<R, CallError> {
+        let given = self.call("defi_passwordNonce", Value::Null).await?;
+        let params = serde_json::to_string(&params).expect("parameters are JSON");
+        let request = prove(password, &given, method, params).map_err(CallError::Unanswered)?;
+        self.call("defi_withPassword", request).await
+    }
+}
+
 fn malformed(error: serde_json::Error) -> CallError {
     CallError::Unanswered(format!("the answer is malformed: {error}"))
 }
@@ -284,6 +301,8 @@ mod tests {
 
     use super::*;
     use crate::plugin::cookie_hex;
+    use crate::wallet::api::PasswordNonce;
+    use crate::wallet::keys::password_key;
 
     const COOKIE: Cookie = [0xc0; 32];
 
@@ -495,9 +514,16 @@ mod tests {
     }
 
     /// What `neptune-defi-wallet` receives from a client that connects and calls a
-    /// method does not contain the cookie.
+    /// method that takes the password contains neither the cookie nor the
+    /// password, nor the keys derived from it.
     #[tokio::test]
-    async fn the_cookie_is_never_sent() {
+    async fn no_secret_is_sent() {
+        const PASSWORD: &str = "open sesame";
+        let given = PasswordNonce {
+            nonce: [1; 32],
+            salt: [2; 16],
+            rounds: 210_000,
+        };
         let (listener, address) = listen().await;
         let wallet = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -521,13 +547,25 @@ mod tests {
             send(&mut write, &challenge).await.unwrap();
             let proof = lines.next_line().await.unwrap().unwrap();
             send(&mut write, &ToClient::Welcome {}).await.unwrap();
-            let request = lines.next_line().await.unwrap().unwrap();
-            [hello, proof, request]
+            let mut received = vec![hello, proof];
+            for (id, result) in [(1, json!(given)), (2, json!("sent"))] {
+                received.push(lines.next_line().await.unwrap().unwrap());
+                let response = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                send(&mut write, &response).await.unwrap();
+            }
+            received
         });
         let client = UserClient::connect(address, &COOKIE).await.unwrap();
-        assert!(client.call::<Value>("defi_status", [(); 0]).await.is_err());
-        for line in wallet.await.unwrap() {
-            assert!(!line.to_lowercase().contains(&cookie_hex(&COOKIE)));
+        let sent = client.call_with_password(PASSWORD, "defi_send", [1]).await;
+        assert_eq!(Ok("sent".to_owned()), sent);
+
+        let key = password_key(PASSWORD, &given.salt, given.rounds);
+        let received = wallet.await.unwrap();
+        assert!(received[3].contains("defi_send"));
+        for line in received {
+            for secret in [&cookie_hex(&COOKIE), &cookie_hex(key.as_ref()), PASSWORD] {
+                assert!(!line.to_lowercase().contains(secret), "{line}");
+            }
         }
     }
 

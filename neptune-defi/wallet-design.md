@@ -753,8 +753,8 @@ the waiting transaction.
 
 **Approving takes the password** under which the key file is encrypted (§3.5),
 and so do `defi_send` and `defi_consolidate`, so that the cookie alone spends nothing.
-The wallet checks it by decrypting the key file, and keeps no copy. If the key
-file is not encrypted, or the phrase is neptune-core's 18-word phrase, there is no
+The password itself is never sent: the request carries a proof that the user typed
+it (§6). If the key file is not encrypted, or the phrase is neptune-core's 18-word phrase, there is no
 password to ask for. Rejecting takes none.
 
 **Always allowing** is a setting of a connection, and so of one dapp in one
@@ -1132,11 +1132,49 @@ This does not protect the user from a false page. If the web server is not
 running, another program can listen on its port and serve a page that looks the
 same. So the user opens the page by the web server's link, not by a bookmark.
 
+**The password.** What spends, or lets a dapp spend, takes the password if the
+key file has one. The client sends a proof in its place. The web server passes the
+proof on unchanged, so it does not learn the password.
+
+```
+browser page            web server            neptune-defi-wallet
+     |-- defi_passwordNonce ->|-- the same --------->|
+     |<-----------------------|<- nonce N, salt, rounds
+     |   the user types the   |                      |
+     |   password             |                      |
+     |-- defi_withPassword -->|-- the same --------->|
+     |<-----------------------|<- result ------------|
+```
+```
+{"method":"defi_passwordNonce","params":[]}
+{"result":{"nonce":"…","salt":"…","rounds":210000}}
+{"method":"defi_withPassword","params":{"nonce":"…","method":"defi_approve",
+  "params":"[\"<id>\",\"<MAST hash>\"]","proof":"…"}}
+```
+
+- K, 32 bytes, is PBKDF2-HMAC-SHA512 of the password, with the salt and the rounds
+  of the key file (§3.5). It is the key that encrypts the key file.
+- A is HMAC-SHA256 under K of the text `approval`.
+- The proof is HMAC-SHA256 under A of three parts, joined by newlines: N in
+  lowercase hex, the method, and the parameters.
+
+The parameters are JSON inside a string, so that both sides compute the proof of
+the same text. The proof authorizes that method with those parameters, and
+nothing else. `neptune-defi-wallet` accepts N once, whether or not the proof is
+right, so a proof works once. The cryptography interface of browsers has all of
+these functions.
+
+`neptune-defi-wallet` computes A at its start, when the user types the password,
+and keeps it in memory. It keeps neither the password nor K.
+
 The messages after the handshake are not encrypted. Whoever is allowed to capture
-packets on this machine can read them.
+packets on this machine can read them, and can try passwords against a proof, each
+at the cost of 210,000 rounds. A weak password could be found that way. A client
+refuses a smaller number of rounds, which would make that cheaper.
 
 An amount is a string that counts nau, as in `neptune-core`'s interface. Where a
-method takes an account, 0 is the default. The user's client calls these:
+method takes an account, 0 is the default. The user's client calls these. Those
+marked P are called through `defi_withPassword` if there is a password:
 
 | Method | Takes | Returns |
 |---|---|---|
@@ -1146,17 +1184,19 @@ method takes an account, 0 is the default. The user's client calls these:
 | `defi_labelAccount` | an account and a label | |
 | `defi_balance` | an account | the NPT that is available, that is time-locked, that unconfirmed transactions hold, and that shares a UTXO with other coins; and the other coins by type script (§3.4) |
 | `defi_receivingAddress` | an account | an address to receive a payment |
-| `defi_send` | an account; payments, each an address and an amount; optionally a fee; the password | the transaction's id, its fee and when it retires |
-| `defi_consolidate` | an account; optionally a fee; the password | as `defi_send` |
+| `defi_send` | an account; payments, each an address and an amount; optionally a fee (P) | the transaction's id, its fee and when it retires |
+| `defi_consolidate` | an account; optionally a fee (P) | as `defi_send` |
 | `defi_cancel` | an id | |
 | `defi_history` | an account; optionally a page, of 100 entries of each list | the UTXOs received, and the transactions, each with its state |
 | `defi_rescan` | | |
 | `defi_connect` | a dapp's name and an account | the path of the token file |
 | `defi_disconnect` | a dapp's name and an account | |
-| `defi_alwaysAllow` | a dapp's name, an account, whether to allow, and to turn it on the password | |
+| `defi_alwaysAllow` | a dapp's name, an account, and whether to allow (P, if so) | |
 | `defi_connections` | | the connections, each with its type scripts and whether it is always allowed |
 | `defi_pending` | | the transactions that wait for approval, each as §4.4 describes, with its MAST hash |
-| `defi_approve` | an id, a MAST hash and the password | as `defi_send` |
+| `defi_approve` | an id and a MAST hash (P) | as `defi_send` |
+| `defi_passwordNonce` | | a nonce, the salt and the rounds |
+| `defi_withPassword` | a nonce, a method, its parameters and a proof | the result of the method |
 
 A dapp calls these in its session (§4.2), for its connection's account:
 
@@ -1402,8 +1442,10 @@ Each phase ends with its tests passing and is committed separately.
     *The user's clients* (§6). Tests: a client without the cookie is refused, and
     so is an HTTP request; a handshake forwarded from another port fails, and the
     client sends no proof; a proof of an earlier connection, or one that
-    `neptune-defi-wallet` sent, is refused; the cookie is never sent; both proofs
-    equal fixed vectors.
+    `neptune-defi-wallet` sent, is refused; neither the cookie nor the password is
+    sent; a proof of the password that another program passes on is accepted,
+    works once, and fits one method with its parameters; all proofs equal fixed
+    vectors, those of the password computed with a browser's functions.
 14. **SOFuN.** `neptune-sofun` asks the wallet for its address, and the SOFuN
     proposer plugs into the wallet (§4), which takes the proposer side of
     `sofun-design.md` (its progress phase 3), and the secrets of §4.5. Tests: the

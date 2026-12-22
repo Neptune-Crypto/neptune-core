@@ -2,6 +2,7 @@
 
 pub mod address;
 pub mod api;
+pub mod approval;
 pub mod build;
 pub mod client;
 pub mod daemon;

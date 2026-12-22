@@ -117,7 +117,8 @@ spend without approval, which can cost all the NPT of its account, and
 `always-allow <NAME> --off` ends that.
 
 If the 24-word phrase has a password, then sending, consolidating, approving and
-always allowing ask for it. A program that runs as your user of the operating
+always allowing ask for it. The client sends a proof that you typed it, never the
+password itself; `src/wallet/approval.rs` documents the proof. A program that runs as your user of the operating
 system can still do much harm, so run a dapp you do not trust as another user,
 and connect it to an account of a 24-word phrase that holds no more than it needs.
 

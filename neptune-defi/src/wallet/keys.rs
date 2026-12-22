@@ -76,7 +76,7 @@ const HARDENED: u32 = 1 << 31;
 
 /// The number of PBKDF2-HMAC-SHA512 rounds that derive the key file's
 /// encryption key from the password.
-const KEY_FILE_PBKDF2_ROUNDS: u32 = 210_000;
+pub(super) const KEY_FILE_PBKDF2_ROUNDS: u32 = 210_000;
 
 /// The only version of the key file.
 const KEY_FILE_VERSION: u8 = 1;
@@ -89,7 +89,7 @@ const KEY_FILE_PLAINTEXT: u8 = 0;
 /// password writes.
 const KEY_FILE_ENCRYPTED: u8 = 1;
 
-const KEY_FILE_SALT_LEN: usize = 16;
+pub(super) const KEY_FILE_SALT_LEN: usize = 16;
 const KEY_FILE_NONCE_LEN: usize = 12;
 const KEY_FILE_TAG_LEN: usize = 16;
 
@@ -783,18 +783,26 @@ fn decode_key_file(bytes: &[u8], password: &str) -> Result<StoredNode, KeyError>
     })
 }
 
-/// The cipher under the key that PBKDF2-HMAC-SHA512 derives from `password`
-/// and `salt`.
-fn key_file_cipher(password: &str, salt: &[u8]) -> Aes256Gcm {
+/// The key that PBKDF2-HMAC-SHA512 derives from `password` and `salt`.
+pub(super) fn password_key(password: &str, salt: &[u8], rounds: u32) -> Zeroizing<[u8; 32]> {
     let mut key = Zeroizing::new([0u8; 32]);
-    pbkdf2::pbkdf2::<Hmac<Sha512>>(
-        password.as_bytes(),
-        salt,
-        KEY_FILE_PBKDF2_ROUNDS,
-        key.as_mut(),
-    );
+    pbkdf2::pbkdf2::<Hmac<Sha512>>(password.as_bytes(), salt, rounds, key.as_mut());
+    key
+}
 
+fn key_file_cipher(password: &str, salt: &[u8]) -> Aes256Gcm {
+    let key = password_key(password, salt, KEY_FILE_PBKDF2_ROUNDS);
     Aes256Gcm::new_from_slice(key.as_ref()).expect("AES-256 takes 32-byte keys")
+}
+
+/// The salt in the encrypted key file at `path`.
+pub(super) fn key_file_salt(path: &Path) -> Result<[u8; KEY_FILE_SALT_LEN], KeyError> {
+    let bytes = fs::read(path).map_err(|error| KeyError::KeyFileIo(error.to_string()))?;
+    match bytes.as_slice() {
+        [KEY_FILE_VERSION, KEY_FILE_ENCRYPTED, _, rest @ ..] => rest.first_chunk().copied(),
+        _ => None,
+    }
+    .ok_or(KeyError::MalformedKeyFile)
 }
 
 /// Ask for a secret, without showing it if it is typed into a terminal. If the

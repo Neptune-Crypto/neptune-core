@@ -8,11 +8,14 @@
 //! an amount is a string that counts nau. Where a method takes an account,
 //! account 0 is the default.
 //!
+//! If [`Status::needs_password`], what spends, or lets a dapp spend, is called
+//! through `defi_withPassword`, which takes a proof that the user typed the
+//! password. The password itself is never sent.
+//!
 //! A dapp calls the methods `dapp_*`, which concern the account it is connected
 //! to, not here but through `neptune-defi`, in a
 //! [session](super::session::DappSession).
 
-use std::fmt;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -27,9 +30,12 @@ use neptune_rpc_api::model::wallet::transaction::RpcUtxo;
 use serde::Deserialize;
 use serde::Serialize;
 use tasm_lib::prelude::Digest;
-use zeroize::Zeroize;
 
+use super::keys::KEY_FILE_SALT_LEN;
 use crate::chain::BlockId;
+use crate::plugin::bytes_hex;
+use crate::plugin::Nonce;
+use crate::plugin::Proof;
 
 /// The port on 127.0.0.1 where the wallet serves its interface unless told
 /// otherwise, the first one after `neptune-defi`'s.
@@ -75,22 +81,34 @@ pub fn exact(amount: NativeCurrencyAmount) -> String {
         .to_owned()
 }
 
-/// The password that the key file is encrypted under.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Password(pub String);
+/// The result of `defi_passwordNonce`: what a client needs to prove that the user
+/// typed the password, as [`approval`](super::approval) describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasswordNonce {
+    /// 32 bytes in hex, for one proof.
+    #[serde(with = "bytes_hex")]
+    pub nonce: Nonce,
 
-impl fmt::Debug for Password {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Password(..)")
-    }
+    /// The key file's salt, 16 bytes in hex.
+    #[serde(with = "bytes_hex")]
+    pub salt: [u8; KEY_FILE_SALT_LEN],
+    pub rounds: u32,
 }
 
-// ponytail: the request's text and its parsed JSON are not wiped from memory.
-impl Drop for Password {
-    fn drop(&mut self) {
-        self.0.zeroize();
-    }
+/// The parameters of `defi_withPassword`, whose result is that of `method`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WithPasswordRequest {
+    /// The nonce that `defi_passwordNonce` gave.
+    #[serde(with = "bytes_hex")]
+    pub nonce: Nonce,
+    pub method: String,
+
+    /// The parameters of `method`, as JSON in a string.
+    pub params: String,
+
+    #[serde(with = "bytes_hex")]
+    pub proof: Proof,
 }
 
 /// The result of `defi_status`.
@@ -109,8 +127,9 @@ pub struct Status {
     /// balance is not up to date and the wallet builds no transaction.
     pub is_synced: bool,
 
-    /// Whether sending, approving and always allowing take the password.
-    /// They do if and only if the key file is encrypted.
+    /// Whether `defi_send`, `defi_consolidate`, `defi_approve`, and
+    /// `defi_alwaysAllow` if it allows, are called through `defi_withPassword`.
+    /// They are if and only if the key file is encrypted.
     pub needs_password: bool,
 }
 
@@ -227,13 +246,10 @@ pub struct SendRequest {
     /// The account that pays, and receives the change.
     #[serde(default)]
     pub account: u32,
-
-    #[serde(default)]
-    pub password: Option<Password>,
 }
 
 /// The parameters of `defi_consolidate`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConsolidateRequest {
     /// The fee, or none for the default one.
@@ -242,9 +258,6 @@ pub struct ConsolidateRequest {
 
     #[serde(default)]
     pub account: u32,
-
-    #[serde(default)]
-    pub password: Option<Password>,
 }
 
 /// The result of `defi_send`, of `defi_consolidate` and of `defi_approve`: a
@@ -407,10 +420,6 @@ pub struct AlwaysAllowRequest {
     pub dapp: String,
     pub account: u32,
     pub allow: bool,
-
-    /// Needed only to allow.
-    #[serde(default)]
-    pub password: Option<Password>,
 }
 
 /// One entry of the result of `defi_connections`.
@@ -489,7 +498,7 @@ pub struct ForeignSpent {
 
 /// The parameters of `defi_approve`, whose result is a [`Sent`]. The user rejects
 /// a transaction with `defi_cancel`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApproveRequest {
     pub id: Digest,
@@ -498,9 +507,6 @@ pub struct ApproveRequest {
     /// same id can differ in their outputs, but not if they have the same MAST
     /// hash.
     pub mast_hash: Digest,
-
-    #[serde(default)]
-    pub password: Option<Password>,
 }
 
 /// The parameters of `dapp_register`, which replaces what the dapp

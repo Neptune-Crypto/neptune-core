@@ -24,6 +24,7 @@ use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmoun
 use neptune_defi::chain::BlockId;
 use neptune_defi::chain::ObservedBlock;
 use neptune_defi::cookie;
+use neptune_defi::cookie::Cookie;
 use neptune_defi::driver::Driver;
 use neptune_defi::plugin;
 use neptune_defi::plugin::relay::Relay;
@@ -40,6 +41,8 @@ use neptune_defi::vault::VaultState;
 use neptune_defi::wallet::address::LockScriptHashAddress;
 use neptune_defi::wallet::api;
 use neptune_defi::wallet::api::TransactionStatus;
+use neptune_defi::wallet::approval::prove;
+use neptune_defi::wallet::approval::Approver;
 use neptune_defi::wallet::client::UserClient;
 use neptune_defi::wallet::daemon::Failure;
 use neptune_defi::wallet::daemon::Job;
@@ -555,6 +558,7 @@ struct InProcess {
     jobs: Option<mpsc::UnboundedReceiver<Job>>,
     client: Arc<UserClient>,
     address: SocketAddr,
+    cookie: Cookie,
     gate: watch::Sender<bool>,
     plugins: Plugins,
 
@@ -581,7 +585,7 @@ impl InProcess {
         driver: Driver<Accounts>,
         state_path: PathBuf,
         signer: Option<CoinTypeNode>,
-        encrypted_key: Option<PathBuf>,
+        approver: Option<Approver>,
         approval_limit: Timestamp,
     ) -> Self {
         let (gate, is_open) = watch::channel(true);
@@ -595,20 +599,21 @@ impl InProcess {
             signer,
             state_path,
             state_key: None,
-            encrypted_key,
+            approver,
             approval_limit,
         };
         let (wallet, jobs) = Wallet::new(settings, node, driver);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = wallet.clone();
-        let cookie = rand::random();
+        let cookie: Cookie = rand::random();
         tokio::spawn(async move { server.serve(listener, cookie).await });
         Self {
             wallet,
             jobs: Some(jobs),
             client: Arc::new(UserClient::connect(address, &cookie).await.unwrap()),
             address,
+            cookie,
             gate,
             plugins: setup.plugins(),
             name: random_name(),
@@ -1437,9 +1442,10 @@ async fn a_dapp_spends_only_what_the_user_allows() {
     write_key_file(&key_path, &StoredNode::CoinType(node()), "secret").unwrap();
     let state_path = setup.data_dir.join("state");
     let open = |driver| {
-        let (state_path, key_path) = (state_path.clone(), key_path.clone());
+        let state_path = state_path.clone();
+        let approver = Approver::new(&key_path, "secret").unwrap();
         let (signer, limit) = (Some(node()), APPROVAL_LIMIT);
-        InProcess::with_key(&setup, driver, state_path, signer, Some(key_path), limit)
+        InProcess::with_key(&setup, driver, state_path, signer, Some(approver), limit)
     };
     let accounts = || Accounts::of_node(node(), 3);
     let mut wallet = open(Driver::new(accounts(), 10)).await;
@@ -1610,39 +1616,62 @@ async fn a_dapp_spends_only_what_the_user_allows() {
     assert!(wallet.pending().await.is_empty());
     let kernel = TransactionKernel::decode(&drafted.kernel.0).unwrap();
     let hash = kernel.mast_hash();
-    let early = json!([id, hash, "secret"]);
-    wallet.refused("defi_approve", early).await;
+    let approval = json!([id, hash]);
+    let user = wallet.client.clone();
+    let typing = |password: &'static str, method: &'static str, params: &Value| {
+        let (client, params) = (user.clone(), params.clone());
+        async move {
+            client
+                .call_with_password::<Value>(password, method, params)
+                .await
+        }
+    };
+    let early = typing("secret", "defi_approve", &approval).await;
+    assert!(early.is_err());
     let _: Value = in_second.ok("dapp_prove", json!([id, []])).await;
     let [pending] = wallet.pending().await.try_into().unwrap();
     assert_eq!((id, hash), (pending.id, pending.mast_hash));
     assert_eq!(kernel.timestamp + APPROVAL_LIMIT, pending.expires);
     let payments = json!([{ "address": elsewhere(), "amount": npt(1).to_nau().to_string() }]);
-    for typed in [Value::Null, json!(""), json!("guess")] {
-        for (method, params) in [
-            ("defi_approve", json!([id, hash, typed])),
-            ("defi_send", json!([payments, null, 0, typed])),
-            ("defi_consolidate", json!([null, 0, typed])),
-            ("defi_alwaysAllow", json!([DAPP, 1, true, typed])),
-        ] {
-            let error = wallet.refused(method, params).await;
-            assert!(format!("{error:?}").contains("password"), "{error:?}");
+    for (method, params) in [
+        ("defi_approve", approval.clone()),
+        ("defi_send", json!([payments, null, 0])),
+        ("defi_consolidate", json!([null, 0])),
+        ("defi_alwaysAllow", json!([DAPP, 1, true])),
+    ] {
+        let error = wallet.refused(method, params.clone()).await;
+        assert!(format!("{error:?}").contains("password"), "{error:?}");
+        for password in ["", "guess"] {
+            let error = typing(password, method, &params).await.unwrap_err();
+            assert!(error.to_string().contains("password is wrong"), "{error}");
         }
     }
-    let another_hash = json!([id, Digest::default(), "secret"]);
-    wallet.refused("defi_approve", another_hash).await;
+    let another_hash = json!([id, Digest::default()]);
+    let error = typing("secret", "defi_approve", &another_hash).await;
+    assert!(error.is_err());
 
     // Always allowing approves nothing that waits already.
-    let allow = json!([DAPP, 1, true, "secret"]);
-    let _: Value = wallet.ok("defi_alwaysAllow", allow).await;
+    let allow = json!([DAPP, 1, true]);
+    typing("secret", "defi_alwaysAllow", &allow).await.unwrap();
     assert_eq!(
         TransactionStatus::WaitingForApproval,
         in_second.status(id).await
     );
-    let approval = json!([id, hash, "secret"]);
-    let sent: api::Sent = wallet.ok("defi_approve", approval.clone()).await;
+
+    // A program between the user and neptune-defi-wallet, as a web server is,
+    // passes the nonce and the proof on, and the proof works once.
+    let between = UserClient::connect(wallet.address, &wallet.cookie)
+        .await
+        .unwrap();
+    let nonce = between.call("defi_passwordNonce", json!([])).await.unwrap();
+    let proven = prove("secret", &nonce, "defi_approve", approval.to_string()).unwrap();
+    let sent: api::Sent = between.call("defi_withPassword", &proven).await.unwrap();
     assert_eq!(id, sent.id);
     assert_eq!(TransactionStatus::Queued, in_second.status(id).await);
-    wallet.refused("defi_approve", approval).await;
+    let error = wallet.refused("defi_withPassword", json!(proven)).await;
+    assert!(format!("{error:?}").contains("used"), "{error:?}");
+    let again = typing("secret", "defi_approve", &approval).await;
+    assert!(again.is_err());
     wallet.start_prover();
     setup.wait_for_mempool(1).await;
     setup.mine_mempool().await;
@@ -1686,8 +1715,8 @@ async fn a_dapp_spends_only_what_the_user_allows() {
     assert_eq!(id, pending.id);
 
     // After a restart the connections are there, with their settings.
-    let allow = json!(["another", 0, true, "secret"]);
-    let _: Value = wallet.ok("defi_alwaysAllow", allow).await;
+    let allow = json!(["another", 0, true]);
+    typing("secret", "defi_alwaysAllow", &allow).await.unwrap();
     let connections: Vec<api::ConnectedDapp> = wallet.ok("defi_connections", json!([])).await;
     let shown: Vec<_> = connections
         .iter()

@@ -21,6 +21,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::json;
 use tasm_lib::prelude::Digest;
+use zeroize::Zeroizing;
 
 /// A client of neptune-defi-wallet, which must be running.
 #[derive(Debug, Parser)]
@@ -152,14 +153,11 @@ async fn main() -> ExitCode {
 struct Client(UserClient);
 
 impl Client {
-    /// The password, if the wallet has one, which the user types.
-    async fn password(&self) -> Result<Option<api::Password>, Box<dyn Error>> {
+    /// The password, which the user types, if `neptune-defi-wallet` has one.
+    async fn password(&self) -> Result<Option<Zeroizing<String>>, Box<dyn Error>> {
         let status: api::Status = self.call("defi_status", json!([])).await?;
-        if !status.needs_password {
-            return Ok(None);
-        }
-        let typed = ask("Password: ")?;
-        Ok(Some(api::Password(typed.to_string())))
+        let typed = status.needs_password.then(|| ask("Password: "));
+        Ok(typed.transpose()?)
     }
 
     async fn call<R: DeserializeOwned>(
@@ -167,7 +165,21 @@ impl Client {
         method: &str,
         params: impl Serialize,
     ) -> Result<R, Box<dyn Error>> {
-        self.0.call(method, params).await.map_err(|error| {
+        self.call_with(None, method, params).await
+    }
+
+    /// Call `method`, and prove that the user typed `password`, if there is one.
+    async fn call_with<R: DeserializeOwned>(
+        &self,
+        password: Option<Zeroizing<String>>,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<R, Box<dyn Error>> {
+        let result = match password {
+            Some(password) => self.0.call_with_password(&password, method, params).await,
+            None => self.0.call(method, params).await,
+        };
+        result.map_err(|error| {
             match error {
                 CallError::Refused(failure) => failure.to_string(),
                 error @ CallError::Unanswered(_) => error.to_string(),
@@ -272,17 +284,21 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
                 }],
                 fee: fee(typed_fee),
                 account,
-                password: client.password().await?,
             };
-            print_sent(client.call("defi_send", request).await?);
+            let password = client.password().await?;
+            print_sent(client.call_with(password, "defi_send", request).await?);
         }
         Command::Consolidate { fee: typed_fee } => {
             let request = api::ConsolidateRequest {
                 fee: fee(typed_fee),
                 account,
-                password: client.password().await?,
             };
-            print_sent(client.call("defi_consolidate", request).await?);
+            let password = client.password().await?;
+            print_sent(
+                client
+                    .call_with(password, "defi_consolidate", request)
+                    .await?,
+            );
         }
         Command::Cancel { id } => {
             let _: serde_json::Value = client.call("defi_cancel", api::IdRequest { id }).await?;
@@ -312,9 +328,10 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
                 dapp,
                 account,
                 allow: !off,
-                password,
             };
-            let _: serde_json::Value = client.call("defi_alwaysAllow", request).await?;
+            let _: serde_json::Value = client
+                .call_with(password, "defi_alwaysAllow", request)
+                .await?;
             println!(
                 "its transactions {}",
                 if off {
@@ -364,9 +381,8 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             let request = api::ApproveRequest {
                 id,
                 mast_hash: pending.mast_hash,
-                password,
             };
-            print_sent(client.call("defi_approve", request).await?);
+            print_sent(client.call_with(password, "defi_approve", request).await?);
         }
     }
     Ok(())

@@ -780,28 +780,28 @@ async fn receive(read: &mut (impl AsyncBufRead + Unpin)) -> Result<Option<ToPlug
     })
 }
 
-/// 32 bytes as 64 digits of lowercase hex.
+/// Bytes as lowercase hex, two digits per byte.
 pub(crate) mod bytes_hex {
     use serde::de::Error;
     use serde::Deserialize;
     use serde::Deserializer;
     use serde::Serializer;
 
-    pub(crate) fn serialize<S: Serializer>(
-        bytes: &[u8; 32],
+    pub(crate) fn serialize<S: Serializer, const N: usize>(
+        bytes: &[u8; N],
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&super::cookie_hex(bytes))
     }
 
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>, const N: usize>(
         deserializer: D,
-    ) -> Result<[u8; 32], D::Error> {
+    ) -> Result<[u8; N], D::Error> {
         let hex = String::deserialize(deserializer)?;
-        if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(D::Error::custom("not 32 bytes in hex"));
+        if hex.len() != 2 * N || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(D::Error::custom(format!("not {N} bytes in hex")));
         }
-        let mut bytes = [0; 32];
+        let mut bytes = [0; N];
         for (i, byte) in bytes.iter_mut().enumerate() {
             *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(D::Error::custom)?;
         }
