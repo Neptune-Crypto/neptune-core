@@ -17,6 +17,7 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::time::Duration;
 
+use neptune_defi::plugin::server::ACCEPT_RETRY_DELAY;
 use neptune_defi::plugin::Kind;
 use neptune_defi::plugin::Notification;
 use tokio::io::AsyncBufReadExt;
@@ -36,11 +37,6 @@ const MAX_LINE_LENGTH: u64 = 128;
 /// it connects, so only a connection that was not opened by `send` takes
 /// longer, and closing it frees its file descriptor.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// How long an accept loop waits after `accept` fails before it tries again.
-/// Some failures, such as running out of file descriptors, persist, and
-/// retrying at once would spin.
-pub(crate) const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// The `neptune-core` flag that runs the notify command for `kind`.
 fn flag(kind: Kind) -> &'static str {

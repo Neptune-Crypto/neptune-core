@@ -623,9 +623,9 @@ first.
 
 ## 4. Dapps that connect to the wallet
 
-Every dapp is a process of its own, as `neptune-sofun` is. It connects to the
-defi wallet over its JSON-RPC interface (§6), and may also follow the
-chain as a plugin of `neptune-defi`. `neptune-sofun` is the first: it holds
+Every dapp is a process of its own, as `neptune-sofun` is. It is a plugin of
+`neptune-defi`, through which it reaches `neptune-defi-wallet` (§7) and may
+follow the chain. `neptune-sofun` is the first: it holds
 vaults (§4.7) and SOFuN's orders. The token dapps of third parties connect
 in the same way. The wallet holds their coins and keys and proves and submits their
 transactions; the dapp knows what its coins mean, and what its transactions
@@ -635,15 +635,16 @@ defi wallet there are no SOFuN trades.
 
 ### 4.1 Two kinds of caller
 
-The *user's client*, such as a graphical wallet, sends the wallet's cookie and
-calls the methods of the namespace `defi`. A *dapp* sends a token of its own
-and calls the methods of the namespace `dapp`. Neither credential opens the
-other namespace. §6 lists the methods.
+The *user's client*, such as a graphical wallet, connects to the port of
+`neptune-defi-wallet`, sends its cookie and calls the methods of the namespace
+`defi`. A *dapp* opens a session through `neptune-defi` (§4.2), proves that it
+knows a token of its own, and calls the methods of the namespace `dapp`. Neither
+credential opens the other namespace. §6 lists the methods.
 
 ### 4.2 Connections
 
 A *connection* is a triple of a dapp's name, an account, and a random 32-byte
-token. A token names one connection, so every request that carries it concerns
+token. A token belongs to one connection, so every call made under it concerns
 that dapp in that account, and no other.
 
 Only the user's client makes a connection, with `defi_connect`. The wallet writes
@@ -653,6 +654,17 @@ it tells the user the command that connects it. A dapp therefore never asks to
 be connected, and nothing but the user's client can open one. `defi_disconnect`
 ends a connection, deletes the file, and drops the connection's transactions that
 were not submitted. Connections outlive a restart.
+
+A *session* is what a dapp calls the methods in. The token is never sent. The
+dapp opens a session with its name, the account and a nonce, and
+`neptune-defi-wallet` answers with a nonce of its own and a proof that it knows
+the token. From then on every message, in either direction, carries an HMAC under
+the token over both nonces, the direction, a number and the message. The dapp's
+numbers rise, and an answer has the number of the call it answers. So no other
+plugin can call in the dapp's place, repeat or change a call, or answer in the
+place of `neptune-defi-wallet`, for instance with an address of its own, whatever
+name it takes. A session ends when either program stops or the user disconnects the
+dapp. `src/wallet/session.rs` documents the messages.
 
 The name is the one the dapp's documentation gives, of lowercase letters,
 digits and hyphens. Keys are derived from it (§4.5), so a dapp connected under
@@ -808,8 +820,10 @@ that runs as the same user of the operating system can, in two ways.
   127.0.0.1.
 
 So a dapp that the user does not trust runs as another user of the operating
-system, or in a container, with access to its token file, to the wallet's port and,
-if it follows the chain, to `neptune-defi`. The second way is open even then, and to
+system, or in a container, with access to its token file, to the plugin cookie and
+to the port of `neptune-defi`, but not to that of `neptune-defi-wallet`. With the
+plugin cookie it could pass for `neptune-defi` towards other plugins, but it can
+neither answer nor call under another dapp's token. The second way is open even then, and to
 anything that can reach the port. `neptune-core`'s JSON-RPC stays as it is, so
 approval protects the coins of a 24-word phrase, which `neptune-core` cannot spend,
 and not those of an 18-word phrase from a program that calls `neptune-core`
@@ -1052,10 +1066,9 @@ A transaction retires before the mempool's age limit of 10 hours.
 The wallet daemon serves a JSON-RPC interface built like `neptune-core`'s, with
 `neptune-rpc`'s transport and its convention of namespaced methods, on a port of
 its configuration on 127.0.0.1. The user's client authenticates with a cookie in
-the wallet's directory that only the user can read, as plugins authenticate to
-`neptune-defi`, and a dapp with its token (§4.2). Graphical wallets are its
+the wallet's directory that only the user can read. Graphical wallets are its
 clients, as they are `neptune-core`'s today; `neptune-defi-wallet-cli` is one
-more.
+more. No dapp uses this port.
 
 An amount is a string that counts nau, as in `neptune-core`'s interface. Where a
 method takes an account, 0 is the default. The user's client calls these:
@@ -1080,7 +1093,7 @@ method takes an account, 0 is the default. The user's client calls these:
 | `defi_pending` | | the transactions that wait for approval, each as §4.4 describes, with its MAST hash |
 | `defi_approve` | an id, a MAST hash and the password | as `defi_send` |
 
-A dapp calls these, for its connection's account:
+A dapp calls these in its session (§4.2), for its connection's account:
 
 | Method | Takes | Returns |
 |---|---|---|
@@ -1169,9 +1182,10 @@ name, and passes the response back. `src/plugin.rs` documents the messages.
 
 Every plugin proves to `neptune-defi` that it knows the cookie, which only the
 user can read. But a plugin chooses its name, so the name does not prove which
-program asks or answers.
+program asks or answers. Between a dapp and `neptune-defi-wallet`, the token does
+(§4.2).
 
-The answer to `receivingAddress` is a viewing address: the composer pays
+The answer to `dapp_receivingAddress` is a viewing address: the composer pays
 themself, and `neptune-core` pays itself, its change and consolidation outputs,
 to viewing-address keys too, because symmetric keys are deprecated. The wallet
 answers with the same address until a UTXO under it is confirmed, and with the
@@ -1315,6 +1329,11 @@ Each phase ends with its tests passing and is committed separately.
     mid-request, or does not answer in time, yields an error, not a hang; a
     response from a plugin that was not asked is ignored; a name in use is
     refused; two plugins ask each other at once.
+    *Sessions* (§4.2). Tests: a dapp with its token gets an address of its account;
+    a message with a wrong token, a repeated one and a changed one are refused; an
+    answer that `neptune-defi-wallet` did not write is an error; a token opens no
+    session of another connection, and nothing on the port of the user's clients;
+    a dapp cannot call the user's methods; a disconnected dapp's session ends.
 14. **SOFuN.** `neptune-sofun` asks the wallet for its address, and the SOFuN
     proposer plugs into the wallet (§4), which takes the proposer side of
     `sofun-design.md` (its progress phase 3), and the secrets of §4.5. Tests: the

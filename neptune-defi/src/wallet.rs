@@ -7,5 +7,6 @@ pub mod daemon;
 pub mod keys;
 pub mod prove;
 pub mod scan;
+pub mod session;
 pub mod signing;
 pub mod state;

@@ -52,11 +52,6 @@ struct Args {
     #[clap(long, default_value_t = service::DEFAULT_PORT)]
     port: u16,
 
-    /// The port on 127.0.0.1 where neptune-defi-wallet serves its JSON-RPC
-    /// interface.
-    #[clap(long, default_value_t = api::DEFAULT_PORT)]
-    wallet_port: u16,
-
     /// The height from which to look for vaults, at every start. Vaults created
     /// in an earlier block are not found.
     #[clap(long, default_value = "0", value_name = "HEIGHT")]
@@ -97,7 +92,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         .map_err(|error| format!("cannot listen on port {}: {error}", args.port))?;
     let cookie = cookie::write(&service::cookie_path(&data_directory))?;
     let settings = service::Settings {
-        wallet_url: format!("http://127.0.0.1:{}", args.wallet_port),
+        requester: connection.requester(),
         wallet_directory: api::wallet_directory(&data_directory),
         server: api::DappServer {
             port: args.port,

@@ -54,6 +54,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
@@ -84,6 +85,9 @@ use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 
 use crate::cookie::Cookie;
+
+pub mod relay;
+pub mod server;
 
 /// The version of this protocol. A plugin states the version it speaks, and
 /// `neptune-defi` refuses any other.
@@ -442,25 +446,32 @@ struct Unanswered {
 impl Requester {
     /// Ask the plugin named `to`, and wait for its answer. The error is the
     /// answerer's or `neptune-defi`'s, or says that the connection closed.
-    pub async fn request(&self, to: &str, body: String) -> Result<String, String> {
-        const CLOSED: &str = "the connection to neptune-defi is closed";
+    ///
+    /// The request is on its way when this returns, before the answer is awaited,
+    /// so requests arrive in the order in which they are made.
+    pub fn request(
+        &self,
+        to: &str,
+        body: String,
+    ) -> impl Future<Output = Result<String, String>> + Send + 'static {
         let (asker, answer) = oneshot::channel();
-        let id = {
+        {
             let mut unanswered = self.unanswered.lock().unwrap();
-            if unanswered.is_closed {
-                return Err(CLOSED.to_owned());
+            // Otherwise `asker` is dropped here, which ends the wait at once.
+            if !unanswered.is_closed {
+                unanswered.next_id += 1;
+                let id = unanswered.next_id;
+                unanswered.askers.insert(id, asker);
+                let to = to.to_owned();
+                let _ = self.outgoing.send(FromPlugin::Request { id, to, body });
             }
-            unanswered.next_id += 1;
-            let id = unanswered.next_id;
-            unanswered.askers.insert(id, asker);
-            id
-        };
-        let to = to.to_owned();
-        let _ = self.outgoing.send(FromPlugin::Request { id, to, body });
-        match answer.await {
-            Ok(Answer::Result(result)) => Ok(result),
-            Ok(Answer::Error(error)) => Err(error),
-            Err(_) => Err(CLOSED.to_owned()),
+        }
+        async move {
+            match answer.await {
+                Ok(Answer::Result(result)) => Ok(result),
+                Ok(Answer::Error(error)) => Err(error),
+                Err(_) => Err("the connection to neptune-defi is closed".to_owned()),
+            }
         }
     }
 
@@ -760,20 +771,20 @@ async fn receive(read: &mut (impl AsyncBufRead + Unpin)) -> Result<Option<ToPlug
 }
 
 /// 32 bytes as 64 digits of lowercase hex.
-mod bytes_hex {
+pub(crate) mod bytes_hex {
     use serde::de::Error;
     use serde::Deserialize;
     use serde::Deserializer;
     use serde::Serializer;
 
-    pub(super) fn serialize<S: Serializer>(
+    pub(crate) fn serialize<S: Serializer>(
         bytes: &[u8; 32],
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&super::cookie_hex(bytes))
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<[u8; 32], D::Error> {
         let hex = String::deserialize(deserializer)?;

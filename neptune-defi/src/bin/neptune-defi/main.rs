@@ -7,9 +7,10 @@
 
 mod node;
 mod notify;
-mod plugins;
-mod relay;
 
+use neptune_defi::plugin::relay::Relay;
+use neptune_defi::plugin::relay::ANSWER_LIMIT;
+use neptune_defi::plugin::server;
 use std::process::ExitCode;
 
 use tokio::sync::broadcast;
@@ -124,15 +125,15 @@ async fn run(user_args: Vec<String>) -> ExitCode {
     let plugin_address = plugin_listener
         .local_addr()
         .expect("a bound listener has an address");
-    let (to_plugins, _) = broadcast::channel(plugins::BACKLOG);
-    let terms = plugins::Terms {
+    let (to_plugins, _) = broadcast::channel(server::BACKLOG);
+    let terms = server::Terms {
         cookie,
         rpc: node_command.rpc_address,
     };
-    tokio::spawn(plugins::serve(
+    tokio::spawn(server::serve(
         plugin_listener,
         terms,
-        relay::Relay::new(relay::ANSWER_LIMIT),
+        Relay::new(ANSWER_LIMIT),
         to_plugins.clone(),
     ));
     eprintln!(

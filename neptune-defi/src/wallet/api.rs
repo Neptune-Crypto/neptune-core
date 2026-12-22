@@ -3,11 +3,13 @@
 //!
 //! The interface follows `neptune-core`'s: a method is called by a `POST` of a
 //! JSON-RPC request to `/`, its parameters are an array or an object, and an
-//! amount is a string that counts nau. Every request carries a bearer token. With
-//! the wallet's cookie, in hex, the user's client calls the methods `defi_*`. With
-//! the token of its connection, in hex, a dapp calls the methods `dapp_*`,
-//! which concern the connection's account. Where a method takes an account,
-//! account 0 is the default.
+//! amount is a string that counts nau. Every request carries the cookie of
+//! `neptune-defi-wallet`, in hex, as its bearer token, and calls one of the
+//! methods `defi_*`. Where a method takes an account, account 0 is the default.
+//!
+//! A dapp calls the methods `dapp_*`, which concern the account it is connected
+//! to, not here but through `neptune-defi`, in a
+//! [session](super::session::DappSession).
 
 use std::fmt;
 use std::path::Path;

@@ -1,6 +1,6 @@
 //! The wallet's daemon and its command-line client, against a RegTest node and
-//! a stand-in for `neptune-defi` that welcomes the wallet and sends it the
-//! notifications the test chooses.
+//! `neptune-defi`'s server for plugins, which sends the notifications the test
+//! chooses.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -27,9 +27,11 @@ use neptune_defi::cookie;
 use neptune_defi::driver::Driver;
 use neptune_defi::plugin;
 use neptune_defi::plugin::cookie_hex;
+use neptune_defi::plugin::relay::Relay;
+use neptune_defi::plugin::relay::ANSWER_LIMIT;
+use neptune_defi::plugin::server;
 use neptune_defi::plugin::Kind;
 use neptune_defi::plugin::Notification;
-use neptune_defi::plugin::ToPlugin;
 use neptune_defi::vault::service;
 use neptune_defi::vault::service::VaultService;
 use neptune_defi::vault::vault_lock_script;
@@ -39,6 +41,7 @@ use neptune_defi::vault::VaultState;
 use neptune_defi::wallet::address::LockScriptHashAddress;
 use neptune_defi::wallet::api;
 use neptune_defi::wallet::api::TransactionStatus;
+use neptune_defi::wallet::daemon::Failure;
 use neptune_defi::wallet::daemon::Job;
 use neptune_defi::wallet::daemon::Settings;
 use neptune_defi::wallet::daemon::Wallet;
@@ -49,6 +52,9 @@ use neptune_defi::wallet::keys::Phrase;
 use neptune_defi::wallet::keys::SeedManager;
 use neptune_defi::wallet::keys::StoredNode;
 use neptune_defi::wallet::scan::Scanner;
+use neptune_defi::wallet::session::CallError;
+use neptune_defi::wallet::session::DappSession;
+use neptune_defi::wallet::session::WALLET;
 use neptune_defi::wallet::state::load;
 use neptune_defi::wallet::state::Accounts;
 use neptune_primitives::block_height::BlockHeight;
@@ -89,7 +95,27 @@ const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon ab
 
 const PATIENCE: Duration = Duration::from_secs(60);
 
-/// A RegTest node of four blocks, and the stand-in for `neptune-defi`.
+/// Where plugins connect, and the cookie they need.
+#[derive(Clone)]
+struct Plugins {
+    defi: SocketAddr,
+    cookie_path: PathBuf,
+}
+
+impl Plugins {
+    async fn connect(&self, name: &str) -> plugin::Connection {
+        plugin::connect(self.defi, &self.cookie_path, name, vec![Kind::Block])
+            .await
+            .unwrap()
+    }
+}
+
+/// A name that no other plugin has.
+fn random_name() -> String {
+    format!("test-{:016x}", rand::random::<u64>())
+}
+
+/// A RegTest node of four blocks, and `neptune-defi`'s server for plugins.
 struct Setup {
     state: GlobalStateLock,
     data_directory: DataDirectory,
@@ -116,7 +142,12 @@ impl Setup {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let defi = listener.local_addr().unwrap();
         let (notifications, _) = broadcast::channel(100);
-        tokio::spawn(serve_plugins(listener, cookie, rpc, notifications.clone()));
+        tokio::spawn(server::serve(
+            listener,
+            server::Terms { cookie, rpc },
+            Relay::new(ANSWER_LIMIT),
+            notifications.clone(),
+        ));
         Self {
             state,
             data_directory,
@@ -124,6 +155,13 @@ impl Setup {
             rpc,
             defi,
             notifications,
+        }
+    }
+
+    fn plugins(&self) -> Plugins {
+        Plugins {
+            defi: self.defi,
+            cookie_path: plugin::cookie_path(&self.data_directory),
         }
     }
 
@@ -160,30 +198,6 @@ impl Setup {
     fn scanner(&self) -> Scanner {
         let directory = self.data_directory.wallet_directory_path();
         Scanner::new(SeedManager::from_wallet_dat(&directory).unwrap(), 25, None)
-    }
-}
-
-/// Welcome every plugin, and send it the notifications.
-async fn serve_plugins(
-    listener: TcpListener,
-    cookie: cookie::Cookie,
-    rpc: SocketAddr,
-    notifications: broadcast::Sender<Notification>,
-) {
-    loop {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut notifications = notifications.subscribe();
-        tokio::spawn(async move {
-            plugin::admit(&mut stream, &cookie, rpc, |_| Ok(()))
-                .await
-                .unwrap();
-            loop {
-                let message = ToPlugin::Notification(notifications.recv().await.unwrap());
-                if plugin::send(&mut stream, &message).await.is_err() {
-                    return;
-                }
-            }
-        });
     }
 }
 
@@ -440,11 +454,10 @@ async fn every_method_works_through_the_command_line() {
 
     // A dapp's transaction, which the user approves.
     let token_file = user.ok(&["connect", DAPP]).await;
-    let token = cookie_hex(&std::fs::read(token_file.trim()).unwrap());
-    let dapp = Dapp {
-        client: HttpClient::with_bearer_token(format!("http://127.0.0.1:{}", user.port), &token),
-        token_file: token_file.trim().into(),
-    };
+    let token_file = token_file.trim().into();
+    let dapp = Dapp::open(&setup.plugins(), WALLET, DAPP, 0, token_file)
+        .await
+        .unwrap();
     let request = api::TransactRequest {
         note: Some("for a test".to_owned()),
         ..paying(&elsewhere(), 1)
@@ -543,6 +556,10 @@ struct InProcess {
     client: HttpClient,
     address: SocketAddr,
     gate: watch::Sender<bool>,
+    plugins: Plugins,
+
+    /// The name of the wallet as a plugin.
+    name: String,
 }
 
 impl InProcess {
@@ -592,17 +609,21 @@ impl InProcess {
             client: HttpClient::with_bearer_token(format!("http://{address}"), "token"),
             address,
             gate,
+            plugins: setup.plugins(),
+            name: random_name(),
         }
     }
 
-    /// Follow the chain, and wait until the wallet has caught up.
-    async fn follow(&self, setup: &Setup) {
-        let cookie_path = plugin::cookie_path(&setup.data_directory);
-        let mut connection = plugin::connect(setup.defi, &cookie_path, "test", vec![Kind::Block])
-            .await
-            .unwrap();
+    /// Connect to `neptune-defi`, answer dapps, and start following the chain.
+    async fn join(&self) {
+        let mut connection = self.plugins.connect(&self.name).await;
         let wallet = self.wallet.clone();
         tokio::spawn(async move { wallet.follow(&mut connection).await });
+    }
+
+    /// Follow the chain, and wait until the wallet has caught up.
+    async fn follow(&self) {
+        self.join().await;
         eventually("the wallet catches up", || async {
             let status: api::Status = self.ok("defi_status", json!([])).await;
             status.is_synced.then_some(())
@@ -654,7 +675,8 @@ impl InProcess {
     }
 }
 
-/// Forward what arrives on `listener` to `node`, while the gate is open.
+/// Forward what arrives on `listener` to `node`, while the gate is open. Once the
+/// gate is dropped closed, close the connections instead.
 async fn forward(listener: TcpListener, node: SocketAddr, is_open: watch::Receiver<bool>) {
     loop {
         let (client, _) = listener.accept().await.unwrap();
@@ -684,7 +706,7 @@ async fn a_transaction_can_be_cancelled_until_it_is_submitted() {
     let driver = Driver::new(Accounts::single(setup.scanner()), 10);
     let state_path = setup.data_dir.join("state");
     let mut wallet = InProcess::new(&setup, driver, state_path).await;
-    wallet.follow(&setup).await;
+    wallet.follow().await;
     let balance = wallet.balance().await;
 
     let queued = wallet.send().await;
@@ -740,7 +762,7 @@ async fn a_transaction_that_cannot_be_saved_is_reported_and_not_sent() {
         assert!(format!("{error:?}").contains("not caught up"), "{error:?}");
     }
 
-    wallet.follow(&setup).await;
+    wallet.follow().await;
     let balance = wallet.balance().await;
     let id = wallet.send().await;
     assert_ne!(balance, wallet.balance().await);
@@ -767,10 +789,10 @@ async fn a_reorganization_too_deep_to_follow_is_scanned_again() {
     };
     let driver = Driver::resume(Accounts::single(setup.scanner()), vec![abandoned], 1);
     let reorganized = InProcess::new(&setup, driver, setup.data_dir.join("one")).await;
-    reorganized.follow(&setup).await;
+    reorganized.follow().await;
     let driver = Driver::new(Accounts::single(setup.scanner()), 10);
     let fresh = InProcess::new(&setup, driver, setup.data_dir.join("two")).await;
-    fresh.follow(&setup).await;
+    fresh.follow().await;
 
     assert!(fresh.balance().await.available.0 > NativeCurrencyAmount::coins(0));
     let history = |wallet: &InProcess| {
@@ -788,7 +810,7 @@ async fn requests_without_the_cookie_and_malformed_ones_are_refused() {
     let setup = Setup::new().await;
     let driver = Driver::new(Accounts::single(setup.scanner()), 10);
     let wallet = InProcess::new(&setup, driver, setup.data_dir.join("state")).await;
-    wallet.follow(&setup).await;
+    wallet.follow().await;
 
     let url = format!("http://{}", wallet.address);
     let payments = json!([{ "address": elsewhere(), "amount": "1" }]);
@@ -916,20 +938,46 @@ async fn describe(headers: HeaderMap, Json(request): Json<Value>) -> Json<Value>
     Json(json!({ "jsonrpc": "2.0", "id": request["id"], "result": descriptions }))
 }
 
-/// A dapp connected to the account `account`.
+/// A dapp connected to an account.
 struct Dapp {
-    client: HttpClient,
+    session: DappSession,
     token_file: PathBuf,
+
+    /// The session lasts as long as this connection.
+    _plugin: plugin::Connection,
 }
 
 impl Dapp {
-    async fn ok<R: serde::de::DeserializeOwned>(&self, method: &str, params: Value) -> R {
-        let result = self.client.call(method, params).await.unwrap();
-        serde_json::from_value(result).unwrap()
+    /// The dapp [`DAPP`] or another one, `name`, connected to `account` of the
+    /// `neptune-defi-wallet` that is the plugin `wallet`, with the token in
+    /// `token_file`.
+    async fn open(
+        plugins: &Plugins,
+        wallet: &str,
+        name: &str,
+        account: u32,
+        token_file: PathBuf,
+    ) -> Result<Self, CallError> {
+        let token = std::fs::read(&token_file).unwrap().try_into().unwrap();
+        let plugin = plugins.connect(&random_name()).await;
+        let session = DappSession::open(plugin.requester(), wallet, token, name, account).await?;
+        Ok(Self {
+            session,
+            token_file,
+            _plugin: plugin,
+        })
     }
 
-    async fn refused(&self, method: &str, params: Value) -> JsonError {
-        self.client.call(method, params).await.unwrap_err()
+    async fn ok<R: serde::de::DeserializeOwned>(&self, method: &str, params: Value) -> R {
+        self.session.call(method, params).await.unwrap()
+    }
+
+    /// Why `neptune-defi-wallet` refuses the call.
+    async fn refused(&self, method: &str, params: Value) -> Failure {
+        match self.session.call::<Value>(method, params).await {
+            Err(CallError::Refused(failure)) => failure,
+            other => panic!("{method}: {other:?}"),
+        }
     }
 
     async fn transact(&self, request: &api::TransactRequest) -> api::Drafted {
@@ -957,11 +1005,9 @@ impl InProcess {
     async fn connect(&self, name: &str, account: u32) -> Dapp {
         let connected: api::Connected = self.ok("defi_connect", json!([name, account])).await;
         let token_file = connected.token_file;
-        let token = cookie_hex(&std::fs::read(&token_file).unwrap());
-        Dapp {
-            client: HttpClient::with_bearer_token(format!("http://{}", self.address), &token),
-            token_file,
-        }
+        Dapp::open(&self.plugins, &self.name, name, account, token_file)
+            .await
+            .unwrap()
     }
 
     async fn pending(&self) -> Vec<api::Pending> {
@@ -1016,7 +1062,7 @@ async fn a_dapp_deposits_sends_and_withdraws() {
     let setup = Setup::new().await;
     let driver = Driver::new(Accounts::single(setup.scanner()), 10);
     let mut wallet = InProcess::new(&setup, driver, setup.data_dir.join("state")).await;
-    wallet.follow(&setup).await;
+    wallet.follow().await;
     wallet.start_prover();
     let dapp = wallet.connect(DAPP, 0).await;
 
@@ -1165,6 +1211,7 @@ async fn a_dapps_mistakes_are_refused() {
     let setup = Setup::new().await;
     let driver = Driver::new(Accounts::single(setup.scanner()), 10);
     let mut wallet = InProcess::new(&setup, driver, setup.data_dir.join("state")).await;
+    wallet.follow().await;
     let vnpt_hash = Vault::vnpt().hash();
     let dapp = wallet.connect(DAPP, 0).await;
     let another = wallet.connect("another", 0).await;
@@ -1173,12 +1220,21 @@ async fn a_dapps_mistakes_are_refused() {
         outputs: vec![api::Output::Change { coins }],
         ..empty_request()
     };
-    let error = dapp
-        .refused("dapp_transact", json!(change(vec![vnpt(1)])))
-        .await;
-    assert!(format!("{error:?}").contains("not caught up"), "{error:?}");
-    wallet.follow(&setup).await;
     let balance = wallet.balance().await;
+
+    // A wallet that cannot reach the node has not caught up.
+    let driver = Driver::new(Accounts::single(setup.scanner()), 10);
+    let state_path = setup.data_dir.join("cut off").join("state");
+    let mut cut_off = InProcess::new(&setup, driver, state_path).await;
+    cut_off.gate.send(false).unwrap();
+    cut_off.gate = watch::channel(false).0;
+    cut_off.join().await;
+    let early = cut_off.connect(DAPP, 0).await;
+    let registration = json!([DAPP, [vnpt_hash]]);
+    let _: api::Registered = early.ok("dapp_register", registration).await;
+    let request = json!(change(vec![vnpt(1)]));
+    let error = early.refused("dapp_transact", request).await;
+    assert!(format!("{error:?}").contains("not caught up"), "{error:?}");
 
     let native_hash = NativeCurrency.hash();
     for params in [
@@ -1267,7 +1323,7 @@ async fn accounts_are_apart() {
     let setup = Setup::new().await;
     let driver = Driver::new(Accounts::single(setup.scanner()), 10);
     let mut payer = InProcess::new(&setup, driver, setup.data_dir.join("payer")).await;
-    payer.follow(&setup).await;
+    payer.follow().await;
     payer.start_prover();
 
     let node = || Phrase::parse(PHRASE).unwrap().coin_type_node("").unwrap();
@@ -1276,7 +1332,7 @@ async fn accounts_are_apart() {
         InProcess::with_signer(&setup, driver, setup.data_dir.join(name), Some(node()))
     };
     let mut wallet = restore("wallet").await;
-    wallet.follow(&setup).await;
+    wallet.follow().await;
     wallet.start_prover();
 
     let available = |accounts: Vec<api::Account>| -> Vec<_> {
@@ -1340,7 +1396,7 @@ async fn accounts_are_apart() {
     assert_eq!((2, 1), (history.received.len(), history.transactions.len()));
 
     let restored = restore("restored").await;
-    restored.follow(&setup).await;
+    restored.follow().await;
     wait_for(&restored, vec![(0, npt(5)), (1, rest)]).await;
     let label = |accounts: Vec<api::Account>| accounts[1].label.clone();
     let accounts = wallet.ok("defi_accounts", json!([])).await;
@@ -1377,7 +1433,7 @@ async fn a_dapp_spends_only_what_the_user_allows() {
     let setup = Setup::new().await;
     let driver = Driver::new(Accounts::single(setup.scanner()), 10);
     let mut payer = InProcess::new(&setup, driver, setup.data_dir.join("payer")).await;
-    payer.follow(&setup).await;
+    payer.follow().await;
     payer.start_prover();
 
     let node = || Phrase::parse(PHRASE).unwrap().coin_type_node("").unwrap();
@@ -1391,7 +1447,7 @@ async fn a_dapp_spends_only_what_the_user_allows() {
     };
     let accounts = || Accounts::of_node(node(), 3);
     let mut wallet = open(Driver::new(accounts(), 10)).await;
-    wallet.follow(&setup).await;
+    wallet.follow().await;
 
     let client = wallet.client.clone();
     let wait_for = |account: u32, amount: NativeCurrencyAmount| {
@@ -1454,11 +1510,20 @@ async fn a_dapp_spends_only_what_the_user_allows() {
         let error = wallet.refused(method, json!([])).await;
         assert_eq!(-32601, error.code(), "{method}: {error:?}");
     }
-    let stranger = HttpClient::with_bearer_token(format!("http://{}", wallet.address), "guess");
-    assert!(stranger
-        .call("dapp_receivingAddress", json!([]))
-        .await
-        .is_err());
+    // A token opens nothing but a session of its own connection, and not the
+    // port of the user's clients.
+    for (name, account) in [("another", 0), (DAPP, 1), (DAPP, 2), ("../0-vaults", 0)] {
+        let token_file = in_first.token_file.clone();
+        let opened = Dapp::open(&wallet.plugins, &wallet.name, name, account, token_file);
+        assert!(opened.await.is_err(), "{name} in {account}");
+    }
+    let token = cookie_hex(&std::fs::read(&in_first.token_file).unwrap());
+    let client = HttpClient::with_bearer_token(format!("http://{}", wallet.address), &token);
+    let error = client.call("dapp_receivingAddress", json!([])).await;
+    assert!(
+        matches!(&error, Err(JsonError::HttpError { message }) if message.contains("401")),
+        "{error:?}"
+    );
 
     // One type script belongs to one dapp in each account.
     let vnpt_hash = Vault::vnpt().hash();
@@ -1622,11 +1687,7 @@ async fn a_dapp_spends_only_what_the_user_allows() {
     // A disconnected dapp's token opens nothing, and its transaction is
     // dropped. The other connection of the same dapp stays.
     let _: Value = wallet.ok("defi_disconnect", json!([DAPP, 0])).await;
-    assert!(in_first
-        .client
-        .call("dapp_receivingAddress", json!([]))
-        .await
-        .is_err());
+    in_first.refused("dapp_receivingAddress", json!([])).await;
     assert!(!in_first.token_file.exists());
     wait_for(0, npt(10)).await;
     let [pending] = wallet.pending().await.try_into().unwrap();
@@ -1644,18 +1705,15 @@ async fn a_dapp_spends_only_what_the_user_allows() {
     assert_eq!(vec![vnpt_hash], connections[0].type_scripts);
     let driver = load(&state_path, None, accounts(), 10).unwrap().unwrap();
     let restarted = open(driver).await;
-    restarted.follow(&setup).await;
+    restarted.follow().await;
     let reloaded: Vec<api::ConnectedDapp> = restarted.ok("defi_connections", json!([])).await;
     assert_eq!(connections, reloaded);
-    let token = cookie_hex(&std::fs::read(&in_second.token_file).unwrap());
-    let url = format!("http://{}", restarted.address);
-    let client = HttpClient::with_bearer_token(url, &token);
-    client
-        .call("dapp_receivingAddress", json!([]))
+    let token_file = in_second.token_file.clone();
+    let reopened = Dapp::open(&setup.plugins(), &restarted.name, DAPP, 1, token_file)
         .await
         .unwrap();
-    let dropped = client.call("dapp_transaction", json!([id])).await;
-    assert!(dropped.is_err());
+    let _: api::Receive = reopened.ok("dapp_receivingAddress", json!([])).await;
+    reopened.refused("dapp_transaction", json!([id])).await;
 }
 
 /// A dapp's transaction that is not approved in time is dropped, whether or
@@ -1667,7 +1725,7 @@ async fn a_transaction_not_approved_in_time_is_dropped() {
     let state_path = setup.data_dir.join("state");
     let limit = Timestamp::seconds(3);
     let wallet = InProcess::with_key(&setup, driver, state_path, None, None, limit).await;
-    wallet.follow(&setup).await;
+    wallet.follow().await;
     let dapp = wallet.connect(DAPP, 0).await;
     let balance = wallet.balance().await;
 
@@ -1696,13 +1754,15 @@ async fn the_vault_service_deposits_sends_and_withdraws() {
     let setup = Setup::new().await;
     let driver = Driver::new(Accounts::single(setup.scanner()), 10);
     let mut wallet = InProcess::new(&setup, driver, setup.data_dir.join("state")).await;
-    wallet.follow(&setup).await;
+    wallet.name = WALLET.to_owned();
+    wallet.follow().await;
     wallet.start_prover();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let sofun = wallet.plugins.connect("sofun").await;
     let settings = service::Settings {
-        wallet_url: format!("http://{}", wallet.address),
+        requester: sofun.requester(),
         wallet_directory: setup.data_dir.clone(),
         server: api::DappServer {
             port: address.port(),
@@ -1844,7 +1904,6 @@ async fn neptune_sofun_works_through_the_command_line() {
     };
     let _sofun = command(env!("CARGO_BIN_EXE_neptune-sofun"))
         .arg(format!("--plugin-address={}", setup.defi))
-        .arg(format!("--wallet-port={}", user.port))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

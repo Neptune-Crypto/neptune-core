@@ -3,6 +3,7 @@
 //! one at a time.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
@@ -62,6 +63,12 @@ use super::keys::StoredNode;
 use super::prove::prove;
 use super::prove::submit;
 use super::prove::SubmitError;
+use super::session;
+use super::session::Call;
+use super::session::Open;
+use super::session::Opened;
+use super::session::Sessions;
+use super::session::ToWallet;
 use super::state::save;
 use super::state::transaction_id;
 use super::state::Accounts;
@@ -71,6 +78,7 @@ use super::state::SentTransaction;
 use super::state::WalletState;
 use super::state::WalletUtxo;
 use crate::cookie;
+use crate::cookie::Cookie;
 use crate::driver::Driver;
 use crate::driver::DriverError;
 use crate::driver::RpcChain;
@@ -128,8 +136,11 @@ pub struct Wallet<C> {
     inner: Mutex<Inner>,
     queue: mpsc::UnboundedSender<Job>,
 
-    /// Notified when the wallet is to scan the chain again.
-    rescan: Notify,
+    /// Notified when there may be blocks to apply.
+    blocks: Notify,
+
+    /// The dapps' sessions.
+    sessions: std::sync::Mutex<Sessions>,
 }
 
 /// What requests, the chain and the prover change.
@@ -174,16 +185,6 @@ impl Waiting {
     }
 }
 
-/// Who sent a request.
-#[derive(Debug, Clone, Copy)]
-enum Caller {
-    /// The user's client, which has the cookie.
-    User,
-
-    /// The dapp whose token has this hash.
-    Dapp(Digest),
-}
-
 /// The hash of a token, given in hex.
 fn token_hash(token: &[u8]) -> Digest {
     let elements: Vec<_> = token.iter().map(|&byte| bfe!(byte)).collect();
@@ -217,13 +218,17 @@ pub struct Job {
 }
 
 /// Why a request failed: a JSON-RPC error code, and a message for the user.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Failure {
     code: i32,
     message: String,
 }
 
 impl Failure {
+    pub fn code(&self) -> i32 {
+        self.code
+    }
+
     const PARSE_ERROR: i32 = -32700;
     const METHOD_NOT_FOUND: i32 = -32601;
     const INVALID_PARAMS: i32 = -32602;
@@ -239,6 +244,12 @@ impl Failure {
     /// A request the wallet understood and cannot fulfil.
     fn wallet(message: impl ToString) -> Self {
         Self::new(Self::WALLET, message)
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
     }
 }
 
@@ -263,7 +274,8 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
                 failed: vec![],
             }),
             queue,
-            rescan: Notify::new(),
+            blocks: Notify::new(),
+            sessions: std::sync::Mutex::default(),
         };
         (Arc::new(wallet), jobs)
     }
@@ -319,24 +331,34 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
 
     /// Follow the chain, as the notifications on `connection` tell, until
     /// `neptune-defi` closes the connection.
-    pub async fn follow(&self, connection: &mut plugin::Connection) -> Result<(), ConnectError> {
-        loop {
-            let result = self.catch_up().await;
-            if let Err(error) = &result {
-                eprintln!("neptune-defi-wallet: {error}");
+    pub async fn follow(
+        self: &Arc<Self>,
+        connection: &mut plugin::Connection,
+    ) -> Result<(), ConnectError> {
+        let listening = async {
+            while let Some(event) = connection.next().await? {
+                match event {
+                    Event::Request(request) => self.answer(request, connection.requester()),
+                    Event::Notification(_) | Event::Lagged(_) => self.blocks.notify_one(),
+                }
             }
-            tokio::select! {
-                event = connection.next() => match event? {
-                    Some(Event::Request(request)) => {
-                        let error = "neptune-defi-wallet answers no requests yet".to_owned();
-                        connection.requester().respond(request.id, Answer::Error(error));
-                    }
-                    Some(_) => {}
-                    None => return Ok(()),
-                },
-                () = self.rescan.notified() => {}
-                () = tokio::time::sleep(RETRY_DELAY), if result.is_err() => {}
+            Ok(())
+        };
+        let following = async {
+            loop {
+                let result = self.catch_up().await;
+                if let Err(error) = &result {
+                    eprintln!("neptune-defi-wallet: {error}");
+                }
+                tokio::select! {
+                    () = self.blocks.notified() => {}
+                    () = tokio::time::sleep(RETRY_DELAY), if result.is_err() => {}
+                }
             }
+        };
+        tokio::select! {
+            result = listening => result,
+            () = following => unreachable!("following the chain does not end"),
         }
     }
 
@@ -967,7 +989,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         let mut inner = self.inner.lock().await;
         inner.restart();
         self.save_or_report(&inner.driver);
-        self.rescan.notify_one();
+        self.blocks.notify_one();
     }
 
     /// The result of the method `method` with parameters `params`, for the user's
@@ -1066,18 +1088,63 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         Ok(result)
     }
 
-    /// Who sends requests with the bearer token `token`, if anyone may.
-    async fn caller(&self, token: &[u8], cookie: &str) -> Option<Caller> {
-        if token == cookie.as_bytes() {
-            return Some(Caller::User);
-        }
-        let hash = token_hash(token);
-        let inner = self.inner.lock().await;
-        inner.connection(hash).ok().map(|_| Caller::Dapp(hash))
+    /// Answer another plugin's `request`, which opens a dapp's session or is a
+    /// message in one, without waiting for the answer to be ready.
+    fn answer(self: &Arc<Self>, request: plugin::Request, requester: plugin::Requester) {
+        let wallet = self.clone();
+        // A session's messages are accepted here, in the order in which they
+        // arrive, since their numbers must rise. What they ask runs side by side.
+        let received = match serde_json::from_str(&request.body) {
+            Ok(ToWallet::Open(open)) => {
+                tokio::spawn(async move {
+                    let opened = wallet.open_session(&open).await;
+                    let answer = opened.map_or_else(Answer::Error, |opened| {
+                        Answer::Result(session::json(&opened))
+                    });
+                    requester.respond(request.id, answer);
+                });
+                return;
+            }
+            Ok(ToWallet::Message(message)) => self.sessions.lock().unwrap().receive(message),
+            Err(error) => Err(error.to_string()),
+        };
+        let received = match received {
+            Ok(received) => received,
+            Err(error) => return requester.respond(request.id, Answer::Error(error)),
+        };
+        tokio::spawn(async move {
+            wallet.inner.lock().await.drop_expired();
+            let result = match serde_json::from_str(&received.body) {
+                Ok(Call { method, params }) => {
+                    wallet.call_dapp(received.token_hash, &method, params).await
+                }
+                Err(error) => Err(Failure::new(Failure::PARSE_ERROR, error)),
+            };
+            let outcome = result.map_or_else(session::Outcome::Error, session::Outcome::Result);
+            let answer = received.answer(session::json(&outcome));
+            requester.respond(request.id, Answer::Result(session::json(&answer)));
+        });
+    }
+
+    /// Open a session for the connection that `request` names, with the token
+    /// that the dapp reads too.
+    async fn open_session(&self, request: &Open) -> Result<Opened, String> {
+        let (dapp, account) = (&request.dapp, request.account);
+        let mut inner = self.inner.lock().await;
+        // Only the name of a connection is safe to make a path of.
+        let connection = inner.connection_of(dapp, account);
+        let hash = connection.map_err(|error| error.to_string())?.token_hash;
+        let token = std::fs::read(self.token_path(dapp, account))
+            .map_err(|error| format!("cannot read the token: {error}"))?;
+        let token = Cookie::try_from(token)
+            .ok()
+            .filter(|token| token_hash(cookie_hex(token).as_bytes()) == hash)
+            .ok_or("the token file does not hold the token of the connection")?;
+        Ok(self.sessions.lock().unwrap().open(request, token, hash))
     }
 
     /// Serve the JSON-RPC interface on `listener` to the user's clients, whose
-    /// bearer token is `token`, and to the dapps connected.
+    /// bearer token is `token`.
     pub async fn serve(self: Arc<Self>, listener: TcpListener, token: &str) -> io::Result<()> {
         let cookie: Arc<str> = token.into();
         let app = Router::new()
@@ -1355,10 +1422,10 @@ struct Request {
     id: Value,
 }
 
-/// Answer one request, if it carries the cookie or a dapp's token.
+/// Answer one request, if it carries the cookie.
 ///
-/// A web page that the user visits can post to the wallet's port, but cannot
-/// know either.
+/// A web page that the user visits can post to the port, but cannot know the
+/// cookie.
 async fn handle<C: RpcApi + Clone + Send + Sync + 'static>(
     State((wallet, cookie)): State<(Arc<Wallet<C>>, Arc<str>)>,
     headers: HeaderMap,
@@ -1368,19 +1435,13 @@ async fn handle<C: RpcApi + Clone + Send + Sync + 'static>(
         .get(AUTHORIZATION)
         .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
         .unwrap_or_default();
-    let Some(caller) = wallet.caller(token, &cookie).await else {
+    if token != cookie.as_bytes() {
         return StatusCode::UNAUTHORIZED.into_response();
-    };
+    }
     wallet.inner.lock().await.drop_expired();
 
     let (id, result) = match serde_json::from_slice::<Request>(&body) {
-        Ok(Request { method, params, id }) => {
-            let result = match caller {
-                Caller::User => wallet.call(&method, params).await,
-                Caller::Dapp(token) => wallet.call_dapp(token, &method, params).await,
-            };
-            (id, result)
-        }
+        Ok(Request { method, params, id }) => (id, wallet.call(&method, params).await),
         Err(error) => (Value::Null, Err(Failure::new(Failure::PARSE_ERROR, error))),
     };
     let response = match result {

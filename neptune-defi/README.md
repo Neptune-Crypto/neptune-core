@@ -94,7 +94,7 @@ account a command is about. The phrase alone restores them all.
 `send` returns at once, and the wallet then proves the transaction, which takes
 minutes, and submits it. `history` shows how far it is.
 
-Other programs reach the wallet as the client does: by JSON-RPC on
+Graphical wallets reach the wallet as the client does: by JSON-RPC on
 `127.0.0.1:9803`, with the hex of the 32 bytes in `defi-wallet/.cookie`, in
 `neptune-core`'s data directory, as the bearer token. `src/wallet/api.rs`
 documents the methods' parameters and results.
@@ -103,8 +103,10 @@ A dapp is a program that implements a protocol on top of Neptune Cash, of which
 `neptune-core` knows nothing. It can use the coins of one account of the wallet
 once you connect it to that account.
 `connect <NAME>` connects it to the account that `--account` gives, and shows the
-file with the token that the dapp needs. With that token it calls the
-methods `dapp_*`, and can neither call the others nor see another account. It
+file with the token that the dapp needs. The dapp is a plugin of `neptune-defi`,
+through which it calls the methods `dapp_*` of `neptune-defi-wallet`, proving that
+it knows the token without sending it. It can neither call the other methods nor
+see another account. `src/wallet/session.rs` documents how. It
 needs no server of its own, but may run one to describe its coins to the wallet.
 
 The wallet proves a dapp's transaction only once you approve it. `pending`

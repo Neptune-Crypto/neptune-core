@@ -5,15 +5,15 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use neptune_defi::plugin::Answer;
-use neptune_defi::plugin::Request;
-use neptune_defi::plugin::Response;
-use neptune_defi::plugin::ToPlugin;
+use crate::plugin::Answer;
+use crate::plugin::Request;
+use crate::plugin::Response;
+use crate::plugin::ToPlugin;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
 /// How long a plugin has to answer a request.
-pub(crate) const ANSWER_LIMIT: Duration = Duration::from_secs(60);
+pub const ANSWER_LIMIT: Duration = Duration::from_secs(60);
 
 /// How many requests a plugin may have to answer at once.
 const MAX_UNANSWERED: usize = 64;
@@ -21,7 +21,7 @@ const MAX_UNANSWERED: usize = 64;
 /// The plugins connected, and the requests between them that have no response
 /// yet.
 #[derive(Debug, Clone)]
-pub(crate) struct Relay {
+pub struct Relay {
     inner: Arc<Mutex<Inner>>,
     answer_limit: Duration,
 }
@@ -71,7 +71,7 @@ impl Unanswered {
 /// A plugin's place among those connected. Dropping it, as its connection
 /// closes, frees the name, and fails the requests that wait for its answer.
 #[derive(Debug)]
-pub(crate) struct Seat {
+pub struct Seat {
     relay: Relay,
     name: String,
     member: Member,
@@ -84,7 +84,7 @@ fn respond(outgoing: &mpsc::UnboundedSender<ToPlugin>, id: u64, answer: Answer) 
 
 impl Relay {
     /// A relay without plugins, which waits `answer_limit` for an answer.
-    pub(crate) fn new(answer_limit: Duration) -> Self {
+    pub fn new(answer_limit: Duration) -> Self {
         Self {
             inner: Arc::default(),
             answer_limit,
@@ -93,10 +93,7 @@ impl Relay {
 
     /// Connect the plugin `name`, unless one of that name is connected. What it
     /// must be sent arrives on the receiver.
-    pub(crate) fn join(
-        &self,
-        name: &str,
-    ) -> Result<(Seat, mpsc::UnboundedReceiver<ToPlugin>), String> {
+    pub fn join(&self, name: &str) -> Result<(Seat, mpsc::UnboundedReceiver<ToPlugin>), String> {
         let mut inner = self.inner.lock().unwrap();
         if inner.plugins.contains_key(name) {
             return Err(format!("a plugin named {name:?} is connected already"));
@@ -138,7 +135,7 @@ impl Inner {
 impl Seat {
     /// Pass this plugin's request `id` on to the plugin `to`, or answer that it
     /// cannot be.
-    pub(crate) fn ask(&self, id: u64, to: &str, body: String) {
+    pub fn ask(&self, id: u64, to: &str, body: String) {
         let refuse = |error| respond(&self.member.outgoing, id, Answer::Error(error));
 
         let mut inner = self.relay.inner.lock().unwrap();
@@ -176,7 +173,7 @@ impl Seat {
 
     /// Pass this plugin's response on, if it answers a request that this plugin
     /// was asked and that still waits.
-    pub(crate) fn answer(&self, Response { id, answer }: Response) {
+    pub fn answer(&self, Response { id, answer }: Response) {
         let mut inner = self.relay.inner.lock().unwrap();
         let was_asked = |request: &Unanswered| request.answerer == self.member.connection;
         if inner.unanswered.get(&id).is_some_and(was_asked) {

@@ -30,6 +30,7 @@ use neptune_defi::wallet::keys::SeedManager;
 use neptune_defi::wallet::keys::StateKey;
 use neptune_defi::wallet::keys::StoredNode;
 use neptune_defi::wallet::scan::Scanner;
+use neptune_defi::wallet::session::WALLET;
 use neptune_defi::wallet::state::load;
 use neptune_defi::wallet::state::Accounts;
 use neptune_primitives::block_height::BlockHeight;
@@ -247,7 +248,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let mut connection = plugin::connect(
         args.plugin_address,
         &plugin::cookie_path(&data_directory),
-        "wallet",
+        WALLET,
         vec![Kind::Block],
     )
     .await

@@ -1,16 +1,17 @@
 //! The plugins connected to `neptune-defi`, one task per plugin.
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
-use neptune_defi::cookie::Cookie;
-use neptune_defi::plugin::admit;
-use neptune_defi::plugin::read_line;
-use neptune_defi::plugin::send;
-use neptune_defi::plugin::FromPlugin;
-use neptune_defi::plugin::Hello;
-use neptune_defi::plugin::Kind;
-use neptune_defi::plugin::Notification;
-use neptune_defi::plugin::ToPlugin;
+use crate::cookie::Cookie;
+use crate::plugin::admit;
+use crate::plugin::read_line;
+use crate::plugin::send;
+use crate::plugin::FromPlugin;
+use crate::plugin::Hello;
+use crate::plugin::Kind;
+use crate::plugin::Notification;
+use crate::plugin::ToPlugin;
 use tokio::io::BufReader;
 use tokio::net::tcp::OwnedReadHalf;
 use tokio::net::tcp::OwnedWriteHalf;
@@ -19,27 +20,31 @@ use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 
-use crate::notify::ACCEPT_RETRY_DELAY;
-use crate::relay::Relay;
-use crate::relay::Seat;
+use super::relay::Relay;
+use super::relay::Seat;
+
+/// How long an accept loop waits after `accept` fails before it tries again.
+/// Some failures, such as running out of file descriptors, persist, and
+/// retrying at once would spin.
+pub const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// How many notifications a plugin may fall behind by before the oldest are
 /// dropped for it.
-pub(crate) const BACKLOG: usize = 1024;
+pub const BACKLOG: usize = 1024;
 
 /// What every plugin is told, and what it must prove to know.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Terms {
+pub struct Terms {
     /// The plugin cookie.
-    pub(crate) cookie: Cookie,
+    pub cookie: Cookie,
 
     /// Where `neptune-core` serves JSON-RPC.
-    pub(crate) rpc: SocketAddr,
+    pub rpc: SocketAddr,
 }
 
 /// Accept plugins on `listener` and serve each in a task of its own, with the
 /// notifications sent on `notifications` and the requests of the others.
-pub(crate) async fn serve(
+pub async fn serve(
     listener: TcpListener,
     terms: Terms,
     relay: Relay,
@@ -143,20 +148,18 @@ async fn talk_to(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use neptune_defi::cookie;
-    use neptune_defi::plugin::connect;
-    use neptune_defi::plugin::Answer;
-    use neptune_defi::plugin::Challenge;
-    use neptune_defi::plugin::ConnectError;
-    use neptune_defi::plugin::Event;
-    use neptune_defi::plugin::Nonce;
-    use neptune_defi::plugin::Proof;
-    use neptune_defi::plugin::Request;
-    use neptune_defi::plugin::Response;
-    use neptune_defi::plugin::PROTOCOL_VERSION;
-    use neptune_defi::tasm_lib::prelude::Digest;
+    use crate::cookie;
+    use crate::plugin::connect;
+    use crate::plugin::Answer;
+    use crate::plugin::Challenge;
+    use crate::plugin::ConnectError;
+    use crate::plugin::Event;
+    use crate::plugin::Nonce;
+    use crate::plugin::Proof;
+    use crate::plugin::Request;
+    use crate::plugin::Response;
+    use crate::plugin::PROTOCOL_VERSION;
+    use crate::tasm_lib::prelude::Digest;
     use tokio::io::AsyncBufReadExt;
     use tokio::io::AsyncWriteExt;
     use tokio::io::Lines;
@@ -172,7 +175,7 @@ mod tests {
     }
 
     async fn server() -> Server {
-        server_with(crate::relay::ANSWER_LIMIT).await
+        server_with(crate::plugin::relay::ANSWER_LIMIT).await
     }
 
     /// A server that waits `answer_limit` for the answer to a request.
@@ -788,7 +791,7 @@ mod tests {
         let server = server().await;
         let mut other = Plugin::named(&server, "other").await;
         let proof = serde_json::to_string(&FromPlugin::Proof([7; 32])).unwrap();
-        let too_long = "x".repeat(neptune_defi::plugin::MAX_MESSAGE_LENGTH as usize + 1);
+        let too_long = "x".repeat(crate::plugin::MAX_MESSAGE_LENGTH as usize + 1);
         for line in ["nonsense", "", &proof, &too_long] {
             let mut plugin = Plugin::named(&server, "breaker").await;
             let _ = plugin.write.write_all(line.as_bytes()).await;
