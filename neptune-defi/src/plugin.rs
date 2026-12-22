@@ -34,7 +34,25 @@
 //!
 //! A notification is a hint, not a fact: it says that something happened and
 //! names it, and a plugin reads what it names from `neptune-core`.
+//!
+//! A plugin can also send another one a [`Request`], through `neptune-defi`:
+//!
+//! ```text
+//! asker                     neptune-defi                  answerer
+//!   |-- request 7, to Y ------->|                             |
+//!   |                           |-- request 42, from X ------>|
+//!   |                           |<- response 42 --------------|
+//!   |<- response 7 -------------|                             |
+//! ```
+//!
+//! The asker, X, picks the id of its request, and `neptune-defi` picks another
+//! towards the answerer, Y. Y is the name of a plugin's hello, and no two
+//! plugins connected at once have the same. The response is an error if no
+//! plugin Y is connected, or if it disconnects, has too many requests to answer,
+//! or takes too long. A plugin chooses its own name, so the name proves nothing
+//! about who asks or answers.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::net::IpAddr;
@@ -43,6 +61,8 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use hmac::Hmac;
@@ -58,14 +78,16 @@ use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
 use tokio::io::BufReader;
-use tokio::io::Lines;
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
+use tokio::task::AbortHandle;
 
 use crate::cookie::Cookie;
 
 /// The version of this protocol. A plugin states the version it speaks, and
 /// `neptune-defi` refuses any other.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Where `neptune-defi` listens for plugins unless told otherwise. The port is
 /// the first one after those `neptune-core` uses by default.
@@ -95,6 +117,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The most bytes of a plugin's handshake that `neptune-defi` reads.
 const MAX_HANDSHAKE_LENGTH: u64 = 64 * 1024;
+
+/// The longest message after the handshake, in bytes. The witness of a type
+/// script, in hex, takes megabytes.
+pub const MAX_MESSAGE_LENGTH: u64 = 64 << 20;
 
 /// The plugin cookie's file in `data_directory`: next to `neptune-core`'s own
 /// RPC cookie.
@@ -180,7 +206,8 @@ impl FromStr for Notification {
 /// A plugin's first message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
-    /// What the plugin calls itself, for `neptune-defi`'s log.
+    /// What the plugin calls itself, and what other plugins' requests call it.
+    /// No other plugin connected has the same name.
     pub name: String,
 
     /// The protocol version the plugin speaks.
@@ -250,6 +277,38 @@ impl Transcript<'_> {
     }
 }
 
+/// What a plugin asks of another, as the answerer gets it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Request {
+    /// What names the request in its [`Response`].
+    pub id: u64,
+
+    /// The name of the plugin that asks.
+    pub from: String,
+
+    /// What is asked. Its form is between the two plugins.
+    pub body: String,
+}
+
+/// The answer to a request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Response {
+    /// The request's id.
+    pub id: u64,
+
+    #[serde(flatten)]
+    pub answer: Answer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Answer {
+    Result(String),
+
+    /// Why there is no result, from the answerer or from `neptune-defi`.
+    Error(String),
+}
+
 /// A message from a plugin to `neptune-defi`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -259,6 +318,15 @@ pub enum FromPlugin {
     /// The proof that the plugin knows the cookie, in hex, which answers a
     /// [`Challenge`].
     Proof(#[serde(with = "bytes_hex")] Proof),
+
+    /// A request to the plugin named `to`.
+    Request {
+        id: u64,
+        to: String,
+        body: String,
+    },
+
+    Response(Response),
 }
 
 /// A message from `neptune-defi` to a plugin.
@@ -280,6 +348,9 @@ pub enum ToPlugin {
     /// dropped, oldest first. Notifications are hints, so a plugin catches up
     /// by reading the state of the node rather than by replaying them.
     Lagged(u64),
+
+    Request(Request),
+    Response(Response),
 }
 
 /// Why a plugin could not connect, or lost its connection.
@@ -324,19 +395,95 @@ impl From<io::Error> for ConnectError {
 }
 
 /// What a welcomed plugin is sent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Notification(Notification),
 
     /// See [`ToPlugin::Lagged`].
     Lagged(u64),
+
+    /// Another plugin's request, which [`Requester::respond`] answers.
+    Request(Request),
 }
 
-/// A plugin's connection to `neptune-defi`, after the welcome.
+/// A plugin's connection to `neptune-defi`, after the welcome. Dropping it
+/// closes it.
 #[derive(Debug)]
 pub struct Connection {
     rpc: SocketAddr,
-    lines: Lines<BufReader<TcpStream>>,
+    requester: Requester,
+
+    // ponytail: unbounded, so a plugin that reads no events piles them up in its
+    // own memory. Notifications are small, and neptune-defi limits the requests
+    // that wait for one plugin.
+    events: mpsc::UnboundedReceiver<Result<Event, ConnectError>>,
+    tasks: [AbortHandle; 2],
+}
+
+/// Sends requests to other plugins, and the responses to theirs, over a
+/// [`Connection`]. Its clones share the connection, so a plugin can ask and
+/// answer in several tasks at once.
+#[derive(Debug, Clone)]
+pub struct Requester {
+    outgoing: mpsc::UnboundedSender<FromPlugin>,
+    unanswered: Arc<Mutex<Unanswered>>,
+}
+
+/// The plugin's own requests without a response.
+#[derive(Debug, Default)]
+struct Unanswered {
+    next_id: u64,
+    askers: HashMap<u64, oneshot::Sender<Answer>>,
+
+    /// Whether the connection is closed, so that no response will come.
+    is_closed: bool,
+}
+
+impl Requester {
+    /// Ask the plugin named `to`, and wait for its answer. The error is the
+    /// answerer's or `neptune-defi`'s, or says that the connection closed.
+    pub async fn request(&self, to: &str, body: String) -> Result<String, String> {
+        const CLOSED: &str = "the connection to neptune-defi is closed";
+        let (asker, answer) = oneshot::channel();
+        let id = {
+            let mut unanswered = self.unanswered.lock().unwrap();
+            if unanswered.is_closed {
+                return Err(CLOSED.to_owned());
+            }
+            unanswered.next_id += 1;
+            let id = unanswered.next_id;
+            unanswered.askers.insert(id, asker);
+            id
+        };
+        let to = to.to_owned();
+        let _ = self.outgoing.send(FromPlugin::Request { id, to, body });
+        match answer.await {
+            Ok(Answer::Result(result)) => Ok(result),
+            Ok(Answer::Error(error)) => Err(error),
+            Err(_) => Err(CLOSED.to_owned()),
+        }
+    }
+
+    /// Answer the request `id`.
+    pub fn respond(&self, id: u64, answer: Answer) {
+        let response = Response { id, answer };
+        let _ = self.outgoing.send(FromPlugin::Response(response));
+    }
+
+    /// Hand `response` to whoever asked, unless they stopped waiting.
+    fn resolve(&self, response: Response) {
+        let asker = self.unanswered.lock().unwrap().askers.remove(&response.id);
+        if let Some(asker) = asker {
+            let _ = asker.send(response.answer);
+        }
+    }
+
+    /// Have the requests without a response fail, and all later ones.
+    fn close(&self) {
+        let mut unanswered = self.unanswered.lock().unwrap();
+        unanswered.is_closed = true;
+        unanswered.askers.clear();
+    }
 }
 
 /// Connect to the `neptune-defi` listening on `address`, as the plugin `name`,
@@ -358,17 +505,17 @@ pub async fn connect(
         .map_err(|_| io::Error::other("the plugin cookie's file does not hold 32 bytes"))?;
     let nonce = rand::random();
 
-    let mut lines = BufReader::new(TcpStream::connect(address).await?).lines();
-    let address = lines.get_ref().get_ref().peer_addr()?;
+    let mut stream = BufReader::new(TcpStream::connect(address).await?);
+    let address = stream.get_ref().peer_addr()?;
     let hello = FromPlugin::Hello(Hello {
         name: name.to_owned(),
         protocol: PROTOCOL_VERSION,
         nonce,
         subscribe,
     });
-    send(lines.get_mut().get_mut(), &hello).await?;
+    send(&mut stream, &hello).await?;
 
-    let challenge = match receive_in_handshake(&mut lines).await? {
+    let challenge = match receive_in_handshake(&mut stream).await? {
         ToPlugin::Challenge(challenge) => challenge,
         other => return Err(out_of_place("a challenge", &other)),
     };
@@ -384,21 +531,18 @@ pub async fn connect(
         .map_err(|_| ConnectError::WrongCookie(address))?;
 
     let proof = transcript.of_plugin().finalize().into_bytes().into();
-    send(lines.get_mut().get_mut(), &FromPlugin::Proof(proof)).await?;
-    match receive_in_handshake(&mut lines).await? {
-        ToPlugin::Welcome {} => Ok(Connection {
-            rpc: challenge.rpc,
-            lines,
-        }),
+    send(&mut stream, &FromPlugin::Proof(proof)).await?;
+    match receive_in_handshake(&mut stream).await? {
+        ToPlugin::Welcome {} => Ok(Connection::new(challenge.rpc, stream)),
         other => Err(out_of_place("a welcome", &other)),
     }
 }
 
 /// The next message of a handshake, unless it is a refusal.
 async fn receive_in_handshake(
-    lines: &mut Lines<BufReader<TcpStream>>,
+    read: &mut (impl AsyncBufRead + Unpin),
 ) -> Result<ToPlugin, ConnectError> {
-    match receive(lines).await? {
+    match receive(read).await? {
         Some(ToPlugin::Refused(reason)) => Err(ConnectError::Refused(reason)),
         Some(message) => Ok(message),
         None => Err(ConnectError::Protocol(
@@ -415,25 +559,28 @@ fn out_of_place(expected: &str, got: &ToPlugin) -> ConnectError {
 /// tells that `neptune-core` serves JSON-RPC on `rpc`.
 ///
 /// The result is the plugin's hello if and only if the plugin speaks this
-/// protocol and proves in time that it knows `cookie`; it is then welcomed.
-/// Otherwise it is refused, for the reason returned.
-pub async fn admit(
+/// protocol, proves in time that it knows `cookie`, and `accept` accepts its
+/// hello; it is then welcomed. The result has what `accept` returned.
+/// Otherwise the plugin is refused, for the reason returned.
+pub async fn admit<T>(
     stream: &mut TcpStream,
     cookie: &Cookie,
     rpc: SocketAddr,
-) -> Result<Hello, String> {
+    accept: impl FnOnce(&Hello) -> Result<T, String>,
+) -> Result<(Hello, T), String> {
     let admitted = tokio::time::timeout(HANDSHAKE_TIMEOUT, check(stream, cookie, rpc))
         .await
-        .unwrap_or_else(|_| Err("no handshake within 5 seconds".to_owned()));
+        .unwrap_or_else(|_| Err("no handshake within 5 seconds".to_owned()))
+        .and_then(|hello| accept(&hello).map(|accepted| (hello, accepted)));
     let answer = match &admitted {
         Ok(_) => ToPlugin::Welcome {},
         Err(reason) => ToPlugin::Refused(reason.clone()),
     };
     let sent = send(stream, &answer).await;
 
-    let hello = admitted?;
+    let admitted = admitted?;
     sent.map_err(|error| error.to_string())?;
-    Ok(hello)
+    Ok(admitted)
 }
 
 /// Challenge the plugin on `stream`, and check its proof.
@@ -446,7 +593,7 @@ async fn check(stream: &mut TcpStream, cookie: &Cookie, rpc: SocketAddr) -> Resu
 
     let hello = match read_message(&mut read).await {
         Ok(FromPlugin::Hello(hello)) => hello,
-        Ok(FromPlugin::Proof(_)) => return Err("not a hello: a proof".to_owned()),
+        Ok(_) => return Err("not a hello, but another message".to_owned()),
         Err(error) => return Err(format!("not a hello: {error}")),
     };
     if hello.protocol != PROTOCOL_VERSION {
@@ -474,7 +621,7 @@ async fn check(stream: &mut TcpStream, cookie: &Cookie, rpc: SocketAddr) -> Resu
 
     let proof = match read_message(&mut read).await {
         Ok(FromPlugin::Proof(proof)) => proof,
-        Ok(FromPlugin::Hello(_)) => return Err("not a proof: a hello".to_owned()),
+        Ok(_) => return Err("not a proof, but another message".to_owned()),
         Err(error) => return Err(format!("not a proof: {error}")),
     };
     transcript
@@ -485,13 +632,27 @@ async fn check(stream: &mut TcpStream, cookie: &Cookie, rpc: SocketAddr) -> Resu
     Ok(hello)
 }
 
-/// The next line from a plugin, as a message.
+/// The next line from a plugin in its handshake, as a message.
 async fn read_message(read: &mut (impl AsyncBufRead + Unpin)) -> Result<FromPlugin, String> {
     let mut line = String::new();
     read.read_line(&mut line)
         .await
         .map_err(|error| error.to_string())?;
     serde_json::from_str(&line).map_err(|error| error.to_string())
+}
+
+/// The next line of at most [`MAX_MESSAGE_LENGTH`] bytes, or `None` once the
+/// connection is closed.
+pub async fn read_line(read: &mut (impl AsyncBufRead + Unpin)) -> io::Result<Option<String>> {
+    let mut line = String::new();
+    let len = read
+        .take(MAX_MESSAGE_LENGTH + 1)
+        .read_line(&mut line)
+        .await?;
+    if len as u64 > MAX_MESSAGE_LENGTH {
+        return Err(io::Error::other("a message is too long"));
+    }
+    Ok((len > 0).then_some(line))
 }
 
 /// Write `message` as one line of JSON.
@@ -505,37 +666,97 @@ pub async fn send(
 }
 
 impl Connection {
+    /// A connection over `stream`, whose handshake is complete. One task reads
+    /// it, so that a response reaches who waits for it whatever the plugin does
+    /// meanwhile, and one writes.
+    fn new(rpc: SocketAddr, stream: BufReader<TcpStream>) -> Self {
+        let (read, mut write) = tokio::io::split(stream);
+        let (outgoing, mut to_send) = mpsc::unbounded_channel();
+        let (to_plugin, events) = mpsc::unbounded_channel();
+        let requester = Requester {
+            outgoing,
+            unanswered: Arc::default(),
+        };
+
+        let writer = tokio::spawn(async move {
+            while let Some(message) = to_send.recv().await {
+                // The reader notices a closed connection too, and reports it.
+                if send(&mut write, &message).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let reader = tokio::spawn({
+            let requester = requester.clone();
+            async move {
+                let mut read = BufReader::new(read);
+                loop {
+                    let event = match receive(&mut read).await {
+                        Ok(Some(ToPlugin::Notification(notification))) => {
+                            Ok(Event::Notification(notification))
+                        }
+                        Ok(Some(ToPlugin::Lagged(dropped))) => Ok(Event::Lagged(dropped)),
+                        Ok(Some(ToPlugin::Request(request))) => Ok(Event::Request(request)),
+                        Ok(Some(ToPlugin::Response(response))) => {
+                            requester.resolve(response);
+                            continue;
+                        }
+                        Ok(Some(other)) => Err(out_of_place("a notification or a request", &other)),
+                        Ok(None) => break,
+                        Err(error) => Err(error),
+                    };
+                    let is_last = event.is_err();
+                    if to_plugin.send(event).is_err() || is_last {
+                        break;
+                    }
+                }
+                requester.close();
+            }
+        });
+
+        Self {
+            rpc,
+            requester,
+            events,
+            tasks: [writer.abort_handle(), reader.abort_handle()],
+        }
+    }
+
     /// Where `neptune-core` serves JSON-RPC.
     pub fn rpc(&self) -> SocketAddr {
         self.rpc
     }
 
-    /// The next notification or lag notice, or `None` once `neptune-defi`
-    /// closes the connection.
+    /// What sends requests and responses over this connection.
+    pub fn requester(&self) -> Requester {
+        self.requester.clone()
+    }
+
+    /// The next notification, lag notice or request, or `None` once
+    /// `neptune-defi` closes the connection.
     pub async fn next(&mut self) -> Result<Option<Event>, ConnectError> {
-        match receive(&mut self.lines).await? {
-            Some(ToPlugin::Notification(notification)) => {
-                Ok(Some(Event::Notification(notification)))
-            }
-            Some(ToPlugin::Lagged(dropped)) => Ok(Some(Event::Lagged(dropped))),
-            Some(other) => Err(ConnectError::Protocol(format!(
-                "expected a notification, got {other:?}"
-            ))),
-            None => Ok(None),
+        self.events.recv().await.transpose()
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
         }
+        self.requester.close();
     }
 }
 
 /// The next message, or `None` once the connection is closed.
-async fn receive(
-    lines: &mut Lines<BufReader<TcpStream>>,
-) -> Result<Option<ToPlugin>, ConnectError> {
-    let Some(line) = lines.next_line().await? else {
+async fn receive(read: &mut (impl AsyncBufRead + Unpin)) -> Result<Option<ToPlugin>, ConnectError> {
+    let Some(line) = read_line(read).await? else {
         return Ok(None);
     };
-    serde_json::from_str(&line)
-        .map(Some)
-        .map_err(|error| ConnectError::Protocol(format!("{error}: {line}")))
+    serde_json::from_str(&line).map(Some).map_err(|error| {
+        let start: String = line.chars().take(200).collect();
+        ConnectError::Protocol(format!("{error}: {start}"))
+    })
 }
 
 /// 32 bytes as 64 digits of lowercase hex.
@@ -647,18 +868,33 @@ mod tests {
             ),
             (
                 ToPlugin::Challenge(Challenge {
-                    protocol: 2,
+                    protocol: 3,
                     nonce: [0x0a; 32],
                     rpc: "127.0.0.1:9797".parse().unwrap(),
                     proof: [0xf0; 32],
                 }),
                 format!(
-                    r#"{{"challenge":{{"protocol":2,"nonce":"{}","rpc":"127.0.0.1:9797","proof":"{}"}}}}"#,
+                    r#"{{"challenge":{{"protocol":3,"nonce":"{}","rpc":"127.0.0.1:9797","proof":"{}"}}}}"#,
                     "0a".repeat(32),
                     "f0".repeat(32),
                 ),
             ),
             (ToPlugin::Welcome {}, r#"{"welcome":{}}"#.to_owned()),
+            (
+                ToPlugin::Request(Request {
+                    id: 42,
+                    from: "sofun".to_owned(),
+                    body: r#"{"a":1}"#.to_owned(),
+                }),
+                r#"{"request":{"id":42,"from":"sofun","body":"{\"a\":1}"}}"#.to_owned(),
+            ),
+            (
+                ToPlugin::Response(Response {
+                    id: 7,
+                    answer: Answer::Error("no".to_owned()),
+                }),
+                r#"{"response":{"id":7,"error":"no"}}"#.to_owned(),
+            ),
         ] {
             assert_eq!(json, serde_json::to_string(&message).unwrap());
             assert_eq!(message, serde_json::from_str(&json).unwrap());
@@ -666,7 +902,7 @@ mod tests {
 
         let hello = FromPlugin::Hello(Hello {
             name: "sofun".to_owned(),
-            protocol: 2,
+            protocol: 3,
             nonce: [0x0a; 32],
             subscribe: vec![Kind::Block, Kind::Proposal],
         });
@@ -674,13 +910,28 @@ mod tests {
             (
                 hello,
                 format!(
-                    r#"{{"hello":{{"name":"sofun","protocol":2,"nonce":"{}","subscribe":["block","proposal"]}}}}"#,
+                    r#"{{"hello":{{"name":"sofun","protocol":3,"nonce":"{}","subscribe":["block","proposal"]}}}}"#,
                     "0a".repeat(32)
                 ),
             ),
             (
                 FromPlugin::Proof([0xf0; 32]),
                 format!(r#"{{"proof":"{}"}}"#, "f0".repeat(32)),
+            ),
+            (
+                FromPlugin::Request {
+                    id: 7,
+                    to: "wallet".to_owned(),
+                    body: "a body".to_owned(),
+                },
+                r#"{"request":{"id":7,"to":"wallet","body":"a body"}}"#.to_owned(),
+            ),
+            (
+                FromPlugin::Response(Response {
+                    id: 42,
+                    answer: Answer::Result("a result".to_owned()),
+                }),
+                r#"{"response":{"id":42,"result":"a result"}}"#.to_owned(),
             ),
         ] {
             assert_eq!(json, serde_json::to_string(&message).unwrap());
@@ -846,6 +1097,41 @@ mod tests {
             );
             assert_eq!(Some(Event::Lagged(5)), connection.next().await.unwrap());
             assert_eq!(None, connection.next().await.unwrap());
+        }
+
+        /// A request that has no response when the connection closes, on either
+        /// side, fails rather than waits, and so does one made after that.
+        #[tokio::test]
+        async fn a_connection_closed_during_a_request_is_an_error() {
+            let (cookie_path, cookie) = cookie_file();
+            let (address, _) = honest(cookie, vec![json(&ToPlugin::Welcome {})]).await;
+            let mut connection = connect(address, &cookie_path, "test", vec![])
+                .await
+                .unwrap();
+            let requester = connection.requester();
+            assert!(requester.request("other", String::new()).await.is_err());
+            assert_eq!(None, connection.next().await.unwrap());
+            assert!(requester.request("other", String::new()).await.is_err());
+
+            // This stand-in keeps the connection open and never answers.
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let kept = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let rpc = RPC.parse().unwrap();
+                admit(&mut stream, &cookie, rpc, |_| Ok(())).await.unwrap();
+                stream
+            });
+            let connection = connect(address, &cookie_path, "test", vec![])
+                .await
+                .unwrap();
+            let _stream = kept.await.unwrap();
+            let requester = connection.requester();
+            let request =
+                tokio::spawn(async move { requester.request("other", String::new()).await });
+            tokio::task::yield_now().await;
+            drop(connection);
+            assert!(request.await.unwrap().is_err());
         }
 
         /// Neither the hello nor the proof contains the cookie.

@@ -1149,13 +1149,27 @@ A fill pays the composer two things, and they go to two places.
 - The order's vNPT is a coin of a smart contract, which `neptune-core`'s
   wallet refuses, so it goes to an address this wallet hands out.
 
-`neptune-sofun` asks this wallet for that address, and `neptune-defi` carries
-the request. A plugin names, in its handshake, the requests it answers; this
-wallet answers `receivingAddress`. A plugin sends a request to a name, and
-`neptune-defi` relays it to the plugin that answers it and relays the response
-back, or answers that no plugin does. Every plugin authenticates to
-`neptune-defi` with the cookie that only the user can read, so a request comes
-from the user's own software.
+`neptune-sofun` asks `neptune-defi-wallet` for that address, and `neptune-defi`
+carries the request.
+
+**Requests between plugins.** A request names the plugin it is for, by the name
+that plugin gave in its handshake. `neptune-defi` passes it on, with the asker's
+name, and passes the response back. `src/plugin.rs` documents the messages.
+
+- No two plugins connected at once have the same name. A second one is refused.
+- `neptune-defi` gives a request an id of its own towards the answerer, so two
+  askers may use the same id. It takes a response only from the plugin that was
+  asked, and only once.
+- The asker gets an error if no plugin of that name is connected, if it
+  disconnects, if 64 requests already wait for its answer, or after 60 seconds.
+- A plugin answers requests while its own are unanswered, so two plugins can ask
+  each other at once.
+- A message has at most 64 MiB. A longer one, or one that is not of the protocol,
+  ends the connection of the plugin that sent it.
+
+Every plugin proves to `neptune-defi` that it knows the cookie, which only the
+user can read. But a plugin chooses its name, so the name does not prove which
+program asks or answers.
 
 The answer to `receivingAddress` is a viewing address: the composer pays
 themself, and `neptune-core` pays itself, its change and consolidation outputs,
@@ -1163,7 +1177,7 @@ to viewing-address keys too, because symmetric keys are deprecated. The wallet
 answers with the same address until a UTXO under it is confirmed, and with the
 next unused one after that. `neptune-sofun` asks before every fill, so a fill
 pays an address no confirmed fill has paid, and fills that are never mined
-cost no key. If no plugin answers, `neptune-sofun` fills no vNPT order for
+cost no key. If there is no answer, `neptune-sofun` fills no vNPT order for
 that block, and the node composes with its own coinbase transaction.
 
 ## 8. Implementation plan
@@ -1295,11 +1309,12 @@ Each phase ends with its tests passing and is committed separately.
    RegTest with `--tx-proof-upgrading`, a deposit and a withdrawal are
    confirmed. *Missing:* the RegTest run uses mock proofs. That both kinds can be
    proven is shown apart from a node, by `vault_pipeline_cost`.
-13. **Requests between plugins.** The handshake's list of requests a plugin
-    answers, and `neptune-defi` relaying a request and its response. Tests: a
-    request reaches the plugin that answers it and the response returns; a
-    request to a name no plugin answers is refused; a plugin that disconnects
-    mid-request yields an error, not a hang.
+13. **Requests between plugins** (§7). Tests: a request reaches the plugin it
+    names and no other, and the response returns; two askers may use the same id;
+    a request to an absent plugin is refused; a plugin that disconnects
+    mid-request, or does not answer in time, yields an error, not a hang; a
+    response from a plugin that was not asked is ignored; a name in use is
+    refused; two plugins ask each other at once.
 14. **SOFuN.** `neptune-sofun` asks the wallet for its address, and the SOFuN
     proposer plugs into the wallet (§4), which takes the proposer side of
     `sofun-design.md` (its progress phase 3), and the secrets of §4.5. Tests: the

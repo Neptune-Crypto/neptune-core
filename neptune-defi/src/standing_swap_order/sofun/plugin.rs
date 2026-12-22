@@ -131,7 +131,7 @@ impl<C: RpcApi + Clone> SofunPlugin<C> {
                 self.driver.on_block(notification.id, &self.chain).await
             }
             Event::Lagged(_) => self.driver.on_lagged(&self.chain).await,
-            Event::Notification(_) => return Ok(Outcome::Ignored),
+            Event::Notification(_) | Event::Request(_) => return Ok(Outcome::Ignored),
         };
         if let Err(DriverError::TooDeep { .. }) = followed {
             self.driver = Self::driver(self.depth);

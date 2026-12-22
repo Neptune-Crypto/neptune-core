@@ -174,7 +174,9 @@ async fn serve_plugins(
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut notifications = notifications.subscribe();
         tokio::spawn(async move {
-            plugin::admit(&mut stream, &cookie, rpc).await.unwrap();
+            plugin::admit(&mut stream, &cookie, rpc, |_| Ok(()))
+                .await
+                .unwrap();
             loop {
                 let message = ToPlugin::Notification(notifications.recv().await.unwrap());
                 if plugin::send(&mut stream, &message).await.is_err() {

@@ -14,6 +14,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use neptune_defi::cookie;
 use neptune_defi::plugin;
+use neptune_defi::plugin::Answer;
 use neptune_defi::plugin::Event;
 use neptune_defi::standing_swap_order::sofun::plugin::SofunPlugin;
 use neptune_defi::standing_swap_order::sofun::plugin::SUBSCRIPTIONS;
@@ -123,6 +124,10 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let mut event = Some(Event::Lagged(0));
     while let Some(current) = event {
         vaults.notify();
+        if let Event::Request(request) = &current {
+            let answer = Answer::Error("neptune-sofun answers no requests yet".to_owned());
+            connection.requester().respond(request.id, answer);
+        }
         match sofun.on_event(&current).await {
             Ok(outcome) => eprintln!("neptune-sofun: {outcome:?}"),
             Err(error) => eprintln!("neptune-sofun: {error}"),

@@ -76,7 +76,9 @@ use crate::driver::DriverError;
 use crate::driver::RpcChain;
 use crate::plugin;
 use crate::plugin::cookie_hex;
+use crate::plugin::Answer;
 use crate::plugin::ConnectError;
+use crate::plugin::Event;
 
 /// How long the wallet waits before it follows the chain again after it could
 /// not, unless a notification comes first.
@@ -324,8 +326,13 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
                 eprintln!("neptune-defi-wallet: {error}");
             }
             tokio::select! {
-                event = connection.next() => if event?.is_none() {
-                    return Ok(());
+                event = connection.next() => match event? {
+                    Some(Event::Request(request)) => {
+                        let error = "neptune-defi-wallet answers no requests yet".to_owned();
+                        connection.requester().respond(request.id, Answer::Error(error));
+                    }
+                    Some(_) => {}
+                    None => return Ok(()),
                 },
                 () = self.rescan.notified() => {}
                 () = tokio::time::sleep(RETRY_DELAY), if result.is_err() => {}

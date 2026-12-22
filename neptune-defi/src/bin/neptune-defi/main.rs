@@ -8,6 +8,7 @@
 mod node;
 mod notify;
 mod plugins;
+mod relay;
 
 use std::process::ExitCode;
 
@@ -128,7 +129,12 @@ async fn run(user_args: Vec<String>) -> ExitCode {
         cookie,
         rpc: node_command.rpc_address,
     };
-    tokio::spawn(plugins::serve(plugin_listener, terms, to_plugins.clone()));
+    tokio::spawn(plugins::serve(
+        plugin_listener,
+        terms,
+        relay::Relay::new(relay::ANSWER_LIMIT),
+        to_plugins.clone(),
+    ));
     eprintln!(
         "neptune-defi: listening for plugins on {}, with the cookie in {}",
         plugin_address,
