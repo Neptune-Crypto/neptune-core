@@ -139,7 +139,8 @@ neptune-sofun-cli send <ADDRESS> <AMOUNT>
 neptune-sofun-cli balance
 ```
 The first three ask the wallet for a transaction, which you approve with
-`neptune-defi-wallet-cli approve <ID>`. A withdrawal takes from one vault, so it can
+`neptune-defi-wallet-cli approve <ID>`. If you always allow `sofun`, they ask for the
+password instead, if there is one. A withdrawal takes from one vault, so it can
 be of no more than the fullest vault holds; `balance` shows how much that is.
 
 At every start `neptune-sofun` looks for the vaults on the whole chain, and

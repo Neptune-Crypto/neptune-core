@@ -348,6 +348,10 @@ pub struct Connection {
     /// The type scripts that the dapp registered.
     pub type_scripts: Vec<Digest>,
 
+    /// The methods that the dapp registered as only reading.
+    #[serde(default)]
+    pub read_methods: Vec<String>,
+
     /// Whether the dapp's transactions need no approval.
     pub always_allowed: bool,
 }
@@ -1402,6 +1406,7 @@ mod tests {
             account: 0,
             token_hash: Digest::default(),
             type_scripts: vec![],
+            read_methods: vec![],
             always_allowed: true,
         };
         accounts.connections.push(connection.clone());
@@ -1414,7 +1419,7 @@ mod tests {
         let json = std::str::from_utf8(json).unwrap();
         assert_eq!(2, json.matches(r#""dapp":"#).count());
         let old = json.replace(r#""dapp":"#, r#""contract":"#).replace(
-            r#""always_allowed":"#,
+            r#""read_methods":[],"always_allowed":"#,
             r#""server":{"port":9804,"token":"a"},"always_allowed":"#,
         );
         assert!(old.contains("9804"));

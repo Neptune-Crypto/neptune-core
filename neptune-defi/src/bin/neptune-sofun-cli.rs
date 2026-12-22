@@ -10,6 +10,8 @@ use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmoun
 use neptune_defi::vault::service;
 use neptune_defi::wallet::api;
 use neptune_defi::wallet::client::UserClient;
+use neptune_defi::wallet::daemon::Failure;
+use neptune_defi::wallet::keys::ask;
 use neptune_defi::wallet::session::CallError;
 use neptune_primitives::data_directory::DataDirectory;
 use neptune_primitives::network::Network;
@@ -104,7 +106,17 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         method: method.to_owned(),
         params,
     };
-    let result = client.call("defi_askDapp", request).await;
+    let mut result = client.call("defi_askDapp", &request).await;
+    let needs_password = matches!(
+        &result,
+        Err(CallError::Refused(failure)) if failure.code() == Failure::PASSWORD_NEEDED
+    );
+    if needs_password {
+        let password = ask("Password: ")?;
+        result = client
+            .call_with_password(&password, "defi_askDapp", &request)
+            .await;
+    }
     let result = result.map_err(|error| match error {
         CallError::Refused(failure) => failure.to_string(),
         error @ CallError::Unanswered(_) => error.to_string(),

@@ -248,6 +248,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
         let registration = api::RegisterRequest {
             dapp: DAPP.to_owned(),
             type_scripts: vec![self.vault.hash()],
+            read_methods: vec!["vault_balance".to_owned()],
         };
         let _: api::Registered = call(&wallet, "dapp_register", registration).await?;
         Ok(wallet)

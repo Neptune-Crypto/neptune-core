@@ -234,6 +234,9 @@ impl Failure {
     /// The request was understood and cannot be fulfilled.
     pub const REFUSED: i32 = -32000;
 
+    /// The request takes the password, and nothing was done.
+    pub const PASSWORD_NEEDED: i32 = -32001;
+
     pub fn new(code: i32, message: impl ToString) -> Self {
         Self {
             code,
@@ -639,6 +642,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
             account,
             token_hash: token_hash(&token),
             type_scripts: vec![],
+            read_methods: vec![],
             always_allowed: false,
         });
         self.persist(&inner.driver)?;
@@ -787,6 +791,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         }
         let connection = inner.connection_of(&dapp, account)?;
         connection.type_scripts = request.type_scripts;
+        connection.read_methods = request.read_methods;
         self.save_or_report(&inner.driver);
         Ok(api::Registered {
             account,
@@ -1012,7 +1017,10 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
     ) -> Result<Value, Failure> {
         let check_password = || match may_spend {
             true => Ok(()),
-            false => Err(Failure::wallet("this takes the password")),
+            false => Err(Failure::new(
+                Failure::PASSWORD_NEEDED,
+                "this takes the password",
+            )),
         };
         let result = match method {
             "defi_status" => {
@@ -1053,6 +1061,14 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
             "defi_askDapp" => {
                 let request: api::AskDappRequest = parse(params)?;
                 let (dapp, account) = (&request.dapp, request.account);
+                let may_spend_unapproved = {
+                    let mut inner = self.inner.lock().await;
+                    let connection = inner.connection_of(dapp, account)?;
+                    connection.always_allowed && !connection.read_methods.contains(&request.method)
+                };
+                if may_spend_unapproved {
+                    check_password()?;
+                }
                 self.ask_dapp(dapp, account, &request.method, request.params)
                     .await?
             }

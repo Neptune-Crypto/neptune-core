@@ -415,6 +415,12 @@ pub struct Connected {
 
 /// The parameters of `defi_askDapp`, whose result is that of the dapp's method
 /// `method`. The dapp must be running, as the plugin of its name.
+///
+/// If the user always allows the dapp, a call may spend without an approval, so it
+/// takes the password, unless the dapp registered `method` as one that only reads.
+/// Without the password the call fails with the code
+/// [`PASSWORD_NEEDED`](super::daemon::Failure::PASSWORD_NEEDED), and the dapp is
+/// not asked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AskDappRequest {
@@ -544,6 +550,11 @@ pub struct RegisterRequest {
 
     /// The type scripts whose coins are the dapp's.
     pub type_scripts: Vec<Digest>,
+
+    /// The dapp's methods that ask for no transaction. While the dapp is always
+    /// allowed, `defi_askDapp` takes the password for all others.
+    #[serde(default)]
+    pub read_methods: Vec<String>,
 }
 
 /// The result of `dapp_register`.

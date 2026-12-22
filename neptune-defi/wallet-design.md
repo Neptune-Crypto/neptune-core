@@ -788,6 +788,12 @@ the amount: the dapp can spend all the NPT of its account. Turning it on
 approves none of the transactions that already wait. It is kept in the state, so
 it outlives a restart, and is off after a restore.
 
+While a dapp is always allowed, `defi_askDapp` (§4.2) takes the password too.
+Otherwise whoever has the cookie could have the dapp spend. The exceptions are the
+methods that the dapp named in `dapp_register` as only reading, such as
+`vault_balance`: `neptune-defi-wallet` cannot tell by itself which methods those
+are. A dapp that names none is safe, but its user types the password more often.
+
 ### 4.5 Secrets
 
 A dapp gets no key that the wallet's UTXOs are locked under, no entropy and no
@@ -1213,7 +1219,7 @@ marked P are called through `defi_withPassword` if there is a password:
 | `defi_connect` | a dapp's name and an account | the path of the token file |
 | `defi_disconnect` | a dapp's name and an account | |
 | `defi_alwaysAllow` | a dapp's name, an account, and whether to allow (P, if so) | |
-| `defi_askDapp` | a dapp's name, an account, a method of the dapp's and its parameters | the result of the method |
+| `defi_askDapp` | a dapp's name, an account, a method of the dapp's and its parameters (P, if the dapp is always allowed and the method does not only read) | the result of the method |
 | `defi_connections` | | the connections, each with its type scripts and whether it is always allowed |
 | `defi_pending` | | the transactions that wait for approval, each as §4.4 describes, with its MAST hash |
 | `defi_approve` | an id and a MAST hash (P) | as `defi_send` |
@@ -1224,7 +1230,7 @@ A dapp calls these in its session (§4.2), for its connection's account:
 
 | Method | Takes | Returns |
 |---|---|---|
-| `dapp_register` | its name and its type scripts | the account and the network |
+| `dapp_register` | its name, its type scripts, and those of its methods that only read | the account and the network |
 | `dapp_receivingAddress` | | the account's receiving address, as `defi_receivingAddress` gives it |
 | `dapp_utxos` | | the account's UTXOs that the dapp can spend now, each with an id and its coins |
 | `dapp_transact` | the ids of inputs; inputs that are not the account's, with what unlocks them; outputs; announcements; optionally a fee and a note | an id, the kernel, and the salted inputs and outputs |

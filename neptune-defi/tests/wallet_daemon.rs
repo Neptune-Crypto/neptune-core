@@ -318,11 +318,13 @@ impl<'a> Programs<'a> {
     /// Run the client, type `input`, and return whether it succeeded and what it
     /// said.
     async fn cli_typing(&self, args: &[&str], input: &str) -> (bool, String) {
-        let mut child = self
-            .command(env!("CARGO_BIN_EXE_neptune-defi-wallet-cli"))
-            .args(args)
-            .spawn()
-            .unwrap();
+        let client = env!("CARGO_BIN_EXE_neptune-defi-wallet-cli");
+        self.run_typing(client, args, input).await
+    }
+
+    /// As [`Self::cli_typing`], for the client `program`.
+    async fn run_typing(&self, program: &str, args: &[&str], input: &str) -> (bool, String) {
+        let mut child = self.command(program).args(args).spawn().unwrap();
         let mut stdin = child.stdin.take().unwrap();
         stdin.write_all(input.as_bytes()).await.unwrap();
         drop(stdin);
@@ -540,6 +542,22 @@ async fn an_imported_phrase_is_opened_by_its_password() {
     assert_eq!("vaults in account 0\n", user.ok(&["connections"]).await);
     user.ok(&["disconnect", DAPP]).await;
     assert_eq!("", user.ok(&["connections"]).await);
+
+    // neptune-sofun's client asks for the password while it is always allowed.
+    // neptune-sofun does not run here, so what is passed on has no answer.
+    user.ok(&["connect", "sofun"]).await;
+    let (success, output) = user
+        .cli_typing(&["always-allow", "sofun"], "secret\n")
+        .await;
+    assert!(success, "{output}");
+    for (typed, reason) in [
+        ("guess\n", "password is wrong"),
+        ("secret\n", "no answer from the dapp sofun"),
+    ] {
+        let client = env!("CARGO_BIN_EXE_neptune-sofun-cli");
+        let (success, error) = user.run_typing(client, &["deposit", "1"], typed).await;
+        assert!(!success && error.contains(reason), "{error}");
+    }
 
     let directory = api::wallet_directory(&setup.data_directory);
     let state = std::fs::read_dir(directory)
@@ -1563,7 +1581,7 @@ async fn a_dapp_spends_only_what_the_user_allows() {
         .await;
     assert_eq!((0, NETWORK), (registered.account, registered.network));
     let registered: api::Registered = in_second
-        .ok("dapp_register", json!([DAPP, [vnpt_hash]]))
+        .ok("dapp_register", json!([DAPP, [vnpt_hash], ["look"]]))
         .await;
     assert_eq!(1, registered.account);
     let taken = json!(["another", [vnpt_hash]]);
@@ -1683,9 +1701,28 @@ async fn a_dapp_spends_only_what_the_user_allows() {
     let error = typing("secret", "defi_approve", &another_hash).await;
     assert!(error.is_err());
 
+    // What the user asks of a dapp takes the password only while the dapp is always
+    // allowed, and not if the method only reads. No plugin has the dapp's name, so
+    // a call that is passed on has no answer.
+    let ask = |method| json!([DAPP, 1, method]);
+    let is_passed_on = |failure: &Failure| failure.to_string().contains("no answer from");
+    assert!(is_passed_on(
+        &wallet.refused("defi_askDapp", ask("spend")).await
+    ));
+
     // Always allowing approves nothing that waits already.
     let allow = json!([DAPP, 1, true]);
     typing("secret", "defi_alwaysAllow", &allow).await.unwrap();
+    let error = wallet.refused("defi_askDapp", ask("spend")).await;
+    assert_eq!(Failure::PASSWORD_NEEDED, error.code(), "{error}");
+    assert!(is_passed_on(
+        &wallet.refused("defi_askDapp", ask("look")).await
+    ));
+    let error = typing("guess", "defi_askDapp", &ask("spend")).await;
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("password is wrong"), "{error}");
+    let error = typing("secret", "defi_askDapp", &ask("spend")).await;
+    assert!(matches!(error, Err(CallError::Refused(failure)) if is_passed_on(&failure)));
     assert_eq!(
         TransactionStatus::WaitingForApproval,
         in_second.status(id).await
