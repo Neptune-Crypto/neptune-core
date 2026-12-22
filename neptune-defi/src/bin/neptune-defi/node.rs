@@ -53,6 +53,9 @@ pub(crate) enum ArgsError {
     /// A flag of `neptune-defi`'s own, given more than once.
     Repeated(&'static str),
 
+    /// An address to listen for plugins on that other machines can reach.
+    NotLoopback(SocketAddr),
+
     /// The data directory cannot be determined.
     NoDataDirectory(String),
 
@@ -76,6 +79,11 @@ impl fmt::Display for ArgsError {
             } => write!(f, "{flag} takes {expected}, not {value:?}."),
             Self::MissingValue { flag, expected } => write!(f, "{flag} takes {expected}."),
             Self::Repeated(flag) => write!(f, "{flag} may be given only once."),
+            Self::NotLoopback(address) => write!(
+                f,
+                "{PLUGIN_LISTEN} takes a loopback address, such as 127.0.0.1:9802, \
+                 not {address}: plugins run on the same machine as neptune-defi."
+            ),
             Self::NoDataDirectory(error) => {
                 write!(f, "Cannot determine neptune-core's data directory: {error}")
             }
@@ -115,7 +123,8 @@ pub(crate) struct NodeCommand {
 /// validates the rest. The result is an error if the user passed `--`, or one
 /// of [`FIXED_FLAGS`], in either the `--flag value` or the `--flag=value` form,
 /// or an invalid or missing value for a flag `neptune-defi` reads, or
-/// [`PLUGIN_LISTEN`] more than once. Otherwise
+/// [`PLUGIN_LISTEN`] more than once or with an address other machines can reach.
+/// Otherwise
 /// `neptune-defi` appends `--listen-rpc` unless the user passed it, since
 /// plugins reach the node over JSON-RPC, then the RPC flags, and then
 /// `notify_flags`, which set the remaining fixed flags.
@@ -137,10 +146,14 @@ pub(crate) fn node_command(
     let mut args = user_args.to_vec();
     let plugin_address = match find(&args, PLUGIN_LISTEN, None) {
         Some(occurrence) => {
-            let address = required(PLUGIN_LISTEN, &occurrence, SOCKET_ADDRESS)?;
+            let address: SocketAddr = required(PLUGIN_LISTEN, &occurrence, SOCKET_ADDRESS)?;
             args.drain(occurrence.position..occurrence.position + occurrence.len);
             if find(&args, PLUGIN_LISTEN, None).is_some() {
                 return Err(ArgsError::Repeated(PLUGIN_LISTEN));
+            }
+            // What plugins and neptune-defi send each other is not encrypted.
+            if !address.ip().is_loopback() {
+                return Err(ArgsError::NotLoopback(address));
             }
             address
         }
@@ -618,6 +631,32 @@ mod tests {
             ),
         ] {
             assert_eq!(Err(error), node_command(&user, &notify()), "{user:?}");
+        }
+    }
+
+    /// neptune-defi listens for plugins on an address if and only if it is a
+    /// loopback address, which no other machine can reach.
+    #[test]
+    fn a_plugin_address_other_machines_can_reach_is_refused() {
+        for address in [
+            "0.0.0.0:9802",
+            "[::]:9802",
+            "192.168.1.2:9802",
+            "128.0.0.1:9802",
+        ] {
+            assert_eq!(
+                Err(ArgsError::NotLoopback(address.parse().unwrap())),
+                node_command(&args(&["--plugin-listen", address]), &notify()),
+            );
+        }
+        for address in [
+            "127.0.0.1:4000",
+            "127.0.0.2:4000",
+            "127.255.255.255:4000",
+            "[::1]:4000",
+        ] {
+            let node = node_command(&args(&["--plugin-listen", address]), &notify()).unwrap();
+            assert_eq!(address, node.plugin_address.to_string());
         }
     }
 

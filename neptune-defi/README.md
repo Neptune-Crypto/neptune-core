@@ -44,7 +44,8 @@ neptune-defi --network main --compose --guess
 It passes every flag on to `neptune-core`, except the ones it sets itself
 (`--block-notify`, `--tx-notify`, `--proposal-notify`, `--rpc-modules` and
 `--unsafe-rpc`), which it refuses. It listens for plugins on `127.0.0.1:9802`;
-pass `--plugin-listen <ADDR>` to use another address.
+pass `--plugin-listen <ADDR>` to use another port or another loopback address.
+Plugins run on the same machine, so it refuses an address that others can reach.
 
 Then start the plugin in another terminal, with the same `--network` and
 `--data-dir` as `neptune-defi`:
