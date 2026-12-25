@@ -324,11 +324,14 @@ impl PrimitiveWitness {
         }
 
         // verify that all type required scripts are present.
+        // The inputs come first, as they do where the witnesses are generated
+        // and in `CollectTypeScripts`: the witness at position `j` below is that
+        // of the type script at position `j`.
         let required_type_script_hashes = Utxo::type_script_hashes(
-            self.output_utxos
+            self.input_utxos
                 .utxos
                 .iter()
-                .chain(&self.input_utxos.utxos),
+                .chain(&self.output_utxos.utxos),
         );
         let type_script_dictionary = self
             .type_scripts_and_witnesses
@@ -1855,8 +1858,11 @@ mod tests {
 
     use itertools::Itertools;
     use macro_rules_attr::apply;
+    use neptune_mutator_set::commit;
+    use neptune_mutator_set::msa_and_records::MsaAndRecords;
     use neptune_primitives::timestamp::Timestamp;
     use num_traits::CheckedAdd;
+    use proptest::arbitrary::Arbitrary;
     use proptest::collection::vec;
     use proptest::prop_assert;
     use proptest::prop_assert_eq;
@@ -1867,8 +1873,13 @@ mod tests {
     use tracing_test::traced_test;
 
     use super::*;
+    use crate::chaintx::link_kernel::LinkKernel;
+    use crate::chaintx::link_primitive_witness::LinkPrimitiveWitness;
     use crate::proof_abstractions::tasm::program::TritonProgram;
     use crate::proof_abstractions::test_runtime::shared_tokio_runtime;
+    use crate::transaction::lock_script::LockScript;
+    use crate::transaction::transaction_kernel::TransactionKernelProxy;
+    use crate::transaction::utxo::Coin;
     use crate::type_scripts::native_currency_amount::NativeCurrencyAmount;
     use crate::type_scripts::time_lock::neptune_arbitrary::arbitrary_primitive_witness_with_active_timelocks;
     use crate::type_scripts::time_lock::neptune_arbitrary::arbitrary_primitive_witness_with_expired_timelocks;
@@ -1951,6 +1962,91 @@ mod tests {
                 .update_with_new_ms_data(ms_update)
                 .map(|_| ())
         );
+    }
+
+    /// Every type script runs on its own witness when the inputs and the outputs
+    /// bring type scripts in different orders: here an unknown one, which the
+    /// input has, and the time lock, which the first output has.
+    #[apply(shared_tokio_runtime)]
+    async fn type_scripts_run_on_their_own_witnesses_in_any_order() {
+        // Accepts every transaction, and reads no secret input, unlike the time lock.
+        let accepting = triton_program!(read_io 5 read_io 5 read_io 5 halt);
+        let custom_coin = Coin {
+            type_script_hash: accepting.hash(),
+            state: vec![],
+        };
+        let lock_script = LockScriptAndWitness::new(LockScript::anyone_can_spend().program);
+        let lock_script_hash = lock_script.program.hash();
+        let npt = |amount| Utxo::new_native_currency(lock_script_hash, amount);
+        let amount = NativeCurrencyAmount::coins(1);
+        let mut coins = amount.to_native_coins();
+        coins.push(custom_coin.clone());
+        let input = Utxo::new(lock_script_hash, coins);
+        let outputs = vec![
+            npt(amount).with_time_lock(Timestamp::now()),
+            Utxo::new(lock_script_hash, vec![custom_coin]),
+        ];
+
+        let [sender_randomness, receiver_preimage, receiver_digest]: [Digest; 3] = rand::random();
+        let removable = (Tip5::hash(&input), sender_randomness, receiver_preimage);
+        let msa_and_records = MsaAndRecords::arbitrary_with((vec![removable], 1))
+            .new_tree(&mut TestRunner::deterministic())
+            .unwrap()
+            .current();
+        let kernel = TransactionKernelProxy {
+            inputs: msa_and_records.unpacked_removal_records(),
+            outputs: outputs
+                .iter()
+                .map(|utxo| commit(Tip5::hash(utxo), sender_randomness, receiver_digest))
+                .collect(),
+            announcements: vec![],
+            fee: NativeCurrencyAmount::coins(0),
+            coinbase: None,
+            timestamp: Timestamp::now(),
+            mutator_set_hash: msa_and_records.mutator_set_accumulator.hash(),
+            merge_bit: false,
+        }
+        .into_kernel();
+        let witness = PrimitiveWitness::generate_primitive_witness_with(
+            vec![(
+                input,
+                lock_script,
+                msa_and_records.membership_proofs[0].clone(),
+            )],
+            outputs,
+            vec![sender_randomness; 2],
+            vec![receiver_digest; 2],
+            kernel,
+            msa_and_records.mutator_set_accumulator,
+            |_, _, _, _| {
+                Some(TypeScriptAndWitness::new_with_tokens(
+                    accepting.clone(),
+                    vec![],
+                ))
+            },
+        )
+        .unwrap();
+
+        let validated = witness.validate().await;
+        assert!(validated.is_ok(), "{validated:?}");
+        let link_witness = LinkPrimitiveWitness {
+            input_utxos: witness.input_utxos,
+            input_membership_proofs: witness.input_membership_proofs,
+            thruput_sender_randomnesses: vec![],
+            thruput_receiver_digests: vec![],
+            lock_scripts_and_witnesses: witness.lock_scripts_and_witnesses,
+            type_scripts_and_witnesses: witness.type_scripts_and_witnesses,
+            output_utxos: witness.output_utxos,
+            output_sender_randomnesses: witness.output_sender_randomnesses,
+            output_receiver_digests: witness.output_receiver_digests,
+            mutator_set_accumulator: witness.mutator_set_accumulator,
+            kernel: LinkKernel {
+                kernel: witness.kernel,
+                thruputs: vec![],
+            },
+        };
+        let validated = link_witness.validate().await;
+        assert!(validated.is_ok(), "{validated:?}");
     }
 
     #[traced_test]

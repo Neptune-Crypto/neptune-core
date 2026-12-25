@@ -183,11 +183,14 @@ impl LinkPrimitiveWitness {
 
         // 4. Type scripts run unchanged over the combined input list, against
         //    the inner (transaction) kernel's mast hash.
+        // The inputs come first, as they do where the witnesses are generated
+        // and in `CollectTypeScripts`: the witness at position `j` below is that
+        // of the type script at position `j`.
         let required_type_script_hashes = Utxo::type_script_hashes(
-            self.output_utxos
+            self.input_utxos
                 .utxos
                 .iter()
-                .chain(&self.input_utxos.utxos),
+                .chain(&self.output_utxos.utxos),
         );
         let type_script_dictionary = self
             .type_scripts_and_witnesses
