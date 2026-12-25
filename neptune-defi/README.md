@@ -156,5 +156,5 @@ password instead, if there is one. A withdrawal takes from one vault, so it can
 be of no more than the fullest vault holds; `balance` shows how much that is.
 
 At every start `neptune-sofun` looks for the vaults on the whole chain, and
-withdraws nothing until it has read it. `--vault-birthday <HEIGHT>` starts at a
-later block, and finds no vault created before it.
+withdraws nothing until it has read it. `--scan-from <HEIGHT>` starts at a later
+block, and finds no vault created and no order placed before it.

@@ -1,11 +1,12 @@
 //! Deposits into vaults, withdrawals from them, and sends of the tokens they
 //! back, as a dapp of the defi wallet.
 //!
-//! The service keeps the open vaults in step with the chain, and asks the wallet
-//! for transactions, through `neptune-defi`, in a session under the token the
-//! user gave it by connecting it. The user approves them in the wallet. It
-//! answers `neptune-defi-wallet`, which opens sessions too: the methods `vault_*`,
-//! which the user's client calls with `defi_askDapp`, and `dapp_describe`.
+//! The service keeps the open vaults, and the bids of SOFuN, in step with the
+//! chain. It asks `neptune-defi-wallet` for transactions, through `neptune-defi`,
+//! in a session under the token the user gave it by connecting it. The user
+//! approves them there. It answers `neptune-defi-wallet`, which opens sessions
+//! too: the methods `vault_*`, which the user's client calls with `defi_askDapp`,
+//! and `dapp_describe`.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -45,6 +46,7 @@ use crate::driver::Driver;
 use crate::driver::DriverError;
 use crate::driver::RpcChain;
 use crate::plugin::Requester;
+use crate::standing_swap_order::sofun::own::Bids;
 use crate::wallet::api;
 use crate::wallet::api::TransactionStatus;
 use crate::wallet::daemon;
@@ -74,8 +76,9 @@ pub struct Settings {
     /// The wallet's directory, which holds the service's tokens.
     pub wallet_directory: PathBuf,
 
-    /// The height from which the service looks for vaults.
-    pub birthday: BlockHeight,
+    /// The height of the first block that the service reads. It finds no vault
+    /// and no bid created in an earlier one.
+    pub scan_from: BlockHeight,
 
     /// How many blocks deep a reorganization may go for the service to follow
     /// it.
@@ -135,7 +138,8 @@ pub struct VaultService<C> {
 
 #[derive(Debug)]
 struct Inner {
-    driver: Driver<OpenVaults>,
+    /// The open vaults, and the bids.
+    driver: Driver<(OpenVaults, Bids)>,
     is_synced: bool,
 
     /// The vaults that the service's own transactions spend, by the
@@ -167,8 +171,9 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
         })
     }
 
-    fn driver(vault: Vault, depth: usize) -> Driver<OpenVaults> {
-        Driver::new(OpenVaults::new(vault, depth as u64), depth)
+    fn driver(vault: Vault, depth: usize) -> Driver<(OpenVaults, Bids)> {
+        let vaults = OpenVaults::new(vault, depth as u64);
+        Driver::new((vaults, Bids::default()), depth)
     }
 
     /// Tell the service that there may be new blocks.
@@ -176,12 +181,12 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
         self.blocks.notify_one();
     }
 
-    /// Keep the open vaults in step with the chain, forever.
+    /// Keep the open vaults and the bids in step with the chain, forever.
     pub async fn follow(&self) {
         loop {
             let result = self.catch_up().await;
             if let Err(error) = &result {
-                eprintln!("neptune-sofun: cannot follow the vaults: {error}");
+                eprintln!("neptune-sofun: cannot follow the chain: {error}");
             }
             tokio::select! {
                 () = self.blocks.notified() => {}
@@ -194,14 +199,14 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
     async fn catch_up(&self) -> Result<(), DriverError> {
         loop {
             let mut inner = self.inner.lock().await;
-            let birthday = self.settings.birthday;
-            let result = inner.driver.catch_up_batch(birthday, &self.chain).await;
+            let scan_from = self.settings.scan_from;
+            let result = inner.driver.catch_up_batch(scan_from, &self.chain).await;
             inner.is_synced = matches!(result, Ok(false));
             match result {
                 Ok(true) => {}
                 Ok(false) => return Ok(()),
                 Err(error @ DriverError::TooDeep { .. }) => {
-                    eprintln!("neptune-sofun: {error}; looking for the vaults again");
+                    eprintln!("neptune-sofun: {error}; reading the chain again");
                     inner.driver = Self::driver(self.vault, self.settings.depth);
                 }
                 Err(error) => return Err(error),
@@ -369,7 +374,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
         }
         self.forget_decided(&mut inner).await;
         let excluded = inner.spending.values().map(|(_, vault)| *vault).collect();
-        let vaults = inner.driver.state();
+        let (vaults, _) = inner.driver.state();
         let vault = vaults.choose(amount, &excluded).cloned().ok_or_else(|| {
             format!(
                 "no vault holds that much; the most one withdrawal can take now is {} NPT",
@@ -481,7 +486,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
         let inner = self.inner.lock().await;
         Ok(Balance {
             available: available.into(),
-            largest_vault: largest(inner.driver.state(), &HashSet::new()).into(),
+            largest_vault: largest(&inner.driver.state().0, &HashSet::new()).into(),
         })
     }
 

@@ -1,4 +1,5 @@
 pub mod fill;
+pub mod own;
 pub mod plugin;
 
 use std::collections::HashSet;
@@ -188,15 +189,16 @@ impl StandingSwapOrder<Sofun> {
     /// The reward that fills this order at grid point `k`, released at
     /// `D_0 + k * G`. `None` for `k >= K`, which is not a point of the grid.
     pub fn reward(&self, k: u32) -> Option<UtxoTriple> {
-        if k >= NUM_GRID_POINTS {
-            return None;
-        }
+        self.release_date(k)
+            .map(|release_date| self.reward_released_at(release_date))
+    }
 
-        let release_date = Timestamp::millis(
-            self.params.d_zero.to_millis() + u64::from(k) * GRID_STEP.to_millis(),
-        );
-
-        Some(self.reward_released_at(release_date))
+    /// Grid point `k`, the date `D_0 + k * G`. `None` for `k >= K`, which is not
+    /// a point of the grid.
+    pub fn release_date(&self, k: u32) -> Option<Timestamp> {
+        let since_first = u64::from(k) * GRID_STEP.to_millis();
+        (k < NUM_GRID_POINTS)
+            .then(|| Timestamp::millis(self.params.d_zero.to_millis() + since_first))
     }
 
     /// Every reward this order admits, one per grid point, in grid order.

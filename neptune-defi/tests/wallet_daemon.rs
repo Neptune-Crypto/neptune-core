@@ -1912,7 +1912,7 @@ async fn the_vault_service_deposits_sends_and_withdraws() {
     let settings = service::Settings {
         requester: sofun.requester(),
         wallet_directory: setup.data_dir.clone(),
-        birthday: BlockHeight::genesis(),
+        scan_from: BlockHeight::genesis(),
         depth: 10,
     };
     let vaults = VaultService::new(settings, HttpClient::new(format!("http://{}", setup.rpc)));

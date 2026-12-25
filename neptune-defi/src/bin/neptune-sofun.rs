@@ -59,10 +59,10 @@ struct Args {
     #[clap(long, value_name = "FRACTION", value_parser = api::parse_fraction)]
     min_offer: Option<f64>,
 
-    /// The height from which to look for vaults, at every start. Vaults created
-    /// in an earlier block are not found.
+    /// The height of the first block to read, at every start. Vaults created and
+    /// orders placed in an earlier block are not found.
     #[clap(long, default_value = "0", value_name = "HEIGHT")]
-    vault_birthday: u64,
+    scan_from: u64,
 }
 
 #[tokio::main]
@@ -97,7 +97,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let settings = service::Settings {
         requester: connection.requester(),
         wallet_directory: api::wallet_directory(&data_directory),
-        birthday: BlockHeight::from(args.vault_birthday),
+        scan_from: BlockHeight::from(args.scan_from),
         depth: args.depth,
     };
     let vaults = VaultService::new(settings, client.clone());
@@ -143,7 +143,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
                 return Err(format!("filling orders stopped: {result:?}").into());
             }
             result = &mut follower => {
-                return Err(format!("following the vaults stopped: {result:?}").into());
+                return Err(format!("following the chain stopped: {result:?}").into());
             }
         };
         match event {

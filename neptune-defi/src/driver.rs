@@ -58,6 +58,19 @@ pub trait ChainState {
     fn roll_back_to(&mut self, ancestor: BlockId);
 }
 
+/// Two states that follow the same blocks, in one pass over the chain.
+impl<A: ChainState, B: ChainState> ChainState for (A, B) {
+    fn apply(&mut self, block: &ObservedBlock) {
+        self.0.apply(block);
+        self.1.apply(block);
+    }
+
+    fn roll_back_to(&mut self, ancestor: BlockId) {
+        self.0.roll_back_to(ancestor);
+        self.1.roll_back_to(ancestor);
+    }
+}
+
 /// Why a [`Chain`] could not give a block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChainError {
