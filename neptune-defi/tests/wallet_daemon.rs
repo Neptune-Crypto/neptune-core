@@ -1964,7 +1964,10 @@ async fn the_vault_service_deposits_sends_and_withdraws() {
 
     let error = ask("vault_deposit", json!([nau(1)])).await.unwrap_err();
     assert!(format!("{error:?}").contains("connect sofun"), "{error:?}");
+    vaults.receiving_address(0).await.unwrap_err();
     let _: api::Connected = wallet.ok("defi_connect", json!(["sofun", 0])).await;
+    let expected: api::Receive = wallet.ok("defi_receivingAddress", json!([])).await;
+    assert_eq!(Ok(expected.address), vaults.receiving_address(0).await);
     for amount in ["0", "-1"] {
         ask("vault_deposit", json!([amount])).await.unwrap_err();
     }

@@ -1329,14 +1329,14 @@ user can read. But a plugin chooses its name, so the name does not prove which
 program asks or answers. Between a dapp and `neptune-defi-wallet`, the token does
 (§4.2).
 
-The answer to `dapp_receivingAddress` is a viewing address: the composer pays
-themself, and `neptune-core` pays itself, its change and consolidation outputs,
-to viewing-address keys too, because symmetric keys are deprecated. The wallet
-answers with the same address until a UTXO under it is confirmed, and with the
-next unused one after that. `neptune-sofun` asks before every fill, so a fill
-pays an address no confirmed fill has paid, and fills that are never mined
-cost no key. If there is no answer, `neptune-sofun` fills no vNPT order for
-that block, and the node composes with its own coinbase transaction.
+The answer to `dapp_receivingAddress` is a receiving address, which for a 24-word
+phrase is a lock-script-hash address (§2.3). The user says which account it is of,
+with `neptune-sofun --composer-account`. `neptune-defi-wallet` answers with the
+same address until a UTXO under it is confirmed, and with the next unused one
+after that. `neptune-sofun` asks before every fill, so a fill pays an address no
+confirmed fill has paid, and fills that are never mined cost no key. If there is
+no answer, `neptune-sofun` fills no vNPT order for that block, and the node
+composes with its own coinbase transaction.
 
 ## 8. Implementation plan
 

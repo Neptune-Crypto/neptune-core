@@ -254,6 +254,14 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
         Ok(wallet)
     }
 
+    /// The address at which the account `account` receives a payment, which
+    /// changes once a payment to it is confirmed.
+    pub async fn receiving_address(&self, account: u32) -> Result<String, Failure> {
+        let wallet = self.wallet(account).await?;
+        let received: api::Receive = call(&wallet, "dapp_receivingAddress", json!([])).await?;
+        Ok(received.address)
+    }
+
     /// The tokens that `coins` hold.
     fn tokens(&self, coins: &[RpcCoin]) -> NativeCurrencyAmount {
         coins

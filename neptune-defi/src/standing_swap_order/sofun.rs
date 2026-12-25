@@ -12,7 +12,6 @@ use neptune_consensus::type_scripts::native_currency::NativeCurrency;
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
 use neptune_consensus::type_scripts::time_lock::TimeLock;
 use neptune_primitives::timestamp::Timestamp;
-use num_traits::CheckedAdd;
 use tasm_lib::prelude::Digest;
 use tasm_lib::prelude::Tip5;
 use tasm_lib::triton_vm::prelude::BFieldCodec;
@@ -24,6 +23,7 @@ use super::sso_lock_script::SsoLockScript;
 use super::AssetPair;
 use super::StandingSwapOrder;
 use super::Swappable;
+use crate::vault::Vault;
 
 /// `G`: the spacing of an order's grid of release dates.
 ///
@@ -85,10 +85,6 @@ pub enum SofunError {
     /// The offered amount is negative, which no UTXO can hold.
     NegativeOffer,
 
-    /// The offered amount and the subsidy together exceed the largest amount
-    /// there can be, so no fill's total output can hold them.
-    ExcessiveOffer,
-
     /// `D_0 + (K - 1) * G` reaches `2^63` milliseconds, past which a release
     /// date would wrap the field.
     GridOutOfRange,
@@ -142,12 +138,12 @@ impl SofunParams {
 }
 
 impl StandingSwapOrder<Sofun> {
-    /// A SOFuN order, or an error if the offered amount is negative or too
-    /// large, or the grid reaches `RELEASE_DATE_BOUND`.
+    /// A SOFuN order offering `offered_amount` vNPT, or an error if that is
+    /// negative, or the grid reaches `RELEASE_DATE_BOUND`.
     ///
-    /// The demanded amount is `⌊(C + X)/2⌋`, where `C` is the block subsidy of
-    /// generation `params.epoch` and `X` the offered amount. A fill's total
-    /// output is `C + X`, and at least half of it must be time-locked, rounded
+    /// The demanded amount is `⌊C/2⌋`, where `C` is the block subsidy of
+    /// generation `params.epoch`. The order UTXO holds no NPT, so a fill's total
+    /// output is `C`, and at least half of it must be time-locked, rounded
     /// down. The reward is exactly that half, so the composer who fills the
     /// order locks nothing of their own.
     pub fn new(
@@ -164,10 +160,7 @@ impl StandingSwapOrder<Sofun> {
         // check the grid
         params.last_release_date()?;
 
-        let demanded_amount = Block::generation_subsidy(u64::from(params.epoch))
-            .checked_add(&offered_amount)
-            .ok_or(SofunError::ExcessiveOffer)?
-            .half();
+        let demanded_amount = Block::generation_subsidy(u64::from(params.epoch)).half();
         Ok(Self {
             offered_amount,
             demanded_amount,
@@ -272,7 +265,7 @@ impl TryFrom<SofunBody> for StandingSwapOrder<Sofun> {
 }
 
 impl Sofun {
-    /// SOFuN's market: native currency offered for native currency that is
+    /// SOFuN's market: vaulted NPT offered for native currency that is
     /// time-locked.
     ///
     /// This is what `pair_id` names. A consumer builds the pair itself, from
@@ -280,7 +273,7 @@ impl Sofun {
     /// announcement, since `pair_id` is a one-way hash of a single element.
     pub fn asset_pair() -> AssetPair {
         AssetPair {
-            offered: HashSet::from([NativeCurrency.hash()]),
+            offered: HashSet::from([Vault::vnpt().hash()]),
             demanded: HashSet::from([NativeCurrency.hash(), TimeLock.hash()]),
         }
     }
@@ -297,9 +290,9 @@ impl Swappable for Sofun {
 
     fn order_utxo(order: &StandingSwapOrder<Self>) -> UtxoTriple {
         UtxoTriple {
-            utxo: Utxo::new_native_currency(
+            utxo: Utxo::new(
                 order.lock_script().lock_script().hash(),
-                order.offered_amount,
+                vec![Vault::vnpt().token(order.offered_amount)],
             ),
             sender_randomness: order.offered_sender_randomness(),
             receiver_digest: order.offered_receiver_preimage().hash(),
@@ -329,8 +322,8 @@ impl OrderBook<Sofun> {
     /// composer would pay out of their liquid share. There is no best order in
     /// general, only a best order for a given block, which is why the subsidy
     /// is an argument. Among the orders that survive the filter, the composer
-    /// keeps `C + X` less the reward, which is `⌈(C + X)/2⌉`, so ranking by the
-    /// offered amount `X` is ranking by what the composer keeps.
+    /// keeps `⌈C/2⌉` NPT whichever they fill, and the offered amount `X` in vNPT
+    /// besides, so ranking by `X` is ranking by what the composer keeps.
     ///
     /// Callers still skip orders that are not
     /// [fillable](StandingSwapOrder::is_fillable_at) at their timestamp.
@@ -437,7 +430,6 @@ mod tests {
     use neptune_primitives::block_height::BlockHeight;
     use neptune_primitives::block_height::BLOCKS_PER_GENERATION;
     use neptune_primitives::block_height::NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT;
-    use num_traits::CheckedSub;
     use proptest::collection::hash_map;
     use proptest::collection::hash_set;
     use proptest::collection::vec;
@@ -1032,36 +1024,51 @@ mod tests {
         prop_assert_eq!(Some(SofunError::NegativeOffer), refused.err());
     }
 
-    /// The demanded amount is half of the subsidy and the offer together,
-    /// rounded down, and an offer is refused if and only if that sum exceeds
-    /// the largest amount there can be.
+    /// The demanded amount is half of the subsidy, rounded down, whatever the
+    /// order offers. The subsidy is odd in generation 39.
     #[proptest(cases = 10)]
-    fn the_demanded_amount_is_half_the_subsidy_and_the_offer(
-        #[strategy(arb())] order: StandingSwapOrder<Sofun>,
-    ) {
-        let subsidy = order.subsidy();
-        let build = |offered| {
-            StandingSwapOrder::<Sofun>::new(
-                offered,
-                order.params,
-                order.seed,
-                order.cancel_post_image,
-                order.reward_lock_script_hash,
-                order.reward_receiver_digest,
-            )
+    fn the_demanded_amount_is_half_the_subsidy(#[strategy(arb())] order: StandingSwapOrder<Sofun>) {
+        for (epoch, is_odd) in [(0, false), (38, false), (39, true)] {
+            let subsidy = Block::generation_subsidy(u64::from(epoch)).to_nau();
+            prop_assert_eq!(is_odd, subsidy % 2 == 1);
+            for offered in [
+                NativeCurrencyAmount::from_nau(0),
+                NativeCurrencyAmount::from_nau(1),
+                order.offered_amount,
+                NativeCurrencyAmount::from_nau(NativeCurrencyAmount::MAX_NAU),
+            ] {
+                let order = StandingSwapOrder::<Sofun>::new(
+                    offered,
+                    SofunParams {
+                        epoch,
+                        ..order.params
+                    },
+                    order.seed,
+                    order.cancel_post_image,
+                    order.reward_lock_script_hash,
+                    order.reward_receiver_digest,
+                )
+                .unwrap();
+                prop_assert_eq!(subsidy / 2, order.demanded_amount.to_nau());
+            }
+        }
+    }
+
+    /// The order UTXO holds the offered amount in vNPT and nothing else. An
+    /// order announced under the pair that offers NPT is not one.
+    #[proptest(cases = 10)]
+    fn an_order_offers_vnpt(#[strategy(arb())] order: StandingSwapOrder<Sofun>) {
+        let utxo = order.order_utxo().utxo;
+        prop_assert_eq!(&[Vault::vnpt().token(order.offered_amount)], utxo.coins());
+
+        let offering_npt = AssetPair {
+            offered: HashSet::from([NativeCurrency.hash()]),
+            ..Sofun::asset_pair()
         };
-
-        let demanded =
-            NativeCurrencyAmount::from_nau((subsidy.to_nau() + order.offered_amount.to_nau()) / 2);
-        prop_assert_eq!(demanded, order.demanded_amount);
-
-        let largest = NativeCurrencyAmount::from_nau(NativeCurrencyAmount::MAX_NAU)
-            .checked_sub(&subsidy)
-            .unwrap();
-        prop_assert!(build(largest).is_ok());
+        let message = order.announce(&offering_npt).message;
         prop_assert_eq!(
-            Some(SofunError::ExcessiveOffer),
-            build(largest + NativeCurrencyAmount::from_nau(1)).err()
+            Err(UnrecognizedOrder::NotThisPair),
+            Sofun::recognize(Sofun::asset_pair().pair_id(), &message).map(|_| ())
         );
     }
 }

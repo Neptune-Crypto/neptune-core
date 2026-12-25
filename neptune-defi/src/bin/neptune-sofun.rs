@@ -2,8 +2,9 @@
 //!
 //! It connects to `neptune-defi`, keeps the order book of SOFuN orders in step
 //! with the chain, and has `neptune-core` fill the best order in every block
-//! it composes. It also deposits into vaults and withdraws from them, with the
-//! coins of `neptune-defi-wallet`, which passes on what the user asks for.
+//! it composes, whose vNPT goes to an address of `neptune-defi-wallet`. It also
+//! deposits into vaults and withdraws from them, with the coins of
+//! `neptune-defi-wallet`, which passes on what the user asks for.
 
 use std::error::Error;
 use std::net::SocketAddr;
@@ -45,6 +46,11 @@ struct Args {
     /// it, and how long the book keeps closed orders.
     #[clap(long, default_value = "100")]
     depth: usize,
+
+    /// The account of neptune-defi-wallet that receives the vNPT of the orders
+    /// filled. Connect neptune-sofun to it, or no order is filled.
+    #[clap(long, default_value = "0", value_name = "ACCOUNT")]
+    composer_account: u32,
 
     /// The height from which to look for vaults, at every start. Vaults created
     /// in an earlier block are not found.
@@ -103,11 +109,15 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let (to_sofun, mut events) = mpsc::unbounded_channel();
     // Start at the tip, as if notifications had been missed.
     to_sofun.send(Event::Lagged(0))?;
-    let mut filler = tokio::spawn(async move {
-        while let Some(event) = events.recv().await {
-            match sofun.on_event(&event).await {
-                Ok(outcome) => eprintln!("neptune-sofun: {outcome:?}"),
-                Err(error) => eprintln!("neptune-sofun: {error}"),
+    let mut filler = tokio::spawn({
+        let vaults = vaults.clone();
+        async move {
+            while let Some(event) = events.recv().await {
+                let address = vaults.receiving_address(args.composer_account);
+                match sofun.on_event(&event, address).await {
+                    Ok(outcome) => eprintln!("neptune-sofun: {outcome:?}"),
+                    Err(error) => eprintln!("neptune-sofun: {error}"),
+                }
             }
         }
     });

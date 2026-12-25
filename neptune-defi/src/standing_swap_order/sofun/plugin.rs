@@ -2,6 +2,7 @@
 //! the node fill the best order in every block it composes.
 
 use std::fmt;
+use std::future::Future;
 
 use neptune_consensus::block::block_header::BlockPow;
 use neptune_consensus::block::Block;
@@ -28,6 +29,7 @@ use crate::plugin::Event;
 use crate::plugin::Kind;
 use crate::standing_swap_order::order_book::OrderBook;
 use crate::standing_swap_order::order_book::OrderId;
+use crate::wallet::build::Recipient;
 
 /// Why the plugin could not follow an event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +40,10 @@ pub enum PluginError {
 
     /// The node gave something the plugin cannot use.
     Node(String),
+
+    /// There is an order to fill, but no address for its vNPT. The node composes
+    /// its own coinbase transaction.
+    NoAddress(String),
 }
 
 impl fmt::Display for PluginError {
@@ -47,6 +53,12 @@ impl fmt::Display for PluginError {
             Self::Rpc(error) => write!(f, "{error}"),
             Self::Fill(error) => write!(f, "{error}"),
             Self::Node(message) => write!(f, "{message}"),
+            Self::NoAddress(reason) => {
+                write!(
+                    f,
+                    "filling no order, for lack of an address for its vNPT: {reason}"
+                )
+            }
         }
     }
 }
@@ -95,8 +107,8 @@ impl<C: RpcApi + Clone> SofunPlugin<C> {
     /// keeps closed orders, and whose driver follows reorganizations, for
     /// `depth` blocks.
     ///
-    /// The composer's share of every fill goes to one new generation address
-    /// of the node's wallet.
+    /// The composer's share of NPT of every fill goes to one new generation
+    /// address of `neptune-core`'s built-in wallet.
     pub async fn new(client: C, network: Network, depth: usize) -> Result<Self, PluginError> {
         let address = client.generate_address(KeyType::Generation).await?.address;
         let composer = ReceivingAddress::from_bech32m(&address, network)
@@ -119,13 +131,21 @@ impl<C: RpcApi + Clone> SofunPlugin<C> {
         self.driver.state()
     }
 
-    /// Follow `event`, and then set the fill for the block after the tip.
+    /// Follow `event`, and then set the fill for the block after the tip, which
+    /// pays the order's vNPT to the address that `tokens` gives.
+    ///
+    /// `tokens` is awaited if and only if there is an order to fill. If it fails,
+    /// no fill is set.
     ///
     /// A block notification and a lag notice move the book to the new tip;
     /// any other notification changes nothing. If the chain reorganized deeper
     /// than the driver follows, the book starts over at the tip, knowing only
     /// the orders placed after that.
-    pub async fn on_event(&mut self, event: &Event) -> Result<Outcome, PluginError> {
+    pub async fn on_event(
+        &mut self,
+        event: &Event,
+        tokens: impl Future<Output = Result<String, String>>,
+    ) -> Result<Outcome, PluginError> {
         let followed = match event {
             Event::Notification(notification) if notification.kind == Kind::Block => {
                 self.driver.on_block(notification.id, &self.chain).await
@@ -143,12 +163,15 @@ impl<C: RpcApi + Clone> SofunPlugin<C> {
             followed.map_err(PluginError::Driver)?;
         }
 
-        self.set_fill().await
+        self.set_fill(tokens).await
     }
 
     /// Set the fill of the best open order for the block after the book's tip,
-    /// or unset the fill if there is none.
-    async fn set_fill(&self) -> Result<Outcome, PluginError> {
+    /// or unset the fill if there is none, or no address for its vNPT.
+    async fn set_fill(
+        &self,
+        tokens: impl Future<Output = Result<String, String>>,
+    ) -> Result<Outcome, PluginError> {
         let tip = self.driver.tip().expect("the driver followed a block");
         let client = &self.chain.client;
         let header = client
@@ -163,6 +186,16 @@ impl<C: RpcApi + Clone> SofunPlugin<C> {
         let Some(order) = self.book().best_fill(subsidy, timestamp) else {
             client.set_coinbase_tx(None).await?;
             return Ok(Outcome::NoOrder);
+        };
+        let tokens = tokens
+            .await
+            .and_then(|address| Recipient::parse(&address, self.network));
+        let tokens = match tokens {
+            Ok(tokens) => tokens,
+            Err(reason) => {
+                client.set_coinbase_tx(None).await?;
+                return Err(PluginError::NoAddress(reason));
+            }
         };
 
         let snapshot = client
@@ -192,6 +225,7 @@ impl<C: RpcApi + Clone> SofunPlugin<C> {
             membership_proof,
             lustration_status: self.lustration_status(tip, header.pow.into())?,
             composer: self.composer.clone(),
+            tokens,
             network: self.network,
         };
         let witness = fill_witness(order, &terms).map_err(PluginError::Fill)?;

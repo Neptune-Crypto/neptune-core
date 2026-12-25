@@ -873,7 +873,7 @@ fn foreign_input(
 
 /// An output of `coins` to `recipient`, and the announcement that notifies it,
 /// if the output does not carry it.
-fn output(recipient: &Recipient, coins: Vec<Coin>) -> (TxOutput, Option<Announcement>) {
+pub(crate) fn output(recipient: &Recipient, coins: Vec<Coin>) -> (TxOutput, Option<Announcement>) {
     let sender_randomness = rand::random();
     match recipient {
         Recipient::Address(address) => (

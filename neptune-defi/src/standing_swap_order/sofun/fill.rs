@@ -28,6 +28,9 @@ use super::super::order_book::Order;
 use super::Sofun;
 use super::GRID_STEP;
 use super::NUM_GRID_POINTS;
+use crate::vault::Vault;
+use crate::wallet::build::output;
+use crate::wallet::build::Recipient;
 
 /// Everything a fill depends on besides the order.
 #[derive(Debug, Clone)]
@@ -48,8 +51,11 @@ pub struct FillTerms {
     /// block's height.
     pub lustration_status: Option<LustrationStatus>,
 
-    /// Where the composer's own outputs go, with on-chain notifications.
+    /// Where the composer's share of NPT goes, with an on-chain notification.
     pub composer: ReceivingAddress,
+
+    /// Where the order's vNPT goes, with an on-chain notification.
+    pub tokens: Recipient,
 
     pub network: Network,
 }
@@ -81,15 +87,17 @@ impl std::error::Error for FillError {}
 ///
 /// The transaction claims the whole block subsidy `C` and pays no fee, so the
 /// composer keeps what a guesser would otherwise get; a fill pays the composer
-/// only when they guess their own blocks. It spends the order UTXO, worth `X`,
-/// through the fill path of its lock script, and pays:
+/// only when they guess their own blocks. It spends the order UTXO, which holds
+/// `X` vNPT and no NPT, through the fill path of its lock script, and pays:
 ///
-///  - the reward, `⌊(C + X)/2⌋`, at the first point of the order's grid that
+///  - the reward, `⌊C/2⌋` NPT, at the first point of the order's grid that
 ///    is time-locked for three years and one grid step from the timestamp, or
 ///    for three years if none is, the step being headroom against a later
-///    timestamp. The rule that at least half of the total output `C + X` be
+///    timestamp. The rule that at least half of the total output `C` be
 ///    time-locked asks for exactly this much;
-///  - the rest, `⌈(C + X)/2⌉`, to the composer, liquid.
+///  - the rest, `⌈C/2⌉` NPT, to the composer, liquid;
+///  - the `X` vNPT to the composer too, at another address, since
+///    `neptune-core`'s built-in wallet does not hold vNPT.
 ///
 /// It lustrates the order UTXO if the lustration status says it must.
 pub fn fill_witness(
@@ -119,9 +127,14 @@ pub fn fill_witness(
         })
         .ok_or(FillError::GridRunOut)?;
 
-    let own = (subsidy + order.order.offered_amount())
+    let own = subsidy
         .checked_sub(&order.order.demanded_amount())
         .expect("the reward is half the total output");
+    let vnpt = Vault::vnpt();
+    let (tokens, tokens_announcement) = output(
+        &terms.tokens,
+        vec![vnpt.token(order.order.offered_amount())],
+    );
 
     let order_utxo = order.order.order_utxo();
     let lustrations = terms
@@ -164,6 +177,7 @@ pub fn fill_witness(
                 terms.composer.clone(),
                 true,
             ),
+            tokens,
         ],
         NativeCurrencyAmount::zero(),
         Some(subsidy),
@@ -171,9 +185,14 @@ pub fn fill_witness(
         terms.mutator_set.clone(),
         terms.network,
     )
-    .with_announcements(lustrations);
+    .with_announcements(lustrations.into_iter().chain(tokens_announcement));
 
-    let mut witness = details.primitive_witness();
+    let mut witness = details
+        .primitive_witness_with(|type_script, kernel, inputs, outputs| {
+            (type_script == vnpt.hash())
+                .then(|| vnpt.type_script_and_witness(kernel, inputs, outputs))
+        })
+        .expect("a fill's coins are NPT, time locks and vNPT");
     witness.lock_scripts_and_witnesses[0] = lock_script
         .fill(&witness.kernel)
         .expect("the kernel pays the reward");
@@ -186,6 +205,8 @@ mod tests {
     use neptune_consensus::block::Block;
     use neptune_primitives::block_height::BLOCKS_PER_GENERATION;
     use neptune_wallet::address::generation_address::GenerationReceivingAddress;
+    use neptune_wallet::address::generation_address::GenerationSpendingKey;
+    use neptune_wallet::address::SpendingKey;
     use tasm_lib::prelude::Digest;
     use tasm_lib::prelude::Tip5;
 
@@ -194,6 +215,8 @@ mod tests {
     use crate::standing_swap_order::order_book::OrderId;
     use crate::standing_swap_order::sofun::SofunParams;
     use crate::standing_swap_order::StandingSwapOrder;
+    use crate::wallet::scan::tests::account;
+    use crate::wallet::scan::Scanner;
 
     const NOW: Timestamp = Timestamp::millis(1_800_000_000_000);
 
@@ -201,11 +224,16 @@ mod tests {
     /// after [`NOW`], confirmed as the only UTXO of a mutator set; and the
     /// terms for filling it at [`NOW`] in a block of generation 0.
     fn order_and_terms(offered: NativeCurrencyAmount) -> (Order<Sofun>, FillTerms) {
+        order_and_terms_in(0, offered)
+    }
+
+    /// Like [`order_and_terms`], for a block of generation `epoch`.
+    fn order_and_terms_in(epoch: u32, offered: NativeCurrencyAmount) -> (Order<Sofun>, FillTerms) {
         let order = StandingSwapOrder::<Sofun>::new(
             offered,
             SofunParams {
                 d_zero: NOW + MINING_REWARD_TIME_LOCK_PERIOD + Timestamp::days(1),
-                epoch: 0,
+                epoch,
             },
             rand::random(),
             rand::random(),
@@ -233,12 +261,15 @@ mod tests {
             order,
         };
         let terms = FillTerms {
-            height: BlockHeight::genesis().next(),
+            height: BlockHeight::from(u64::from(epoch) * BLOCKS_PER_GENERATION + 1),
             timestamp: NOW,
             mutator_set,
             membership_proof,
             lustration_status: None,
             composer: GenerationReceivingAddress::derive_from_seed(rand::random()).into(),
+            tokens: Recipient::Address(
+                GenerationReceivingAddress::derive_from_seed(rand::random()).into(),
+            ),
             network: Network::RegTest,
         };
         (order, terms)
@@ -274,17 +305,73 @@ mod tests {
         assert_eq!(1, time_locked);
     }
 
-    /// An odd total output is valid too: the reward is its smaller half, which
-    /// is what the time-lock rule asks for, since it rounds down.
+    /// An odd subsidy gives a valid fill too: the reward is its smaller half,
+    /// which is what the time-lock rule asks for, since it rounds down.
     #[tokio::test]
-    async fn an_odd_offered_amount_gives_a_valid_fill() {
-        let offered = NativeCurrencyAmount::coins(10) + NativeCurrencyAmount::from_nau(1);
-        let (order, terms) = order_and_terms(offered);
+    async fn an_odd_subsidy_gives_a_valid_fill() {
+        let (order, terms) = order_and_terms_in(39, NativeCurrencyAmount::coins(10));
+        assert_eq!(1, Block::block_subsidy(terms.height).to_nau() % 2);
         fill_witness(&order, &terms)
             .unwrap()
             .validate()
             .await
             .unwrap();
+    }
+
+    /// The composer finds all the vNPT that the order offers, and `⌈C/2⌉` NPT,
+    /// each at the address given for it.
+    #[test]
+    fn the_composer_finds_the_vnpt_and_their_share() {
+        let offered = NativeCurrencyAmount::coins(10);
+        let (order, mut terms) = order_and_terms(offered);
+        let key = || GenerationSpendingKey::derive_from_seed(rand::random());
+        let (composer, tokens) = (key(), key());
+        terms.composer = composer.to_address().into();
+        terms.tokens = Recipient::Address(tokens.to_address().into());
+
+        let kernel = fill_witness(&order, &terms).unwrap().kernel;
+        let subsidy = Block::block_subsidy(terms.height).to_nau();
+        let share = NativeCurrencyAmount::from_nau(subsidy - subsidy / 2);
+        for (key, coins) in [
+            (composer, share.to_native_coins()),
+            (tokens, vec![Vault::vnpt().token(offered)]),
+        ] {
+            let found = SpendingKey::from(key).scan_for_announced_utxos(&kernel);
+            assert_eq!(1, found.len());
+            assert_eq!(coins, found[0].utxo.coins());
+            assert!(kernel.outputs.contains(&found[0].addition_record()));
+        }
+    }
+
+    /// The vNPT can go to an account of a 24-word phrase, whose address names a
+    /// lock script hash.
+    #[tokio::test]
+    async fn the_vnpt_can_go_to_a_lock_script_hash_address() {
+        let (order, mut terms) = order_and_terms(NativeCurrencyAmount::coins(10));
+        let (seed_manager, public_keys) = account();
+        let address =
+            Scanner::ml_dsa(seed_manager, public_keys, 1).receiving_address(terms.network);
+        terms.tokens = Recipient::parse(&address, terms.network).unwrap();
+        let Recipient::LockScriptHash(address) = &terms.tokens else {
+            panic!("not a lock-script-hash address");
+        };
+        let lock_script_hash = address.lock_script_hash();
+
+        let witness = fill_witness(&order, &terms).unwrap();
+        witness.validate().await.unwrap();
+        let received: Vec<_> = witness
+            .output_utxos
+            .utxos
+            .iter()
+            .filter(|utxo| utxo.lock_script_hash() == lock_script_hash)
+            .map(|utxo| utxo.coins().to_vec())
+            .collect();
+        assert_eq!(
+            vec![vec![Vault::vnpt().token(order.order.offered_amount())]],
+            received
+        );
+        // Both of the composer's outputs are announced.
+        assert_eq!(2, witness.kernel.announcements.len());
     }
 
     /// Without a step of headroom on the grid, the fill takes the tightest

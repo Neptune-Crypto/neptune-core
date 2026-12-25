@@ -56,6 +56,11 @@ It reads the plugin cookie that `neptune-defi` writes into `neptune-core`'s
 data directory. If `neptune-defi` listens elsewhere, pass the same address as
 `--plugin-address <ADDR>`.
 
+A fill pays you the order's vNPT, which `neptune-defi-wallet` holds. So
+`neptune-sofun` fills orders only while `neptune-defi-wallet` runs too and `sofun`
+is connected to it, as described under "Vaulted NPT". The vNPT goes to account 0,
+or to the one that `--composer-account <ACCOUNT>` names.
+
 `neptune-sofun --help` lists its options. `neptune-defi` has no flags of its
 own besides `--plugin-listen`, so `neptune-defi --help` shows `neptune-core`'s.
 

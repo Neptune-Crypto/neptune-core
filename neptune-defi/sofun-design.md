@@ -1947,7 +1947,7 @@ any vault.
 - [x] `Y = ⌊(C + X)/2⌋`, so a fill leaves the composer no time-locked output of
       their own, and an offer for which `C + X` exceeds the largest amount
       refused (§4.1, §4.9) — superseded by the next item
-- [ ] Orders paid in vNPT: `Y = ⌊C/2⌋`, the pair `{vNPT} → {NativeCurrency,
+- [x] Orders paid in vNPT: `Y = ⌊C/2⌋`, the pair `{vNPT} → {NativeCurrency,
       TimeLock}`, and the order UTXO holding a vNPT token (§4.1, §4.3)
 - [x] `PrimitiveWitness::generate_primitive_witness_with` takes, from its
       caller, a generator of the witnesses of type scripts it does not know
@@ -1955,7 +1955,7 @@ any vault.
 - [x] A witness-backed transaction with a type script the node does not know
       is dropped when the mutator set changes, rather than crashing the node,
       since only its creator can generate that type script's witness again
-- [ ] The fill pays the order's vNPT to an address of the defi wallet,
+- [x] The fill pays the order's vNPT to an address of the defi wallet,
       requested through `neptune-defi` before every fill (§4.9); holding and
       redeeming vNPT is the defi wallet's (`wallet-design.md`)
 - [x] `ConsensusRuleSet::allows_coinbase_inputs`: true on RegTest, false
