@@ -52,6 +52,8 @@ use super::client;
 use super::keys::CoinTypeNode;
 use super::keys::LockHash;
 use super::keys::StateKey;
+use super::methods;
+use super::methods::plain;
 use super::prove::prove;
 use super::prove::submit;
 use super::prove::SubmitError;
@@ -92,8 +94,9 @@ const RETRY_DELAY: Duration = Duration::from_secs(10);
 /// transaction, at least 85 are left to prove it.
 pub const APPROVAL_LIMIT: Timestamp = Timestamp::minutes(30);
 
-/// How long the wallet waits for a dapp to describe its coins.
-const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the wallet waits for a dapp to describe its coins, or to register once
+/// it is connected.
+const DAPP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// What a [`Wallet`] is given.
 #[derive(Debug)]
@@ -189,22 +192,6 @@ fn token_hash(token: &Cookie) -> Digest {
     let hex = cookie_hex(token);
     let elements: Vec<_> = hex.bytes().map(|byte| bfe!(byte)).collect();
     Tip5::hash_varlen(&elements)
-}
-
-/// `text`, which a dapp wrote, as it can be shown to the user: without
-/// characters that move the cursor or reorder the text around them, so that it
-/// cannot pass for the wallet's own, and not too long.
-fn plain(text: &str) -> String {
-    text.chars()
-        .filter(|character| {
-            let reorders = matches!(
-                character,
-                '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-            );
-            !character.is_control() && !reorders
-        })
-        .take(200)
-        .collect()
 }
 
 /// A transaction to prove and submit.
@@ -553,7 +540,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
             }
             let params = json!({ "coins": of_dapp });
             let call = self.ask_dapp(&dapp, account, "dapp_describe", params);
-            let Ok(Ok(result)) = tokio::time::timeout(DESCRIBE_TIMEOUT, call).await else {
+            let Ok(Ok(result)) = tokio::time::timeout(DAPP_TIMEOUT, call).await else {
                 continue;
             };
             let descriptions: Vec<Option<String>> =
@@ -644,7 +631,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
             account,
             token_hash: token_hash(&token),
             type_scripts: vec![],
-            read_methods: vec![],
+            methods: vec![],
             always_allowed: false,
         });
         self.persist(&inner.driver)?;
@@ -701,6 +688,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
                 dapp: connection.dapp.clone(),
                 account: connection.account,
                 type_scripts: connection.type_scripts.clone(),
+                methods: connection.methods.clone(),
                 always_allowed: connection.always_allowed,
             })
             .collect()
@@ -772,6 +760,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
                 plain(&request.dapp)
             )));
         }
+        let methods = methods::checked(request.methods).map_err(Failure::wallet)?;
         for type_script in &request.type_scripts {
             if is_known_type_script(*type_script) {
                 return Err(Failure::wallet(
@@ -793,7 +782,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         }
         let connection = inner.connection_of(&dapp, account)?;
         connection.type_scripts = request.type_scripts;
-        connection.read_methods = request.read_methods;
+        connection.methods = methods;
         self.save_or_report(&inner.driver);
         Ok(api::Registered {
             account,
@@ -1107,7 +1096,11 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
                 let may_spend_unapproved = {
                     let mut inner = self.inner.lock().await;
                     let connection = inner.connection_of(dapp, account)?;
-                    connection.always_allowed && !connection.read_methods.contains(&request.method)
+                    let only_reads = connection
+                        .methods
+                        .iter()
+                        .any(|method| method.only_reads && method.name == request.method);
+                    connection.always_allowed && !only_reads
                 };
                 if may_spend_unapproved {
                     check_password()?;
@@ -1115,7 +1108,16 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
                 self.ask_dapp(dapp, account, &request.method, request.params)
                     .await?
             }
-            "defi_connect" => json!(self.connect(parse(params)?).await?),
+            "defi_connect" => {
+                let request: api::ConnectionRequest = parse(params)?;
+                let connected = self.connect(request.clone()).await?;
+                // A dapp that runs already registers now. One that does not run
+                // registers when it starts.
+                let api::ConnectionRequest { dapp, account } = request;
+                let telling = self.ask_dapp(&dapp, account, "dapp_connected", json!([]));
+                let _ = tokio::time::timeout(DAPP_TIMEOUT, telling).await;
+                json!(connected)
+            }
             "defi_disconnect" => {
                 self.disconnect(parse(params)?).await?;
                 json!({})

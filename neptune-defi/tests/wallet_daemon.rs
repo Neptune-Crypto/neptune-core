@@ -321,12 +321,7 @@ impl<'a> Programs<'a> {
     /// said.
     async fn cli_typing(&self, args: &[&str], input: &str) -> (bool, String) {
         let client = env!("CARGO_BIN_EXE_neptune-defi-wallet-cli");
-        self.run_typing(client, args, input).await
-    }
-
-    /// As [`Self::cli_typing`], for the client `program`.
-    async fn run_typing(&self, program: &str, args: &[&str], input: &str) -> (bool, String) {
-        let mut child = self.command(program).args(args).spawn().unwrap();
+        let mut child = self.command(client).args(args).spawn().unwrap();
         let mut stdin = child.stdin.take().unwrap();
         stdin.write_all(input.as_bytes()).await.unwrap();
         drop(stdin);
@@ -362,6 +357,18 @@ fn result(output: Output) -> (bool, String) {
 }
 
 /// The value of the line `name: value` in `output`.
+fn start_sofun(setup: &Setup) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_neptune-sofun"))
+        .args(["--network", "regtest", "--data-dir"])
+        .arg(&setup.data_dir)
+        .arg(format!("--plugin-address={}", setup.defi))
+        .kill_on_drop(true)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
 fn field(output: &str, name: &str) -> String {
     output
         .lines()
@@ -545,20 +552,30 @@ async fn an_imported_phrase_is_opened_by_its_password() {
     user.ok(&["disconnect", DAPP]).await;
     assert_eq!("", user.ok(&["connections"]).await);
 
-    // neptune-sofun's client asks for the password while it is always allowed.
-    // neptune-sofun does not run here, so what is passed on has no answer.
-    user.ok(&["connect", "sofun"]).await;
+    // Without the dapp, the client knows none of its commands.
+    for reason in ["not connected", "is it running?"] {
+        let (success, error) = user.cli_typing(&["dapp", "sofun"], "").await;
+        assert!(!success && error.contains(reason), "{error}");
+        let _ = user.cli_typing(&["connect", "sofun"], "").await;
+    }
+
+    // With it, the client asks for the password while the dapp is always allowed.
+    let _sofun = start_sofun(&setup);
+    eventually("neptune-sofun describes its commands", || async {
+        let (success, _) = user.cli_typing(&["dapp", "sofun"], "").await;
+        success.then_some(())
+    })
+    .await;
     let (success, output) = user
         .cli_typing(&["always-allow", "sofun"], "secret\n")
         .await;
     assert!(success, "{output}");
-    for (typed, reason) in [
-        ("guess\n", "password is wrong"),
-        ("secret\n", "no answer from the dapp sofun"),
-    ] {
-        let client = env!("CARGO_BIN_EXE_neptune-sofun-cli");
-        let (success, error) = user.run_typing(client, &["deposit", "1"], typed).await;
-        assert!(!success && error.contains(reason), "{error}");
+    for (typed, is_right) in [("guess\n", false), ("secret\n", true)] {
+        let deposit = ["dapp", "sofun", "vault_deposit", "1000"];
+        let (success, error) = user.cli_typing(&deposit, typed).await;
+        assert!(!success);
+        assert_eq!(is_right, error.contains("can pay at most"), "{error}");
+        assert_eq!(!is_right, error.contains("password is wrong"), "{error}");
     }
 
     let directory = api::wallet_directory(&setup.data_directory);
@@ -1296,6 +1313,7 @@ async fn a_dapps_mistakes_are_refused() {
         json!(["another", [vnpt_hash]]),
         json!(["another", [native_hash]]),
         json!([DAPP, []]),
+        json!(["another", [], [{ "name": "a b", "help": "", "result": "transaction" }]]),
     ] {
         let error = another.refused("dapp_register", params.clone()).await;
         assert_eq!(-32000, error.code(), "{params}: {error:?}");
@@ -1625,8 +1643,9 @@ async fn a_dapp_spends_only_what_the_user_allows() {
         .ok("dapp_register", json!([DAPP, [vnpt_hash]]))
         .await;
     assert_eq!((0, NETWORK), (registered.account, registered.network));
+    let look = json!({ "name": "look", "help": "", "result": { "rows": [] }, "onlyReads": true });
     let registered: api::Registered = in_second
-        .ok("dapp_register", json!([DAPP, [vnpt_hash], ["look"]]))
+        .ok("dapp_register", json!([DAPP, [vnpt_hash], [look]]))
         .await;
     assert_eq!(1, registered.account);
     let taken = json!(["another", [vnpt_hash]]);
@@ -1924,7 +1943,7 @@ async fn the_vault_service_deposits_sends_and_withdraws() {
         let client = client.clone();
         async move {
             let params = json!(["sofun", 0, method, params]);
-            let asked: service::Asked = client.call("defi_askDapp", params).await?;
+            let asked: api::Asked = client.call("defi_askDapp", params).await?;
             Ok::<_, CallError>(asked.id)
         }
     };
@@ -1950,13 +1969,14 @@ async fn the_vault_service_deposits_sends_and_withdraws() {
         let client = client.clone();
         async move {
             let expected = service::Balance {
-                available: npt(available).into(),
-                largest_vault: npt(largest_vault).into(),
+                available_vnpt: npt(available).into(),
+                largest_withdrawal_npt: npt(largest_vault).into(),
             };
             eventually(&format!("{expected:?}"), || async {
                 let params = json!(["sofun", 0, "vault_balance"]);
-                let balance: service::Balance = client.call("defi_askDapp", params).await.unwrap();
-                (balance == expected).then_some(())
+                let balance: [service::Balance; 1] =
+                    client.call("defi_askDapp", params).await.unwrap();
+                (balance == [expected]).then_some(())
             })
             .await;
         }
@@ -2032,64 +2052,69 @@ async fn the_vault_service_deposits_sends_and_withdraws() {
     holds(1, 3).await;
 }
 
-/// `neptune-sofun` and its client deposit and withdraw with the wallet's
-/// programs, as the README says.
+/// The user deposits, withdraws and reads the balance with the commands that
+/// `neptune-sofun` describes, as the README says. The client asks for the
+/// password, if there is one, and does not wait for an approval while
+/// `neptune-sofun` is always allowed.
 #[tokio::test(flavor = "multi_thread")]
 async fn neptune_sofun_works_through_the_command_line() {
     let setup = Setup::new().await;
     let user = Programs::new(&setup).await;
     let _wallet = user.start_wallet("").await;
-    let command = |program: &str| {
-        let mut command = Command::new(program);
-        command
-            .args(["--network", "regtest", "--data-dir"])
-            .arg(&setup.data_dir)
-            .kill_on_drop(true);
-        command
-    };
-    let _sofun = command(env!("CARGO_BIN_EXE_neptune-sofun"))
-        .arg(format!("--plugin-address={}", setup.defi))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let sofun = |args: &'static [&'static str]| {
-        let mut command = command(env!("CARGO_BIN_EXE_neptune-sofun-cli"));
-        command.arg(format!("--port={}", user.port));
-        async move { result(command.args(args).output().await.unwrap()) }
+    let _sofun = start_sofun(&setup);
+    let sofun = |args: &[&'static str], typed: &'static str| {
+        let args = [&["dapp", "sofun"], args].concat();
+        let user = &user;
+        async move { user.cli_typing(&args, typed).await }
     };
 
-    let (success, error) = sofun(&["balance"]).await;
+    let (success, error) = sofun(&[], "").await;
     assert!(!success && error.contains("connect sofun"), "{error}");
     user.ok(&["connect", "sofun"]).await;
-    eventually("neptune-sofun answers", || async {
-        sofun(&["balance"]).await.0.then_some(())
+    // neptune-sofun may still be starting.
+    let commands = eventually("neptune-sofun describes its commands", || async {
+        let (success, output) = sofun(&[], "").await;
+        success.then_some(output)
     })
     .await;
-    let (success, error) = sofun(&["deposit", "."]).await;
-    assert!(!success && error.contains("not an amount"), "{error}");
-
-    for (args, height, available, largest) in [
-        (&["deposit", "2.5"], 5, "2.5 vNPT", "2.5 NPT"),
-        (&["withdraw", "1"], 6, "1.5 vNPT", "1.5 NPT"),
+    assert!(
+        commands.contains("vault_send <address> <amount>\n    Send vNPT to an address\n"),
+        "{commands}"
+    );
+    for (args, reason) in [
+        (&["vault_deposit", "."][..], "not an amount"),
+        (&["vault_deposit"], "usage: vault_deposit <amount>"),
+        (&["vault_send", "here", "1"], "address: "),
+        (&["steal"], "no command steal"),
     ] {
-        let (success, output) = sofun(args).await;
+        let (success, error) = sofun(args, "").await;
+        assert!(!success && error.contains(reason), "{error}");
+    }
+
+    let (success, error) = sofun(&["vault_deposit", "1"], "n\n").await;
+    assert!(!success && error.contains("not approved"), "{error}");
+    let pending = user.ok(&["pending"]).await;
+    user.ok(&["cancel", pending.lines().next().unwrap()]).await;
+
+    for (args, typed, height, available, largest) in [
+        (["vault_deposit", "2.5"], "y\n", 5, "2.5", "2.5"),
+        (["vault_withdraw", "1"], "", 6, "1.5", "1.5"),
+    ] {
+        if typed.is_empty() {
+            user.ok(&["always-allow", "sofun"]).await;
+        }
+        let (success, output) = sofun(&args, typed).await;
         assert!(success, "{output}");
-        // The last line is the command that approves the transaction.
-        let approval = output.lines().last().unwrap();
-        let approval = approval.strip_prefix("neptune-defi-wallet-cli ").unwrap();
-        let approval: Vec<_> = approval.split(' ').collect();
-        let (success, output) = user.cli_typing(&approval, "y\n").await;
-        assert!(success, "{output}");
+        assert_eq!(typed.is_empty(), output.contains("needs no approval"));
         setup.wait_for_mempool(1).await;
         setup.mine_mempool().await;
         user.wait_for_history(&format!("status: confirmed in block {height}"))
             .await;
         eventually("the balance changes", || async {
-            let (success, balance) = sofun(&["balance"]).await;
+            let (success, balance) = sofun(&["vault_balance"], "").await;
             assert!(success, "{balance}");
-            (field(&balance, "available") == available
-                && field(&balance, "most in one withdrawal") == largest)
+            (field(&balance, "availableVnpt") == available
+                && field(&balance, "largestWithdrawalNpt") == largest)
                 .then_some(())
         })
         .await;

@@ -10,7 +10,10 @@ use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmoun
 use neptune_defi::wallet::api;
 use neptune_defi::wallet::api::TransactionStatus;
 use neptune_defi::wallet::client::UserClient;
+use neptune_defi::wallet::daemon::Failure;
 use neptune_defi::wallet::keys::ask;
+use neptune_defi::wallet::methods;
+use neptune_defi::wallet::methods::MethodResult;
 use neptune_defi::wallet::session::CallError;
 use neptune_primitives::data_directory::DataDirectory;
 use neptune_primitives::network::Network;
@@ -19,6 +22,7 @@ use neptune_rpc_api::model::common::RpcNativeCurrencyAmount;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::json;
+use serde_json::Value;
 use tasm_lib::prelude::Digest;
 use zeroize::Zeroizing;
 
@@ -124,6 +128,17 @@ enum Command {
     /// Show the dapps connected.
     Connections,
 
+    /// Show what a dapp connected to the account given with --account can do, or
+    /// have it do that. Both programs must be running.
+    Dapp {
+        dapp: String,
+
+        /// The dapp's command, and what it takes. Without it, the commands are
+        /// shown.
+        #[clap(value_name = "COMMAND")]
+        typed: Vec<String>,
+    },
+
     /// Show the dapps' transactions that wait for approval.
     Pending,
 
@@ -178,14 +193,109 @@ impl Client {
             Some(password) => self.0.call_with_password(&password, method, params).await,
             None => self.0.call(method, params).await,
         };
-        result.map_err(|error| {
-            match error {
-                CallError::Refused(failure) => failure.to_string(),
-                error @ CallError::Unanswered(_) => error.to_string(),
-            }
-            .into()
-        })
+        result.map_err(message)
     }
+
+    /// Have a dapp do what `request` says. The user types the password if
+    /// `neptune-defi-wallet` asks for it.
+    async fn ask_dapp(&self, request: &api::AskDappRequest) -> Result<Value, Box<dyn Error>> {
+        match self.0.call("defi_askDapp", request).await {
+            Err(CallError::Refused(failure)) if failure.code() == Failure::PASSWORD_NEEDED => {
+                let password = self.password().await?;
+                self.call_with(password, "defi_askDapp", request).await
+            }
+            result => result.map_err(message),
+        }
+    }
+
+    /// Show `pending`, and approve it if the user says so.
+    async fn approve(&self, pending: api::Pending) -> Result<(), Box<dyn Error>> {
+        print_pending(&pending);
+        let password = self.password().await?;
+        if password.is_none() {
+            println!("Approve? [y/N]");
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            if answer.trim() != "y" {
+                return Err("not approved; `cancel` rejects the transaction".into());
+            }
+        }
+        let request = api::ApproveRequest {
+            id: pending.id,
+            mast_hash: pending.mast_hash,
+        };
+        print_sent(self.call_with(password, "defi_approve", request).await?);
+        Ok(())
+    }
+
+    /// The dapp's transaction `id`, if it waits for approval.
+    async fn pending(&self, id: Digest) -> Result<Option<api::Pending>, Box<dyn Error>> {
+        let pending: Vec<api::Pending> = self.call("defi_pending", json!([])).await?;
+        Ok(pending.into_iter().find(|pending| pending.id == id))
+    }
+
+    /// Show the commands of the dapp `dapp`, or run the one that the user typed.
+    async fn run_dapp(
+        &self,
+        dapp: String,
+        account: u32,
+        typed: &[String],
+        network: Network,
+    ) -> Result<(), Box<dyn Error>> {
+        let connections: Vec<api::ConnectedDapp> = self.call("defi_connections", json!([])).await?;
+        let methods = connections
+            .into_iter()
+            .find(|connection| connection.dapp == dapp && connection.account == account)
+            .ok_or_else(|| {
+                format!("{dapp} is not connected to account {account}; `connect {dapp}` does that")
+            })?
+            .methods;
+        if methods.is_empty() {
+            return Err(
+                format!("{dapp} has said nothing about its commands; is it running?").into(),
+            );
+        }
+        let Some((name, typed)) = typed.split_first() else {
+            for method in methods {
+                println!("{}", method.usage());
+                println!("    {}", method.help);
+            }
+            return Ok(());
+        };
+        let method = methods
+            .into_iter()
+            .find(|method| method.name == *name)
+            .ok_or_else(|| format!("{dapp} has no command {name}; `dapp {dapp}` shows them"))?;
+        let request = api::AskDappRequest {
+            params: method.read(typed, network)?,
+            dapp,
+            account,
+            method: method.name,
+        };
+        let result = self.ask_dapp(&request).await?;
+        match method.result {
+            MethodResult::Rows(fields) => print!("{}", methods::show(&fields, &result)?),
+            MethodResult::Transaction => {
+                let api::Asked { id } = serde_json::from_value(result)?;
+                match self.pending(id).await? {
+                    Some(pending) => self.approve(pending).await?,
+                    None => {
+                        println!("id:      {}", id.to_hex());
+                        println!("It needs no approval; `history` shows how far it is.");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn message(error: CallError) -> Box<dyn Error> {
+    match error {
+        CallError::Refused(failure) => failure.to_string(),
+        error @ CallError::Unanswered(_) => error.to_string(),
+    }
+    .into()
 }
 
 async fn run(args: Args) -> Result<(), Box<dyn Error>> {
@@ -342,6 +452,9 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
                 );
             }
         }
+        Command::Dapp { dapp, typed } => {
+            client.run_dapp(dapp, account, &typed, args.network).await?;
+        }
         Command::Pending => {
             let pending: Vec<api::Pending> = client.call("defi_pending", json!([])).await?;
             for pending in pending {
@@ -349,26 +462,9 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             }
         }
         Command::Approve { id } => {
-            let pending: Vec<api::Pending> = client.call("defi_pending", json!([])).await?;
-            let pending = pending
-                .into_iter()
-                .find(|pending| pending.id == id)
-                .ok_or("no such transaction waits for approval")?;
-            print_pending(&pending);
-            let password = client.password().await?;
-            if password.is_none() {
-                println!("Approve? [y/N]");
-                let mut answer = String::new();
-                std::io::stdin().read_line(&mut answer)?;
-                if answer.trim() != "y" {
-                    return Err("not approved; `cancel` rejects the transaction".into());
-                }
-            }
-            let request = api::ApproveRequest {
-                id,
-                mast_hash: pending.mast_hash,
-            };
-            print_sent(client.call_with(password, "defi_approve", request).await?);
+            let pending = client.pending(id).await?;
+            let pending = pending.ok_or("no such transaction waits for approval")?;
+            client.approve(pending).await?;
         }
     }
     Ok(())

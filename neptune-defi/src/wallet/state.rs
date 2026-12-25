@@ -40,6 +40,7 @@ use zeroize::Zeroizing;
 use super::keys::CoinTypeNode;
 use super::keys::SeedManager;
 use super::keys::StateKey;
+use super::methods::Method;
 use super::scan::FoundUtxo;
 use super::scan::Scanner;
 use crate::chain::BlockId;
@@ -348,9 +349,9 @@ pub struct Connection {
     /// The type scripts that the dapp registered.
     pub type_scripts: Vec<Digest>,
 
-    /// The methods that the dapp registered as only reading.
+    /// The dapp's own methods, as it registered them.
     #[serde(default)]
-    pub read_methods: Vec<String>,
+    pub methods: Vec<Method>,
 
     /// Whether the dapp's transactions need no approval.
     pub always_allowed: bool,
@@ -1391,8 +1392,8 @@ mod tests {
     }
 
     /// A state file that calls a dapp's name `contract`, as they did before
-    /// dapps were called that, and that has the server of a dapp, as they did while
-    /// dapps had servers, loads with the names of its connections and of its
+    /// dapps were called that, that has the server of a dapp, as they did while
+    /// dapps had servers, and that has only the names of the methods that read, loads with the names of its connections and of its
     /// transactions' dapps.
     #[test]
     fn a_state_file_with_the_old_fields_opens() {
@@ -1406,7 +1407,7 @@ mod tests {
             account: 0,
             token_hash: Digest::default(),
             type_scripts: vec![],
-            read_methods: vec![],
+            methods: vec![],
             always_allowed: true,
         };
         accounts.connections.push(connection.clone());
@@ -1419,8 +1420,8 @@ mod tests {
         let json = std::str::from_utf8(json).unwrap();
         assert_eq!(2, json.matches(r#""dapp":"#).count());
         let old = json.replace(r#""dapp":"#, r#""contract":"#).replace(
-            r#""read_methods":[],"always_allowed":"#,
-            r#""server":{"port":9804,"token":"a"},"always_allowed":"#,
+            r#""methods":[],"always_allowed":"#,
+            r#""server":{"port":9804,"token":"a"},"read_methods":["b"],"always_allowed":"#,
         );
         assert!(old.contains("9804"));
         std::fs::write(&path, [header, old.as_bytes()].concat()).unwrap();

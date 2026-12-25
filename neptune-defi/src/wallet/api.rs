@@ -34,6 +34,8 @@ use serde::Serialize;
 use serde_json::Value;
 use tasm_lib::prelude::Digest;
 
+use super::methods::Method;
+
 use super::keys::KEY_FILE_SALT_LEN;
 use crate::chain::BlockId;
 use crate::plugin::bytes_hex;
@@ -427,7 +429,8 @@ pub struct Connected {
 /// `method`. The dapp must be running, as the plugin of its name.
 ///
 /// If the user always allows the dapp, a call may spend without an approval, so it
-/// takes the password, unless the dapp registered `method` as one that only reads.
+/// takes the password, unless the dapp registered `method` as one that
+/// [only reads](Method::only_reads).
 /// Without the password the call fails with the code
 /// [`PASSWORD_NEEDED`](super::daemon::Failure::PASSWORD_NEEDED), and the dapp is
 /// not asked.
@@ -442,6 +445,15 @@ pub struct AskDappRequest {
     pub method: String,
     #[serde(default)]
     pub params: Value,
+}
+
+/// The result of a dapp's method that asks for a transaction, the one that the dapp
+/// asked for. It waits for the user's approval unless the user always allows the
+/// dapp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Asked {
+    pub id: Digest,
 }
 
 /// The parameters of `dapp_describe`, a method that `neptune-defi-wallet` calls on
@@ -470,6 +482,9 @@ pub struct ConnectedDapp {
     pub dapp: String,
     pub account: u32,
     pub type_scripts: Vec<Digest>,
+
+    /// The dapp's own methods, in its words.
+    pub methods: Vec<Method>,
     pub always_allowed: bool,
 }
 
@@ -561,10 +576,9 @@ pub struct RegisterRequest {
     /// The type scripts whose coins are the dapp's.
     pub type_scripts: Vec<Digest>,
 
-    /// The dapp's methods that ask for no transaction. While the dapp is always
-    /// allowed, `defi_askDapp` takes the password for all others.
+    /// The dapp's own methods, for the user's clients to offer.
     #[serde(default)]
-    pub read_methods: Vec<String>,
+    pub methods: Vec<Method>,
 }
 
 /// The result of `dapp_register`.

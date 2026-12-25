@@ -6,16 +6,16 @@ process that connects to `neptune-defi`, receives the node's notifications of
 new blocks, transactions and block proposals, and reaches the node over its
 JSON-RPC.
 
-This crate builds five programs:
+This crate builds four programs:
 
 - `neptune-defi`, which starts `neptune-core` and serves the plugins.
 - `neptune-sofun`, the plugin for SOFuN orders, which keeps the order book in
   step with the chain and has `neptune-core` fill the best order in every
   block it composes. It also turns NPT into vaulted NPT (vNPT) and back.
-- `neptune-sofun-cli`, the command-line client for vNPT.
 - `neptune-defi-wallet`, the wallet plugin, a daemon that serves graphical wallets
   and other clients of the user.
-- `neptune-defi-wallet-cli`, its command-line client.
+- `neptune-defi-wallet-cli`, its command-line client, also for the dapps connected
+  to it, such as `neptune-sofun`.
 
 ## Installing
 
@@ -143,17 +143,18 @@ so both must run. Connect them once, for each account that is to hold vNPT:
 ```
 neptune-defi-wallet-cli connect sofun
 ```
-Then use the client, which reaches `neptune-sofun` through `neptune-defi-wallet`:
+Then have it do what it offers:
 ```
-neptune-sofun-cli deposit <AMOUNT>
-neptune-sofun-cli withdraw <AMOUNT>
-neptune-sofun-cli send <ADDRESS> <AMOUNT>
-neptune-sofun-cli balance
+neptune-defi-wallet-cli dapp sofun vault_deposit <AMOUNT>
+neptune-defi-wallet-cli dapp sofun vault_withdraw <AMOUNT>
+neptune-defi-wallet-cli dapp sofun vault_send <ADDRESS> <AMOUNT>
+neptune-defi-wallet-cli dapp sofun vault_balance
 ```
-The first three ask the wallet for a transaction, which you approve with
-`neptune-defi-wallet-cli approve <ID>`. If you always allow `sofun`, they ask for the
-password instead, if there is one. A withdrawal takes from one vault, so it can
-be of no more than the fullest vault holds; `balance` shows how much that is.
+`neptune-defi-wallet-cli dapp sofun` lists these commands, and `dapp <NAME>` those of
+any other dapp connected. The first three show you the transaction and ask you to
+approve it. If you always allow `sofun`, they ask for the password only, if there is
+one. A withdrawal takes from one vault, so it can be of no more than the fullest
+vault holds; `vault_balance` shows how much that is.
 
 At every start `neptune-sofun` looks for the vaults on the whole chain, and
 withdraws nothing until it has read it. `--scan-from <HEIGHT>` starts at a later

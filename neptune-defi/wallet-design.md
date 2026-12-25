@@ -673,7 +673,7 @@ of the other. It does this for `dapp_describe`, and for `defi_askDapp`, with whi
 the user's client calls a method of the dapp's own, such as `vault_deposit`:
 
 ```
-neptune-sofun-cli     neptune-defi-wallet       neptune-sofun
+  the user's client   neptune-defi-wallet       neptune-sofun
      |-- defi_askDapp ------->|                      |
      |   sofun, account 0,    |-- vault_deposit ---->|
      |   vault_deposit, 5 NPT |<- dapp_transact -----|
@@ -699,6 +699,32 @@ restore the user connects the dapps again, and the keys are the same.
 With `dapp_register` a dapp also names its type scripts. Within an account
 a type script belongs to the one dapp that registered it first, until that one
 is disconnected.
+
+It also describes its own methods, the ones for `defi_askDapp`. A description is
+the method's name, one line of help, its parameters, its result, and whether it
+only reads. A parameter has a name and one of four types: amount, address, integer
+or text. A result is a transaction that the dapp asked for, or a list of rows whose
+fields have these types too. From `defi_connections` a client gets the descriptions,
+so it offers the operations of a dapp it knows nothing about:
+
+```
+neptune-defi-wallet-cli dapp sofun                     lists the commands
+neptune-defi-wallet-cli dapp sofun vault_deposit 5
+```
+
+If the result is a transaction that waits for approval, the client goes on as
+`approve` does: it shows what `neptune-defi-wallet` computed of it, and asks for the
+password.
+
+A description is the dapp's claim. `neptune-defi-wallet` refuses to register one that
+a client could not offer: a name with anything but letters, digits and underscores,
+a name that is there twice, more than 100 methods or 20 parameters, or a method that
+returns a transaction and claims to only read. It removes control characters from
+the help and cuts it to 200 characters. `src/wallet/methods.rs` documents the types.
+
+A dapp registers when it starts. When the user connects a dapp that already runs,
+`neptune-defi-wallet` calls the dapp's method `dapp_connected`, and the dapp then
+registers.
 
 ### 4.3 A dapp's transaction
 
@@ -790,9 +816,9 @@ it outlives a restart, and is off after a restore.
 
 While a dapp is always allowed, `defi_askDapp` (§4.2) takes the password too.
 Otherwise whoever has the cookie could have the dapp spend. The exceptions are the
-methods that the dapp named in `dapp_register` as only reading, such as
+methods that the dapp described in `dapp_register` as only reading, such as
 `vault_balance`: `neptune-defi-wallet` cannot tell by itself which methods those
-are. A dapp that names none is safe, but its user types the password more often.
+are. A dapp that describes none so is safe, but its user types the password more often.
 
 ### 4.5 Secrets
 
@@ -898,8 +924,8 @@ outputs a new vault with the rest, announced like every vault, and a
 withdrawal of more than any one vault holds takes several transactions.
 
 The user asks for deposits, withdrawals and vNPT sends with
-`neptune-sofun-cli`, which calls the methods `vault_*` of `neptune-sofun` through
-`neptune-defi-wallet`, with `defi_askDapp` (§4.2). `neptune-sofun` also
+`neptune-defi-wallet-cli dapp sofun`, which calls the methods `vault_*` of
+`neptune-sofun` with `defi_askDapp` (§4.2). `neptune-sofun` also
 describes vNPT and vaults to the wallet. The user approves the transactions in
 the wallet.
 
@@ -1231,7 +1257,7 @@ marked P are called through `defi_withPassword` if there is a password:
 | `defi_disconnect` | a dapp's name and an account | |
 | `defi_alwaysAllow` | a dapp's name, an account, and whether to allow (P, if so) | |
 | `defi_askDapp` | a dapp's name, an account, a method of the dapp's and its parameters (P, if the dapp is always allowed and the method does not only read) | the result of the method |
-| `defi_connections` | | the connections, each with its type scripts and whether it is always allowed |
+| `defi_connections` | | the connections, each with its type scripts, its methods and whether it is always allowed |
 | `defi_pending` | | the transactions that wait for approval, each as §4.4 describes, with its MAST hash |
 | `defi_approve` | an id and a MAST hash (P) | as `defi_send` |
 | `defi_passwordNonce` | | a nonce, the salt and the rounds |
@@ -1241,7 +1267,7 @@ A dapp calls these in its session (§4.2), for its connection's account:
 
 | Method | Takes | Returns |
 |---|---|---|
-| `dapp_register` | its name, its type scripts, and those of its methods that only read | the account and the network |
+| `dapp_register` | its name, its type scripts, and the descriptions of its own methods | the account and the network |
 | `dapp_receivingAddress` | | the account's receiving address, as `defi_receivingAddress` gives it |
 | `dapp_utxos` | | the account's UTXOs that the dapp can spend now, each with an id and its coins |
 | `dapp_transact` | the ids of inputs; inputs that are not the account's, with what unlocks them; outputs; announcements; optionally a fee and a note | an id, the kernel, and the salted inputs and outputs |
@@ -1253,8 +1279,10 @@ A dapp calls these in its session (§4.2), for its connection's account:
 | `dapp_hashLockSecret` | a hash function's code and an index | the hash-lock secret |
 
 An output goes to an address, goes back to the account, or is a UTXO that the
-dapp gives in full. `neptune-defi-wallet` calls one method on a dapp by itself, `dapp_describe`, which
-takes a list of coins, grouped by type script, and returns a text for each group.
+dapp gives in full. `neptune-defi-wallet` calls two methods on a dapp by itself.
+`dapp_describe` takes a list of coins, grouped by type script, and returns a text for
+each group. `dapp_connected` tells the dapp that the user connected it, so that it
+registers.
 
 The user rejects a dapp's transaction with `defi_cancel`. The command-line
 client shows a waiting transaction in full and asks for the password to approve

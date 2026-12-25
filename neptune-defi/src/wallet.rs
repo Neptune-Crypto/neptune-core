@@ -7,6 +7,7 @@ pub mod build;
 pub mod client;
 pub mod daemon;
 pub mod keys;
+pub mod methods;
 pub mod prove;
 pub mod scan;
 pub mod session;
