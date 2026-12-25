@@ -1632,6 +1632,11 @@ consensus forbids a coinbase transaction to have inputs:
 RemovalRecordsIntegrity asserts `coinbase.is_none() || input_utxos.is_empty()`
 (`removal_records_integrity.rs`). A hard fork lifts that rule, and SOFuN needs
 it: before the fork activates, no fill is valid. Nothing else changes.
+The other seven programs of a fill's proof collection give valid real proofs
+today: those of `CollectLockScripts`, `KernelToOutputs` and `CollectTypeScripts`,
+the order's lock script, and the type scripts of NPT, time locks and vNPT. They
+take 8 seconds together, of which the lock script takes 3.5 (the ignored test
+`fill_proving_cost`). The single proof over the collection comes on top.
 
 - Lock scripts are arbitrary Triton programs; a two-path script needs no new
   permission.
@@ -2007,7 +2012,9 @@ any vault.
 - [ ] Withdrawing the order's vNPT as NPT in the transaction that cancels it (§4.4)
 - [ ] Naming the generation of an order, for one placed shortly before the next
       halving
-- [ ] A fill and a claim with real proofs, which RegTest does not make
+- [x] A cancellation and a claim with real proofs, which RegTest does not make,
+      and a fill's without `RemovalRecordsIntegrity` (§5)
+- [ ] A whole fill with a real single proof, once the fork is in a rule set
 
 ### Phase 4 — release
 - [ ] User guide under `docs/src/user-guides/`

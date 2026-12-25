@@ -203,7 +203,25 @@ pub fn fill_witness(
 #[cfg(test)]
 mod tests {
     use neptune_consensus::block::Block;
+    use neptune_consensus::chaintx::forge::forge;
+    use neptune_consensus::consensus_rule_set::ConsensusRuleSet;
+    use neptune_consensus::proof_abstractions::proof_builder::ProofBuilder;
+    use neptune_consensus::proof_abstractions::tasm::program::TritonProgram;
+    use neptune_consensus::proof_abstractions::triton_vm_job_queue::vm_job_queue;
+    use neptune_consensus::proof_abstractions::verifier::verify;
+    use neptune_consensus::proof_abstractions::SecretWitness;
+    use neptune_consensus::transaction::validity::collect_lock_scripts::CollectLockScripts;
+    use neptune_consensus::transaction::validity::collect_lock_scripts::CollectLockScriptsWitness;
+    use neptune_consensus::transaction::validity::collect_type_scripts::CollectTypeScripts;
+    use neptune_consensus::transaction::validity::collect_type_scripts::CollectTypeScriptsWitness;
+    use neptune_consensus::transaction::validity::kernel_to_outputs::KernelToOutputs;
+    use neptune_consensus::transaction::validity::kernel_to_outputs::KernelToOutputsWitness;
+    use neptune_consensus::transaction::validity::proof_collection::ProofCollection;
+    use neptune_consensus::transaction::validity::single_proof::fix_link_tx;
+    use neptune_consensus::transaction::validity::single_proof::SingleProof;
+    use neptune_mutator_set::commit;
     use neptune_primitives::block_height::BLOCKS_PER_GENERATION;
+    use neptune_primitives::mast_hash::MastHash;
     use neptune_wallet::address::generation_address::GenerationReceivingAddress;
     use neptune_wallet::address::generation_address::GenerationSpendingKey;
     use neptune_wallet::address::SpendingKey;
@@ -214,9 +232,13 @@ mod tests {
     use crate::chain::BlockId;
     use crate::standing_swap_order::order_book::OrderId;
     use crate::standing_swap_order::sofun::SofunParams;
+    use crate::standing_swap_order::sso_lock_script::Sha3HashLock;
     use crate::standing_swap_order::StandingSwapOrder;
+    use crate::wallet::prove::link_primitive_witness;
+    use crate::wallet::prove::proof_job_options;
     use crate::wallet::scan::tests::account;
     use crate::wallet::scan::Scanner;
+    use crate::wallet::signing::SigningKey;
 
     const NOW: Timestamp = Timestamp::millis(1_800_000_000_000);
 
@@ -442,6 +464,212 @@ mod tests {
             let (order, terms) = order_and_terms(offered);
             let witness = fill_witness(&order, &terms).unwrap();
             assert!(witness.validate().await.is_ok(), "{offered}");
+        }
+    }
+
+    /// Every program of a fill but one gives a real proof that is valid. The one
+    /// left out is `RemovalRecordsIntegrity`, which halts for a coinbase
+    /// transaction if and only if it has no inputs, until a hard fork lifts that
+    /// rule. RegTest makes mock proofs, so no other test proves a fill. This
+    /// prints how long each proof takes.
+    ///
+    /// Build `neptune-prover` in release mode first, and run this in release
+    /// mode, with `--ignored --nocapture`.
+    //
+    // ponytail: once the fork is in a rule set, `produce_single_proof` under that
+    // rule set replaces this list.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a measurement that takes minutes"]
+    async fn fill_proving_cost() {
+        let rules = ConsensusRuleSet::HardforkDelta;
+        let (order, terms) = order_and_terms(NativeCurrencyAmount::coins(10));
+        let witness = fill_witness(&order, &terms).unwrap();
+        witness.validate().await.unwrap();
+
+        // Only the claims are taken from this.
+        let claims = ProofCollection::produce_mock(&witness, true);
+        let lock_scripts = CollectLockScriptsWitness::from(&witness);
+        let to_outputs = KernelToOutputsWitness::from(&witness);
+        let type_scripts = CollectTypeScriptsWitness::from(&witness);
+        let mut proofs = vec![
+            (
+                CollectLockScripts.program(),
+                claims.collect_lock_scripts_claim(rules),
+                lock_scripts.nondeterminism(),
+            ),
+            (
+                KernelToOutputs.program(),
+                claims.kernel_to_outputs_claim(rules),
+                to_outputs.nondeterminism(),
+            ),
+            (
+                CollectTypeScripts.program(),
+                claims.collect_type_scripts_claim(rules),
+                type_scripts.nondeterminism(),
+            ),
+        ];
+        let lock_scripts = witness.lock_scripts_and_witnesses.iter();
+        for (script, claim) in lock_scripts.zip(claims.lock_script_claims(rules)) {
+            proofs.push((script.program.clone(), claim, script.nondeterminism()));
+        }
+        let type_scripts = witness.type_scripts_and_witnesses.iter();
+        for (script, claim) in type_scripts.zip(claims.type_script_claims(rules)) {
+            proofs.push((script.program.clone(), claim, script.nondeterminism()));
+        }
+        // Three programs, the bid's lock script, and the type scripts of NPT, of
+        // the time lock and of vNPT.
+        assert_eq!(7, proofs.len());
+
+        for (number, (program, claim, nondeterminism)) in proofs.into_iter().enumerate() {
+            let start = std::time::Instant::now();
+            let proof = ProofBuilder::new()
+                .program(program)
+                .claim(claim.clone())
+                .nondeterminism(|| nondeterminism)
+                .job_queue(vm_job_queue())
+                .proof_job_options(proof_job_options(Network::Main))
+                .build()
+                .await
+                .unwrap();
+            println!("fill: proof {number} took {:?}", start.elapsed());
+            assert!(verify(claim, proof, Network::Main).await);
+        }
+    }
+
+    /// A real proof of a transaction that cancels a bid, or claims its reward if
+    /// the environment variable `CLAIM` is set, is valid. This prints how long it
+    /// takes, through the chain pipeline that `neptune-defi-wallet` uses. A
+    /// cancellation spends an NPT input too, under the ML-DSA-44 lock script,
+    /// since the bid holds no NPT for the fee.
+    ///
+    /// Run it as [`fill_proving_cost`].
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a measurement that takes minutes"]
+    async fn cancelling_or_claiming_cost() {
+        let rules = ConsensusRuleSet::HardforkDelta;
+        let is_claim = std::env::var_os("CLAIM").is_some();
+        let case = if is_claim { "claim" } else { "cancel" };
+        let options = || proof_job_options(Network::Main);
+        let witness = cancelling_or_claiming(case);
+        witness.validate().await.unwrap();
+
+        let start = std::time::Instant::now();
+        let link_tx = forge(
+            &link_primitive_witness(witness),
+            SingleProof::new(rules).hash(),
+            rules,
+            vm_job_queue(),
+            options(),
+        )
+        .await
+        .unwrap();
+        println!("{case}: forged after {:?}", start.elapsed());
+        let transaction = fix_link_tx(link_tx, rules, vm_job_queue(), options())
+            .await
+            .unwrap();
+        println!("{case}: proven after {:?}", start.elapsed());
+        assert!(transaction.is_valid(Network::Main, rules).await);
+    }
+
+    /// The primitive witness of a transaction that cancels a bid, or claims its
+    /// reward, as `case` says.
+    fn cancelling_or_claiming(case: &str) -> PrimitiveWitness {
+        let secret: [u8; 32] = rand::random();
+        let hash_lock = Sha3HashLock::from_secret(&secret);
+        let preimage: Digest = rand::random();
+        let order = StandingSwapOrder::<Sofun>::new(
+            NativeCurrencyAmount::coins(10),
+            SofunParams {
+                d_zero: NOW,
+                epoch: 0,
+            },
+            rand::random(),
+            hash_lock.post_image,
+            hash_lock.lock_script().hash(),
+            preimage.hash(),
+        )
+        .unwrap();
+        let key = SigningKey::from_seed(&rand::random());
+        let lock = key.public_key().lock_script();
+        let sign = |message| lock.unlock(&key.public_key(), &key.sign(message)).unwrap();
+        let to_account = |coins| Utxo::new(lock.lock_script().hash(), coins);
+
+        let fee = NativeCurrencyAmount::coins(1);
+        let (inputs, received) = match case {
+            "cancel" => {
+                let bid = order.order_utxo();
+                let npt = to_account(fee.to_native_coins());
+                let token = Vault::vnpt().token(order.offered_amount());
+                let cancel = order.lock_script().cancel(&secret);
+                let inputs = vec![
+                    (
+                        bid.utxo,
+                        order.offered_sender_randomness(),
+                        order.offered_receiver_preimage(),
+                        cancel,
+                    ),
+                    (npt, rand::random(), rand::random(), sign(Digest::default())),
+                ];
+                (inputs, to_account(vec![token]))
+            }
+            "claim" => {
+                let reward = order.reward(0).unwrap();
+                let rest = order.demanded_amount().checked_sub(&fee).unwrap();
+                let unlock = hash_lock.unlock(&secret);
+                let inputs = vec![(reward.utxo, reward.sender_randomness, preimage, unlock)];
+                (inputs, to_account(rest.to_native_coins()))
+            }
+            _ => unreachable!("{case}"),
+        };
+
+        let mut mutator_set = MutatorSetAccumulator::default();
+        let mut proofs: Vec<(Digest, MsMembershipProof)> = vec![];
+        for (utxo, sender_randomness, receiver_preimage, _) in &inputs {
+            let item = Tip5::hash(utxo);
+            let added = commit(item, *sender_randomness, receiver_preimage.hash());
+            for (earlier, proof) in &mut proofs {
+                proof
+                    .update_from_addition(*earlier, &mutator_set, &added)
+                    .unwrap();
+            }
+            let proof = mutator_set.prove(item, *sender_randomness, *receiver_preimage);
+            proofs.push((item, proof));
+            mutator_set.add(&added);
+        }
+        let unlocked = inputs.into_iter().zip(proofs);
+        let unlocked = unlocked
+            .map(|((utxo, _, _, unlock), (_, proof))| UnlockedUtxo::unlock(utxo, unlock, proof));
+        let details = TransactionDetails::new(
+            unlocked.collect::<Vec<_>>(),
+            vec![TxOutput::no_notification_as_change(
+                received,
+                rand::random(),
+                rand::random(),
+            )],
+            fee,
+            None,
+            NOW + Timestamp::days(1),
+            mutator_set,
+            Network::Main,
+        );
+        let vnpt = Vault::vnpt();
+        let mut witness = details
+            .primitive_witness_with(|type_script, kernel, inputs, outputs| {
+                (type_script == vnpt.hash())
+                    .then(|| vnpt.type_script_and_witness(kernel, inputs, outputs))
+            })
+            .unwrap();
+        if case == "cancel" {
+            witness.lock_scripts_and_witnesses[1] = sign(witness.kernel.mast_hash());
+        }
+        witness
+    }
+
+    /// A bid can be cancelled and its reward claimed with the same secret.
+    #[tokio::test]
+    async fn cancelling_and_claiming_are_valid() {
+        for case in ["cancel", "claim"] {
+            cancelling_or_claiming(case).validate().await.unwrap();
         }
     }
 }

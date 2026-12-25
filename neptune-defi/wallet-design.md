@@ -1105,6 +1105,20 @@ Measured on 2026-12-18 in the same way, by the ignored test
 
 The NPT and vNPT inputs are under the ML-DSA-44 lock script.
 
+Measured on 2026-12-25 in the same way, by the ignored test
+`cancelling_or_claiming_cost` in `standing_swap_order/sofun/fill.rs`:
+
+| | Cancelling a bid | Claiming a reward |
+|---|---|---|
+| Inputs | the bid, NPT | the reward |
+| Outputs | vNPT | NPT |
+| Forge in all | 258 s | 93 s |
+| `Fix` | 36 s | 36 s |
+| In all | 4 minutes 53 s | 2 minutes 8 s |
+| Peak memory | 24.7 GiB | 12.6 GiB |
+
+The NPT input is under the ML-DSA-44 lock script, and pays the fee.
+
 Once the node has the transaction, it is the node's. It admits it at
 `UpgradePriority::Critical`, as it does every transaction submitted over RPC,
 relays it, and updates its single proof to every new tip, which our own node
