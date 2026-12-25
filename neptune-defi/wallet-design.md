@@ -362,15 +362,13 @@ that two payers of one address are linked on chain.
 
 ### 2.4 The coin type
 
-Neptune has no entry yet in the SLIP-44 registry
-(`satoshilabs/slips/slip-0044.md`). Coin type 1031 is requested in the
-registry's [PR #2064](https://github.com/satoshilabs/slips/pull/2064), which is
-open, and appears unassigned. The registry adds a coin type once a wallet
-implements BIP-44 for the coin. This wallet uses BIP-44's first two
+`C` is 1031. The SLIP-44 registry (`satoshilabs/slips/slip-0044.md`) assigns it
+to Neptune, with the symbol NPT, since
+[PR #2064](https://github.com/satoshilabs/slips/pull/2064) was merged on
+2026-11-19. It is defined in one place and never changes, since every key and
+secret of a 24-word phrase depends on it. This wallet uses BIP-44's first two
 components, hardens every component, and selects the kind of secret with the
-component after the account (§2.2); the registration says so. So `C` is 1031,
-defined in one place, and is frozen at the coin type the registry assigns,
-before any release.
+component after the account (§2.2).
 
 ### 2.5 Phrase lengths
 
@@ -1539,7 +1537,8 @@ Each phase ends with its tests passing and is committed separately.
     secrets of distinct dapps, accounts, hash functions and indices are
     distinct, and equal fixed vectors; a dapp gets those of its own connection
     only.
-15. **Coin type.** Freeze `C` at the coin type the SLIP-44 registry assigns.
+15. **Coin type.** Freeze `C` at the coin type the SLIP-44 registry assigns,
+    1031 (§2.4). Test: a phrase's secrets equal fixed vectors.
 
 ## 9. Open questions
 

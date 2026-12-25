@@ -67,9 +67,9 @@ use zeroize::Zeroizing;
 
 /// Neptune's coin type, the second component of the BIP-44 path.
 ///
-/// Neptune has no entry yet in the SLIP-44 registry. Coin type 1031 is the one
-/// requested in the registry's PR #2064, which is open. It is frozen at the
-/// coin type the registry assigns before any release.
+/// The SLIP-44 registry assigns it to Neptune, with the symbol NPT. It must
+/// never change: every key and secret of a 24-word phrase depends on it, so
+/// with another one a restored phrase would not find its coins.
 pub const COIN_TYPE: u32 = 1031;
 
 /// The bit that marks a BIP-32 index as hardened.
