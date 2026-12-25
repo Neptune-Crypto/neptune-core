@@ -822,6 +822,13 @@ key, so a dapp that leaks an order's key does not leak the power to cancel the
 order. `sofun-design.md` still derives it from the order key, and changes with
 step 14.
 
+A session proves who wrote each message but does not encrypt it (§4.2), and
+`neptune-defi` passes a dapp's messages on. So `neptune-defi` can read the secrets
+that a dapp asks for, and whoever reads a hash-lock secret can open what is locked
+under it: for SOFuN, take an order's vNPT or its reward. This is accepted, since
+`neptune-defi` listens for plugins on a loopback address only, so that all these
+programs run on one machine (§4.6).
+
 The dapp keeps count of its indices. After a restore it derives its secrets in
 order and looks for them on the chain, up to a lookahead past the last one found.
 
@@ -831,6 +838,10 @@ A dapp that keeps to the interface can neither spend without the user's
 approval, unless the user always allows it, nor see another account. It learns its own coins, its account's receiving
 address, and the inputs and outputs of its own transactions, which include the
 amounts of the NPT inputs that the wallet adds.
+
+Messages between plugins are not encrypted. The operating system keeps other
+users from capturing them, and a program that runs as the same user can read the
+dapps' tokens anyway, so encrypting them would protect from neither.
 
 These limits bind a program only if it cannot get around the interface, and one
 that runs as the same user of the operating system can, in two ways.

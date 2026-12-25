@@ -31,6 +31,7 @@ use neptune_defi::plugin::server;
 use neptune_defi::plugin::Event;
 use neptune_defi::plugin::Kind;
 use neptune_defi::plugin::Notification;
+use neptune_defi::standing_swap_order::sso_lock_script::sha3_256;
 use neptune_defi::vault::service;
 use neptune_defi::vault::service::VaultService;
 use neptune_defi::vault::vault_lock_script;
@@ -50,6 +51,7 @@ use neptune_defi::wallet::daemon::Wallet;
 use neptune_defi::wallet::daemon::APPROVAL_LIMIT;
 use neptune_defi::wallet::keys::write_key_file;
 use neptune_defi::wallet::keys::CoinTypeNode;
+use neptune_defi::wallet::keys::LockHash;
 use neptune_defi::wallet::keys::Phrase;
 use neptune_defi::wallet::keys::SeedManager;
 use neptune_defi::wallet::keys::StoredNode;
@@ -1474,6 +1476,42 @@ fn paying(address: &str, amount: u32) -> api::TransactRequest {
     }
 }
 
+/// The key of `dapp` at index 7, and the image of its hash-lock secret there,
+/// after checking that the secret has that image.
+async fn dapp_secrets(dapp: &Dapp) -> (Digest, [u8; 32]) {
+    let api::DappKey { key } = dapp.ok("dapp_key", json!([7])).await;
+    let api::HashLockImage { image } = dapp.ok("dapp_hashLock", json!([0, 7])).await;
+    let api::HashLockSecret { secret } = dapp.ok("dapp_hashLockSecret", json!([0, 7])).await;
+    assert_eq!(sha3_256(&secret), image);
+    (key, image)
+}
+
+/// The dapps of an 18-word phrase have secrets too, those that the seed manager
+/// derives for the dapp's name. An unknown hash function and an index that no
+/// hardened path component encodes are refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dapp_gets_its_secrets_from_an_18_word_phrase() {
+    let setup = Setup::new().await;
+    let driver = Driver::new(Accounts::single(setup.scanner()), 10);
+    let wallet = InProcess::new(&setup, driver, setup.data_dir.join("state")).await;
+    wallet.join().await;
+    let dapp = wallet.connect(DAPP, 0).await;
+
+    let scanner = setup.scanner();
+    let seed_manager = scanner.seed_manager();
+    let secret = seed_manager.hash_lock_secret(LockHash::Sha3_256, DAPP, 7);
+    let expected = (seed_manager.dapp_key(DAPP, 7), sha3_256(&secret.unwrap()));
+    assert_eq!(expected, dapp_secrets(&dapp).await);
+
+    for method in ["dapp_hashLock", "dapp_hashLockSecret"] {
+        let _: Value = dapp.ok(method, json!([0, (1u32 << 31) - 1])).await;
+        for params in [json!([0, 1u32 << 31]), json!([1, 7])] {
+            let error = dapp.refused(method, params).await;
+            assert_eq!(-32000, error.code(), "{method}: {error:?}");
+        }
+    }
+}
+
 /// A dapp reaches only the account it is connected to, and only through its
 /// own methods, and nothing of its is proven unless the user approves exactly
 /// that transaction, with the password, or always allows that connection. What
@@ -1559,7 +1597,14 @@ async fn a_dapp_spends_only_what_the_user_allows() {
         let error = in_first.refused(method, json!([])).await;
         assert_eq!(-32601, error.code(), "{method}: {error:?}");
     }
-    for method in ["dapp_utxos", "dapp_transact", "dapp_receivingAddress"] {
+    for method in [
+        "dapp_utxos",
+        "dapp_transact",
+        "dapp_receivingAddress",
+        "dapp_key",
+        "dapp_hashLock",
+        "dapp_hashLockSecret",
+    ] {
         let error = wallet.refused(method, json!([])).await;
         assert_eq!(-32601, error.code(), "{method}: {error:?}");
     }
@@ -1591,6 +1636,19 @@ async fn a_dapp_spends_only_what_the_user_allows() {
     let address: api::Receive = in_second.ok("dapp_receivingAddress", json!([])).await;
     let expected: api::Receive = wallet.ok("defi_receivingAddress", json!([1])).await;
     assert_eq!(expected, address);
+
+    // Every connection has secrets of its own.
+    let mut keys = vec![];
+    let mut images = vec![];
+    for dapp in [&in_first, &in_second, &another] {
+        let (key, image) = dapp_secrets(dapp).await;
+        keys.push(key);
+        images.push(image);
+    }
+    for i in 0..3 {
+        assert!(!keys[i + 1..].contains(&keys[i]));
+        assert!(!images[i + 1..].contains(&images[i]));
+    }
 
     // Account 0 holds 10, but account 1 does not.
     let too_much = json!(paying(&elsewhere(), 6));
@@ -1804,6 +1862,7 @@ async fn a_dapp_spends_only_what_the_user_allows() {
         .await
         .unwrap();
     let _: api::Receive = reopened.ok("dapp_receivingAddress", json!([])).await;
+    assert_eq!((keys[1], images[1]), dapp_secrets(&reopened).await);
     reopened.refused("dapp_transaction", json!([id])).await;
 }
 

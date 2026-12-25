@@ -193,6 +193,11 @@ impl Scanner {
         scanner
     }
 
+    /// The source of the account's keys, except its signing keys.
+    pub fn seed_manager(&self) -> &SeedManager {
+        &self.seed_manager
+    }
+
     /// Per key type, one more than the highest index at which a UTXO was
     /// found, for the key types at which one was.
     pub fn used(&self) -> &HashMap<KeyType, u64> {

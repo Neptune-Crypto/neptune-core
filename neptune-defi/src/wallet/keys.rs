@@ -25,6 +25,7 @@ use std::path::Path;
 use super::signing::MlDsaKey;
 use super::signing::PublicKey;
 use super::signing::SigningKey;
+use crate::standing_swap_order::sso_lock_script::sha3_256;
 use aes_gcm::aead::Aead;
 use aes_gcm::aead::Payload;
 use aes_gcm::Aes256Gcm;
@@ -104,6 +105,14 @@ const KEY_FILE_VIEWING_NODE: u8 = 1;
 /// The flag under which [`SeedManager::account_name`] hashes the entropy. No
 /// key type has it.
 const ACCOUNT_NAME_FLAG: BFieldElement = BFieldElement::new(u32::MAX as u64);
+
+/// The flag under which [`SeedManager::dapp_key`] hashes the entropy, one for all
+/// dapps. No key type has it.
+const DAPP_KEY_FLAG: BFieldElement = BFieldElement::new(u32::MAX as u64 - 1);
+
+/// The flag under which [`SeedManager::hash_lock_secret`] hashes the entropy of
+/// an 18-word phrase. No key type has it.
+const HASH_LOCK_FLAG: BFieldElement = BFieldElement::new(u32::MAX as u64 - 2);
 
 /// The length of a BIP-32 node, its key followed by its chain code.
 const NODE_LEN: usize = 64;
@@ -290,6 +299,19 @@ impl LockHash {
     fn code(self) -> u32 {
         match self {
             Self::Sha3_256 => 0,
+        }
+    }
+
+    /// The hash function whose code is `code`, if `neptune-defi-wallet`
+    /// computes it.
+    pub fn from_code(code: u32) -> Option<Self> {
+        (code == Self::Sha3_256.code()).then_some(Self::Sha3_256)
+    }
+
+    /// The image of `secret` under the hash function.
+    pub fn image(self, secret: &[u8; 32]) -> [u8; 32] {
+        match self {
+            Self::Sha3_256 => sha3_256(secret),
         }
     }
 }
@@ -539,6 +561,60 @@ impl SeedManager {
     /// `neptune-core` knows.
     pub fn key_seed(&self, flag: BFieldElement, index: u64) -> Digest {
         key_seed(&self.encoding(), flag, index)
+    }
+
+    /// The key at `index` of the dapp named `dapp`, from which the dapp derives
+    /// what is its own. It authorizes no spending of the account's UTXOs.
+    ///
+    /// It is `H(e ‖ flag ‖ P ‖ index)`, with `H` and `e` as in
+    /// [`Self::key_seed`] and `P` the components that encode the name, whose
+    /// length comes first. So distinct names or indices give distinct inputs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `dapp` is not shorter than 2^31 bytes.
+    pub fn dapp_key(&self, dapp: &str, index: u32) -> Digest {
+        let components = [&purpose_components(dapp)[..], &[index]].concat();
+        self.hash_components(DAPP_KEY_FLAG, &components)
+    }
+
+    /// The hash-lock secret at `index` for `purpose` under `hash`, for an
+    /// 18-word phrase: the first four elements of `H(e ‖ flag ‖ h ‖ P ‖ index)`,
+    /// each as eight little-endian bytes, where `h` is the hash function's code
+    /// and `P` the components that encode `purpose`.
+    ///
+    /// None for an account of a 24-word phrase, whose hash-lock secrets the
+    /// viewing entropy cannot give. [`CoinTypeNode::hash_lock_secret`] does.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `purpose` is not shorter than 2^31 bytes.
+    pub fn hash_lock_secret(
+        &self,
+        hash: LockHash,
+        purpose: &str,
+        index: u32,
+    ) -> Option<Zeroizing<[u8; 32]>> {
+        if matches!(self.entropy, Entropy::Viewing(_)) {
+            return None;
+        }
+        let components = [&[hash.code()], &purpose_components(purpose)[..], &[index]].concat();
+        let elements = self.hash_components(HASH_LOCK_FLAG, &components).values();
+
+        let mut secret = Zeroizing::new([0; 32]);
+        for (bytes, element) in secret.as_chunks_mut::<8>().0.iter_mut().zip(elements) {
+            *bytes = element.value().to_le_bytes();
+        }
+        Some(secret)
+    }
+
+    /// `H(e ‖ flag ‖ components)`.
+    fn hash_components(&self, flag: BFieldElement, components: &[u32]) -> Digest {
+        let components = components.iter().map(|&component| component.into());
+        let mut input = self.encoding();
+        input.push(flag);
+        input.extend(components.map(|component: u64| BFieldElement::new(component)));
+        Tip5::hash_varlen(&input)
     }
 
     /// A name for the account in file names, the same at every start. It is a
@@ -1075,6 +1151,82 @@ mod tests {
         for (i, secret) in secrets.iter().enumerate() {
             assert!(!secrets[i + 1..].contains(secret));
         }
+    }
+
+    /// A dapp's keys and hash-lock secrets differ from those of every other
+    /// dapp, account and index, and from each other, for either phrase length.
+    #[test]
+    fn dapps_accounts_and_indices_give_distinct_dapp_secrets() {
+        let node = coin_type_node("");
+        let mut keys = vec![];
+        let mut secrets = vec![];
+        for dapp in ["a", "a\0", "sofun", "sofun2"] {
+            for index in [0, 1, (1 << 31) - 1] {
+                for limbs in [[1, 2, 3], [1, 2, 4]] {
+                    let seed_manager = SeedManager::legacy(secret_key_material(limbs));
+                    keys.push(seed_manager.dapp_key(dapp, index));
+                    let secret = seed_manager.hash_lock_secret(LockHash::Sha3_256, dapp, index);
+                    secrets.push(secret.unwrap());
+                }
+                for number in [0, 1] {
+                    let seed_manager = account("", number);
+                    keys.push(seed_manager.dapp_key(dapp, index));
+                    let secret = seed_manager.hash_lock_secret(LockHash::Sha3_256, dapp, index);
+                    assert_eq!(None, secret, "the viewing entropy gives no secret");
+                    let secret = node.hash_lock_secret(number, LockHash::Sha3_256, dapp, index);
+                    secrets.push(secret.unwrap());
+                }
+            }
+        }
+        let as_bytes = |key: &Digest| {
+            let mut bytes = [0; 32];
+            for (bytes, element) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(key.values()) {
+                *bytes = element.value().to_le_bytes();
+            }
+            Zeroizing::new(bytes)
+        };
+        secrets.extend(keys.iter().map(as_bytes));
+        for (i, secret) in secrets.iter().enumerate() {
+            assert!(!secrets[i + 1..].contains(secret));
+        }
+    }
+
+    /// The secrets of a dapp are frozen: coins are locked under them. The
+    /// hash-lock secret of the 24-word phrase and both images were computed with
+    /// Python's `hmac` and `hashlib`.
+    #[test]
+    fn dapp_secrets_equal_fixed_vectors() {
+        let hash = LockHash::Sha3_256;
+        let legacy = SeedManager::legacy(secret_key_material([1, 2, 3]));
+        assert_eq!(
+            "8e3939d3d6579239a2ae016ea36daaf3182d27cec334a75457796d19442bca48b51b11ffc278dca5",
+            legacy.dapp_key("sofun", 7).to_hex()
+        );
+        assert_eq!(
+            "c9aad07104a311784755879452854689b0604470c9ea13c773351fb3a0bc97952890e1332c50a1b4",
+            account("", 1).dapp_key("sofun", 7).to_hex()
+        );
+
+        let secret = legacy.hash_lock_secret(hash, "sofun", 7).unwrap();
+        assert_eq!(
+            hex("776cf0fbaa518478d3fc6364385540c21f94b5157bec4bb428fce84715f9cd28"),
+            *secret
+        );
+        assert_eq!(
+            hex("eb229565634d4e3666415f284d33a924668587d8cd25c7b165814f5697a9b6d4"),
+            hash.image(&secret)
+        );
+
+        let secret = coin_type_node("").hash_lock_secret(1, hash, "sofun", 7);
+        let secret = secret.unwrap();
+        assert_eq!(
+            hex("bde4ce0382d8ac8bd7d379e2934510d7dc789950b0dc75b776ea4ccca0fc1059"),
+            *secret
+        );
+        assert_eq!(
+            hex("763e1759a864ac1b4379de318f6600fef8923885ff12bbd7eb457906bf6d6bcb"),
+            hash.image(&secret)
+        );
     }
 
     /// A key type of the defi wallet's own gives key seeds distinct from

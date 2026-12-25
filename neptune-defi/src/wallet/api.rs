@@ -17,6 +17,7 @@
 //! [session](super::session::DappSession). The user's client reaches a dapp's own
 //! methods with `defi_askDapp`.
 
+use std::fmt;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -673,4 +674,71 @@ pub struct ProveRequest {
     /// The encoding of the `TypeScriptAndWitness` of every type script among
     /// the transaction's coins that `neptune-core` does not know.
     pub witnesses: Vec<RpcBFieldElements>,
+}
+
+/// The parameters of `dapp_key`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DappKeyRequest {
+    pub index: u32,
+}
+
+/// The result of `dapp_key`: a key of the dapp's own, from which it derives what it
+/// needs. It is the same after the phrase is restored, and it authorizes no spending
+/// of the account's UTXOs.
+///
+/// Like every message of a session, it is authenticated but not encrypted, so
+/// `neptune-defi`, which passes it on, can read it.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DappKey {
+    pub key: Digest,
+}
+
+impl fmt::Debug for DappKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DappKey(..)")
+    }
+}
+
+/// The parameters of `dapp_hashLock` and of `dapp_hashLockSecret`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HashLockRequest {
+    /// The code of the hash function, 0 for SHA3-256.
+    pub hash: u32,
+
+    /// Which of the dapp's secrets, below 2^31.
+    pub index: u32,
+}
+
+/// The result of `dapp_hashLock`: the image of a hash-lock secret of the dapp's, to
+/// make a lock with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HashLockImage {
+    /// 32 bytes, in hex.
+    #[serde(with = "bytes_hex")]
+    pub image: [u8; 32],
+}
+
+/// The result of `dapp_hashLockSecret`: the secret itself, which opens whatever the
+/// dapp locked under its image. A dapp asks for it only to open the lock.
+///
+/// Like every message of a session, it is authenticated but not encrypted, so
+/// `neptune-defi`, which passes it on, can read it, and whoever reads it can open
+/// the lock. All these programs run on one machine, and `neptune-defi` lets no
+/// other machine connect.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HashLockSecret {
+    /// 32 bytes, in hex.
+    #[serde(with = "bytes_hex")]
+    pub secret: [u8; 32],
+}
+
+impl fmt::Debug for HashLockSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HashLockSecret(..)")
+    }
 }

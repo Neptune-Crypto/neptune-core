@@ -39,6 +39,7 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::Mutex;
 use tokio::sync::Notify;
+use zeroize::Zeroizing;
 
 use super::api;
 use super::api::TransactionStatus;
@@ -49,6 +50,7 @@ use super::build::Recipient;
 use super::build::Signer;
 use super::client;
 use super::keys::CoinTypeNode;
+use super::keys::LockHash;
 use super::keys::StateKey;
 use super::prove::prove;
 use super::prove::submit;
@@ -911,6 +913,47 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         Ok(())
     }
 
+    /// The key of the dapp of the connection with token hash `token`.
+    async fn dapp_key(
+        &self,
+        token: Digest,
+        request: api::DappKeyRequest,
+    ) -> Result<api::DappKey, Failure> {
+        let inner = self.inner.lock().await;
+        let Connection { dapp, account, .. } = inner.connection(token)?;
+        let seed_manager = inner.account(account)?.scanner().seed_manager();
+        Ok(api::DappKey {
+            key: seed_manager.dapp_key(&dapp, request.index),
+        })
+    }
+
+    /// The hash-lock secret of the dapp of the connection with token hash
+    /// `token`, and the hash function it is for.
+    async fn hash_lock_secret(
+        &self,
+        token: Digest,
+        request: api::HashLockRequest,
+    ) -> Result<(LockHash, Zeroizing<[u8; 32]>), Failure> {
+        let api::HashLockRequest { hash, index } = request;
+        let hash = LockHash::from_code(hash)
+            .ok_or_else(|| Failure::wallet(format!("there is no hash function {hash}")))?;
+        if index >= 1 << 31 {
+            return Err(Failure::wallet("the index is not below 2^31"));
+        }
+        let inner = self.inner.lock().await;
+        let Connection { dapp, account, .. } = inner.connection(token)?;
+        let seed_manager = inner.account(account)?.scanner().seed_manager();
+        let secret = match &self.settings.signer {
+            Some(node) => node
+                .hash_lock_secret(account, hash, &dapp, index)
+                .map_err(Failure::wallet)?,
+            None => seed_manager
+                .hash_lock_secret(hash, &dapp, index)
+                .ok_or_else(|| Failure::wallet("the phrase is not here to derive the secret"))?,
+        };
+        Ok((hash, secret))
+    }
+
     fn signer(&self, account: u32) -> Option<Signer<'_>> {
         let node = self.settings.signer.as_ref()?;
         Some(Signer { node, account })
@@ -1139,6 +1182,16 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
                 self.inner.lock().await.status_for_dapp(token, request.id)?;
                 self.cancel(request).await?;
                 json!({})
+            }
+            "dapp_key" => json!(self.dapp_key(token, parse(params)?).await?),
+            "dapp_hashLock" => {
+                let (hash, secret) = self.hash_lock_secret(token, parse(params)?).await?;
+                let image = hash.image(&secret);
+                json!(api::HashLockImage { image })
+            }
+            "dapp_hashLockSecret" => {
+                let (_, secret) = self.hash_lock_secret(token, parse(params)?).await?;
+                json!(api::HashLockSecret { secret: *secret })
             }
             _ => return Err(no_method(method)),
         };
