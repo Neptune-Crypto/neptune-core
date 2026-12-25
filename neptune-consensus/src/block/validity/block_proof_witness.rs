@@ -112,7 +112,15 @@ impl BlockProofWitness {
             && (network.use_mock_proof() || nothing_proven)
         {
             let body = block_primitive_witness.body();
-            let claims = BlockAppendix::mock_consensus_claims(body, predecessor, network);
+            let inputs = block_primitive_witness
+                .transaction()
+                .inputs_with_chunk_data();
+            let claims = BlockAppendix::mock_consensus_claims_with_inputs(
+                body,
+                inputs,
+                predecessor,
+                network,
+            );
             for claim in claims.into_iter().skip(1) {
                 witness = witness.with_claim(claim, Proof::valid_mock());
             }
