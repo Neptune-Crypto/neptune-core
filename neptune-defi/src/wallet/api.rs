@@ -75,6 +75,15 @@ pub fn parse_amount(typed: &str) -> Result<NativeCurrencyAmount, String> {
     NativeCurrencyAmount::coins_from_str(typed).map_err(|error| error.to_string())
 }
 
+/// The number from 0 to 1 that the user typed, for command-line programs.
+pub fn parse_fraction(typed: &str) -> Result<f64, String> {
+    typed
+        .parse()
+        .ok()
+        .filter(|fraction| (0.0..=1.0).contains(fraction))
+        .ok_or_else(|| "not a number from 0 to 1".to_owned())
+}
+
 /// `amount` in coins, exact to the last nau, without trailing zeros.
 pub fn exact(amount: NativeCurrencyAmount) -> String {
     let digits = amount.display_lossless();

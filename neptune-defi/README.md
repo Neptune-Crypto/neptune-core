@@ -50,16 +50,23 @@ Plugins run on the same machine, so it refuses an address that others can reach.
 Then start the plugin in another terminal, with the same `--network` and
 `--data-dir` as `neptune-defi`:
 ```
-neptune-sofun --network main
+neptune-sofun --network main --min-offer <FRACTION>
 ```
 It reads the plugin cookie that `neptune-defi` writes into `neptune-core`'s
 data directory. If `neptune-defi` listens elsewhere, pass the same address as
 `--plugin-address <ADDR>`.
 
-A fill pays you the order's vNPT, which `neptune-defi-wallet` holds. So
-`neptune-sofun` fills orders only while `neptune-defi-wallet` runs too and `sofun`
-is connected to it, as described under "Vaulted NPT". The vNPT goes to account 0,
-or to the one that `--composer-account <ACCOUNT>` names.
+A block that fills an order pays you the order's vNPT instead of the half of the
+block subsidy that is time-locked for three years. `--min-offer` says how much
+vNPT you want for each such NPT at least, from 0 to 1: with `--min-offer 0.7` and
+a block subsidy of 128 NPT, an order is filled only if it offers at least 44.8
+vNPT. Without `--min-offer`, `neptune-sofun` fills no order, and only manages
+vaults.
+
+`neptune-defi-wallet` holds that vNPT. So `neptune-sofun` fills orders only while
+`neptune-defi-wallet` runs too and `sofun` is connected to it, as described under
+"Vaulted NPT". The vNPT goes to account 0, or to the one that
+`--composer-account <ACCOUNT>` names.
 
 `neptune-sofun --help` lists its options. `neptune-defi` has no flags of its
 own besides `--plugin-listen`, so `neptune-defi --help` shows `neptune-core`'s.

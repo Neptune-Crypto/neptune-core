@@ -52,6 +52,13 @@ struct Args {
     #[clap(long, default_value = "0", value_name = "ACCOUNT")]
     composer_account: u32,
 
+    /// The least vNPT for which to give up one NPT that is time-locked for three
+    /// years, from 0 to 1. An order is filled only if it offers at least this
+    /// fraction of the time-locked NPT it demands. Digits after the sixth
+    /// decimal are rounded. Without it, no order is filled.
+    #[clap(long, value_name = "FRACTION", value_parser = api::parse_fraction)]
+    min_offer: Option<f64>,
+
     /// The height from which to look for vaults, at every start. Vaults created
     /// in an earlier block are not found.
     #[clap(long, default_value = "0", value_name = "HEIGHT")]
@@ -103,9 +110,12 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         async move { vaults.register_everywhere().await }
     });
 
-    let mut sofun = SofunPlugin::new(client, args.network, args.depth)
+    let mut sofun = SofunPlugin::new(client, args.network, args.depth, args.min_offer)
         .await
         .map_err(|error| format!("cannot start: {error}"))?;
+    if args.min_offer.is_none() {
+        eprintln!("neptune-sofun: filling no orders, since --min-offer is not given");
+    }
     let (to_sofun, mut events) = mpsc::unbounded_channel();
     // Start at the tip, as if notifications had been missed.
     to_sofun.send(Event::Lagged(0))?;

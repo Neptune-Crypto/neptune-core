@@ -73,7 +73,7 @@ struct Args {
     /// The fraction of the block reward that neptune-core gave the guesser
     /// when it composed, to find the composer's rewards. Only for the coins of
     /// neptune-core's wallet.
-    #[clap(long, value_name = "FRACTION", value_parser = parse_fraction)]
+    #[clap(long, value_name = "FRACTION", value_parser = api::parse_fraction)]
     guesser_fraction: Option<f64>,
 
     /// How many blocks deep a reorganization may go without the wallet
@@ -85,14 +85,6 @@ struct Args {
     /// and exit.
     #[clap(long)]
     import_phrase: bool,
-}
-
-fn parse_fraction(typed: &str) -> Result<f64, String> {
-    typed
-        .parse()
-        .ok()
-        .filter(|fraction| (0.0..=1.0).contains(fraction))
-        .ok_or_else(|| "not a number from 0 to 1".to_owned())
 }
 
 #[tokio::main]

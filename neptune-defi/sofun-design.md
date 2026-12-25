@@ -904,6 +904,15 @@ against the `X` they gain, and nothing pays for it separately. Among the orders 
 they take the one with the largest `X`, so a proposer who wants to be filled
 sooner raises `X`.
 
+**The least `X` a composer accepts.** A fill gives the composer `X` vNPT for the
+`Y` NPT that would otherwise be theirs, time-locked for three years. Let `f` be
+a whole number of millionths, from 0 to 1, that the composer chooses with
+`neptune-sofun --min-offer`. The plugin fills an order only if `X ≥ f·Y`, with
+`f·Y` rounded down to a whole number of nau. For `f = 0` it fills every order,
+and for `f = 1` only those with `X ≥ Y`. Without a choice of `f` the plugin
+fills nothing: `f` is what a time-locked NPT is worth to that composer, and with
+no bound a lone order offering 1 nau would be filled.
+
 **Where the policy lives: in the plugin.** The SOFuN plugin writes the whole
 coinbase transaction of a block that fills an order (§4.9), so it applies the
 rule itself, to a total that `X` does not enter. The node's `CoinbaseDistribution`
@@ -1965,6 +1974,8 @@ any vault.
 - [x] The SOFuN plugin, `neptune-sofun`: keeps the book, and builds,
       validates and sets the fill of the best order for every new tip, or
       unsets it when no order fits (§4.9)
+- [x] `neptune-sofun --min-offer`: no order that offers less than this fraction
+      of `Y` is filled, and none at all without it (§4.7)
 - [x] Tests that a fill already mined is not used again, that a spoofed
       notification changes nothing, and that a plugin that missed too much
       starts its book over

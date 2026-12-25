@@ -29,6 +29,7 @@ use crate::plugin::Event;
 use crate::plugin::Kind;
 use crate::standing_swap_order::order_book::OrderBook;
 use crate::standing_swap_order::order_book::OrderId;
+use crate::standing_swap_order::StandingSwapOrder;
 use crate::wallet::build::Recipient;
 
 /// Why the plugin could not follow an event.
@@ -77,8 +78,8 @@ pub enum Outcome {
     /// The node fills this order in the next block it composes.
     Filling(OrderId),
 
-    /// No open order can be filled in the next block, so the node composes its
-    /// own coinbase transaction.
+    /// No open order can be filled in the next block and offers enough, so the
+    /// node composes its own coinbase transaction.
     NoOrder,
 
     /// The node's tip moved on while the fill was built, so nothing was set;
@@ -97,6 +98,7 @@ pub struct SofunPlugin<C> {
     composer: ReceivingAddress,
     network: Network,
     depth: usize,
+    min_offer: Option<f64>,
 }
 
 /// The notifications the plugin needs.
@@ -109,7 +111,22 @@ impl<C: RpcApi + Clone> SofunPlugin<C> {
     ///
     /// The composer's share of NPT of every fill goes to one new generation
     /// address of `neptune-core`'s built-in wallet.
-    pub async fn new(client: C, network: Network, depth: usize) -> Result<Self, PluginError> {
+    ///
+    /// An order offers enough if and only if there is a `min_offer` and the order
+    /// offers at least that fraction of the amount it demands, rounded down,
+    /// where the fraction is first rounded to a millionth. Only such an order is
+    /// filled.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `min_offer` is not between 0 and 1, inclusive.
+    pub async fn new(
+        client: C,
+        network: Network,
+        depth: usize,
+        min_offer: Option<f64>,
+    ) -> Result<Self, PluginError> {
+        assert!(min_offer.is_none_or(|fraction| (0.0..=1.0).contains(&fraction)));
         let address = client.generate_address(KeyType::Generation).await?.address;
         let composer = ReceivingAddress::from_bech32m(&address, network)
             .map_err(|error| PluginError::Node(format!("not an address: {error}")))?;
@@ -120,6 +137,7 @@ impl<C: RpcApi + Clone> SofunPlugin<C> {
             composer,
             network,
             depth,
+            min_offer,
         })
     }
 
@@ -166,8 +184,22 @@ impl<C: RpcApi + Clone> SofunPlugin<C> {
         self.set_fill(tokens).await
     }
 
+    fn offers_enough(&self, order: &StandingSwapOrder<Sofun>) -> bool {
+        self.min_offer.is_some_and(|fraction| {
+            // In integers, since an `f64` does not hold every amount exactly. The
+            // quotient and the remainder are multiplied apart, so nothing
+            // overflows.
+            const MILLION: i128 = 1_000_000;
+            let millionths = (fraction * 1e6).round() as i128;
+            let demanded = order.demanded_amount().to_nau();
+            let least = demanded / MILLION * millionths + demanded % MILLION * millionths / MILLION;
+            order.offered_amount().to_nau() >= least
+        })
+    }
+
     /// Set the fill of the best open order for the block after the book's tip,
-    /// or unset the fill if there is none, or no address for its vNPT.
+    /// or unset the fill if there is none, if it offers too little, or if there
+    /// is no address for its vNPT.
     async fn set_fill(
         &self,
         tokens: impl Future<Output = Result<String, String>>,
@@ -183,7 +215,10 @@ impl<C: RpcApi + Clone> SofunPlugin<C> {
         let height = tip.height.next();
         let timestamp = Timestamp::now().max(header.timestamp + self.network.minimum_block_time());
         let subsidy = Block::block_subsidy(height);
-        let Some(order) = self.book().best_fill(subsidy, timestamp) else {
+        // Every order for this subsidy demands the same amount, so if the best one
+        // offers too little, they all do.
+        let best = self.book().best_fill(subsidy, timestamp);
+        let Some(order) = best.filter(|order| self.offers_enough(&order.order)) else {
             client.set_coinbase_tx(None).await?;
             return Ok(Outcome::NoOrder);
         };

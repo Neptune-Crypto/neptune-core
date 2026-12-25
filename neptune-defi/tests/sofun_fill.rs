@@ -98,7 +98,9 @@ async fn the_plugin_fills_a_sofun_order_in_a_coinbase_transaction() {
     let (client, mut state) = start_node().await;
 
     // The plugin starts at genesis, where there is no order to fill.
-    let mut plugin = SofunPlugin::new(client.clone(), NETWORK, 10).await.unwrap();
+    let mut plugin = SofunPlugin::new(client.clone(), NETWORK, 10, Some(0.0))
+        .await
+        .unwrap();
     assert_eq!(
         Ok(Outcome::NoOrder),
         plugin.on_event(&Event::Lagged(0), unasked()).await
@@ -151,7 +153,9 @@ async fn the_plugin_fills_a_sofun_order_in_a_coinbase_transaction() {
 #[tokio::test(flavor = "multi_thread")]
 async fn no_order_is_filled_without_an_address_for_the_vnpt() {
     let (client, mut state) = start_node().await;
-    let mut plugin = SofunPlugin::new(client.clone(), NETWORK, 10).await.unwrap();
+    let mut plugin = SofunPlugin::new(client.clone(), NETWORK, 10, Some(0.0))
+        .await
+        .unwrap();
     plugin.on_event(&Event::Lagged(0), unasked()).await.unwrap();
     let offered = NativeCurrencyAmount::coins(10);
     let (order, block_1) = place_order(&client, &mut state, offered, rand::random()).await;
@@ -180,13 +184,59 @@ async fn no_order_is_filled_without_an_address_for_the_vnpt() {
     assert!(is_filled(&mine_block(&mut state).await));
 }
 
+/// The plugin fills an order that offers exactly the least fraction of what it
+/// demands, and none that offers one nau less. Without a least fraction it fills
+/// no order.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_an_order_that_offers_enough_is_filled() {
+    let (client, mut state) = start_node().await;
+    let new_plugin = |min_offer| SofunPlugin::new(client.clone(), NETWORK, 10, min_offer);
+    // No `f64` is exactly 0.7, nor is one exactly the amount demanded.
+    let mut choosy = new_plugin(Some(0.7)).await.unwrap();
+    let mut off = new_plugin(None).await.unwrap();
+    for plugin in [&mut choosy, &mut off] {
+        plugin.on_event(&Event::Lagged(0), unasked()).await.unwrap();
+    }
+
+    let demanded = Block::generation_subsidy(0).half();
+    let enough = NativeCurrencyAmount::from_nau(demanded.to_nau() / 10 * 7);
+    let too_little = enough
+        .checked_sub(&NativeCurrencyAmount::from_nau(1))
+        .unwrap();
+
+    let (_, block_1) = place_order(&client, &mut state, too_little, rand::random()).await;
+    for plugin in [&mut choosy, &mut off] {
+        assert_eq!(
+            Ok(Outcome::NoOrder),
+            plugin.on_event(&notified(&block_1), unasked()).await
+        );
+        assert_eq!(1, plugin.book().len());
+    }
+
+    let (order, block_2) = place_order(&client, &mut state, enough, rand::random()).await;
+    assert_eq!(demanded, order.demanded_amount());
+    assert_eq!(
+        Ok(Outcome::NoOrder),
+        off.on_event(&notified(&block_2), unasked()).await
+    );
+    let outcome = choosy.on_event(&notified(&block_2), address()).await;
+    let Ok(Outcome::Filling(id)) = outcome else {
+        panic!("the plugin does not fill the order: {outcome:?}");
+    };
+    assert_eq!(
+        enough,
+        choosy.book().get(id).unwrap().order.offered_amount()
+    );
+}
+
 /// Have the node mine a block that places a SOFuN order offering `offered`,
 /// cancelled by a secret whose post-image is `cancel_post_image`, and return
 /// the order and the block.
 ///
 /// The block's coinbase transaction deposits the offered amount into a vault,
-/// pays the vNPT for it into the order UTXO, and announces both. The rest of the subsidy goes to a lock script
-/// no one can unlock; half of it is time-locked, as the coinbase rules demand.
+/// pays the vNPT for it into the order UTXO, and announces both. The rest of
+/// the subsidy goes to a lock script no one can unlock; half of the subsidy is
+/// time-locked, as the coinbase rules demand.
 async fn place_order(
     client: &HttpClient,
     state: &mut GlobalStateLock,
@@ -277,7 +327,9 @@ fn notified(block: &Block) -> Event {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_order_is_closed_and_not_filled() {
     let (client, mut state) = start_node().await;
-    let mut plugin = SofunPlugin::new(client.clone(), NETWORK, 10).await.unwrap();
+    let mut plugin = SofunPlugin::new(client.clone(), NETWORK, 10, Some(0.0))
+        .await
+        .unwrap();
     plugin.on_event(&Event::Lagged(0), unasked()).await.unwrap();
 
     let secret: [u8; 32] = rand::random();
@@ -415,7 +467,9 @@ async fn cancel_order(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fill_already_mined_is_not_used_again() {
     let (client, mut state) = start_node().await;
-    let mut plugin = SofunPlugin::new(client.clone(), NETWORK, 10).await.unwrap();
+    let mut plugin = SofunPlugin::new(client.clone(), NETWORK, 10, Some(0.0))
+        .await
+        .unwrap();
     plugin.on_event(&Event::Lagged(0), unasked()).await.unwrap();
     let (order, block_1) = place_order(
         &client,
@@ -454,7 +508,9 @@ async fn a_fill_already_mined_is_not_used_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_spoofed_notification_changes_nothing() {
     let (client, mut state) = start_node().await;
-    let mut plugin = SofunPlugin::new(client.clone(), NETWORK, 10).await.unwrap();
+    let mut plugin = SofunPlugin::new(client.clone(), NETWORK, 10, Some(0.0))
+        .await
+        .unwrap();
     plugin.on_event(&Event::Lagged(0), unasked()).await.unwrap();
     let (_, block_1) = place_order(
         &client,
@@ -493,7 +549,7 @@ async fn a_spoofed_notification_changes_nothing() {
 async fn a_plugin_that_missed_too_much_starts_over() {
     let (client, mut state) = start_node().await;
     let depth = 2;
-    let mut plugin = SofunPlugin::new(client.clone(), NETWORK, depth)
+    let mut plugin = SofunPlugin::new(client.clone(), NETWORK, depth, Some(0.0))
         .await
         .unwrap();
     plugin.on_event(&Event::Lagged(0), unasked()).await.unwrap();
