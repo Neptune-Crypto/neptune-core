@@ -280,21 +280,7 @@ impl BlockTransaction {
             diff <= BoundTimeDiff::MAX_TIMESTAMP_DIFF,
             "Time difference may not be too big when merging with coinbase transactions"
         );
-        let allow_big_chunks = consensus_rule_set.allow_big_chunks();
-        let left_inputs = match &coinbase {
-            BlockOrRegularTransaction::Block(block_transaction) => RemovalRecordList::try_unpack(
-                block_transaction.inputs_with_chunk_data.clone(),
-                allow_big_chunks,
-            )?,
-            BlockOrRegularTransaction::Regular(transaction) => transaction.kernel.inputs.clone(),
-        };
-
-        // Store chunk data if removed from the block's tx kernel.
-        let mut inputs_by_index_set = left_inputs
-            .into_iter()
-            .chain(other.kernel.inputs.clone())
-            .map(|input| (input.absolute_indices, input))
-            .collect::<HashMap<_, _>>();
+        let inputs = Self::merged_inputs_with_chunk_data(&coinbase, &other, consensus_rule_set)?;
 
         let merge_witness = if shuffle_inputs {
             MergeWitness::for_composition(coinbase, other, shuffle_seed, consensus_rule_set)
@@ -314,21 +300,54 @@ impl BlockTransaction {
         )
         .await?;
 
-        // Same order as the kernel's inputs, which may lack the chunk data.
-        let inputs_with_chunk_data =
-            RemovalRecordList::try_unpack(tx.kernel.inputs.clone(), allow_big_chunks)?
-                .iter()
-                .map(|input| inputs_by_index_set.remove(&input.absolute_indices))
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| {
-                    anyhow::anyhow!("merged inputs must come from the merged transactions")
-                })?;
-        let inputs_with_chunk_data =
-            RemovalRecordList::pack(inputs_with_chunk_data, allow_big_chunks);
+        let kernel = tx.kernel.try_into().expect("Must have merge bit set");
+        Self::with_chunk_data_from(kernel, tx.proof, inputs, consensus_rule_set)
+    }
 
+    /// The unpacked inputs, with their chunk data, of the transactions that are
+    /// about to be merged.
+    pub fn merged_inputs_with_chunk_data(
+        left: &BlockOrRegularTransaction,
+        right: &Transaction,
+        consensus_rule_set: ConsensusRuleSet,
+    ) -> anyhow::Result<Vec<RemovalRecord>> {
+        let left = match left {
+            BlockOrRegularTransaction::Block(block_transaction) => RemovalRecordList::try_unpack(
+                block_transaction.inputs_with_chunk_data.clone(),
+                consensus_rule_set.allow_big_chunks(),
+            )?,
+            BlockOrRegularTransaction::Regular(transaction) => transaction.kernel.inputs.clone(),
+        };
+        Ok([left, right.kernel.inputs.clone()].concat())
+    }
+
+    /// The block transaction of a merged kernel, whose inputs may lack their
+    /// chunk data. It is taken from `inputs`, the
+    /// [inputs of the transactions merged](Self::merged_inputs_with_chunk_data).
+    pub fn with_chunk_data_from(
+        kernel: BlockTransactionKernel,
+        proof: TransactionProof,
+        inputs: Vec<RemovalRecord>,
+        consensus_rule_set: ConsensusRuleSet,
+    ) -> anyhow::Result<Self> {
+        let allow_big_chunks = consensus_rule_set.allow_big_chunks();
+        let mut inputs_by_index_set = inputs
+            .into_iter()
+            .map(|input| (input.absolute_indices, input))
+            .collect::<HashMap<_, _>>();
+
+        // Same order as the kernel's inputs.
+        let inputs = RemovalRecordList::try_unpack(kernel.inputs.clone(), allow_big_chunks)?
+            .iter()
+            .map(|input| inputs_by_index_set.remove(&input.absolute_indices))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                anyhow::anyhow!("merged inputs must come from the merged transactions")
+            })?;
         Ok(Self {
-            inputs_with_chunk_data,
-            ..tx.try_into().expect("Must have merge bit set")
+            inputs_with_chunk_data: RemovalRecordList::pack(inputs, allow_big_chunks),
+            kernel,
+            proof,
         })
     }
 }

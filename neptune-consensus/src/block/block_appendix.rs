@@ -5,6 +5,7 @@ use arbitrary::Arbitrary;
 use get_size2::GetSize;
 use itertools::Itertools;
 use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
+use neptune_mutator_set::removal_record::RemovalRecord;
 use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::mast_hash::MastHash;
 use neptune_primitives::network::Network;
@@ -128,9 +129,23 @@ impl BlockAppendix {
     }
 
     /// The required claims a block on this parent must have. Without
-    /// constructing any proofs.
+    /// constructing any proofs. Assumes the block's inputs contain the chunk data
+    /// they need to be removed.
     pub fn mock_consensus_claims(
         block_body: &BlockBody,
+        parent: &Block,
+        network: Network,
+    ) -> Vec<Claim> {
+        let inputs = &block_body.transaction_kernel.inputs;
+        Self::mock_consensus_claims_with_inputs(block_body, inputs, parent, network)
+    }
+
+    /// Like [`Self::mock_consensus_claims`], for a block whose inputs may lack
+    /// their chunk data. The packed `inputs_with_chunk_data` are the same inputs
+    /// with it.
+    pub fn mock_consensus_claims_with_inputs(
+        block_body: &BlockBody,
+        inputs_with_chunk_data: &[RemovalRecord],
         parent: &Block,
         network: Network,
     ) -> Vec<Claim> {
@@ -165,7 +180,7 @@ impl BlockAppendix {
                 ));
             }
             claims.push(SwbfUpdateAggregation::root_claim_without_proofs(
-                &block_body.transaction_kernel.inputs,
+                inputs_with_chunk_data,
                 &mutator_set,
                 consensus_rule_set.min_swbf_padded_rows(network),
             ));
