@@ -373,7 +373,7 @@ impl TritonProgram for KnowsBlockExtraData {
         let own_program_digest_alloc = library.kmalloc(Digest::LEN as u32);
         let inputs_alloc = library.kmalloc(1);
         let empty_record_len = RemovalRecord {
-            absolute_indices: AbsoluteIndexSet::new_raw(0, [0; NUM_TRIALS as usize]),
+            absolute_indices: AbsoluteIndexSet::new([0; NUM_TRIALS as usize]),
             target_chunks: ChunkDictionary::empty(),
         }
         .encode()
