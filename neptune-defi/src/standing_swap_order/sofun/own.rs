@@ -38,7 +38,7 @@ const SEED_DOMAIN: u64 = 0x73656564;
 const REWARD_DOMAIN: u64 = 0x726577617264;
 
 /// What an account's secrets at one index give a bid.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BidKeys {
     /// The bid's seed, which is public.
     pub seed: Digest,

@@ -1,0 +1,487 @@
+//! Placing, cancelling, claiming and listing the bids of an account: the methods
+//! `bid_*` of the dapp that [`VaultService`] is.
+//!
+//! A bid is a SOFuN order. Everything of a bid that is secret comes from the
+//! account's secrets at one index, so a restored account finds its bids again and
+//! can cancel or claim them. Two bids must not share an index: they would have the
+//! same rewards, and one payment could fill both. So the next index is kept in a
+//! file, which is written before `neptune-defi-wallet` hears of the bid.
+
+use std::io;
+use std::io::Write;
+use std::path::Path;
+use std::path::PathBuf;
+
+use neptune_consensus::block::MINING_REWARD_TIME_LOCK_PERIOD;
+use neptune_consensus::transaction::lock_script::LockScriptAndWitness;
+use neptune_consensus::transaction::utxo::Utxo;
+use neptune_primitives::block_height::BlockHeight;
+use neptune_primitives::timestamp::Timestamp;
+use neptune_rpc_api::api::rpc::RpcApi;
+use neptune_rpc_api::model::common::RpcNativeCurrencyAmount;
+use num_traits::Zero;
+use serde::Deserialize;
+use serde::Serialize;
+use serde_json::json;
+use serde_json::Value;
+use tasm_lib::prelude::Digest;
+use tasm_lib::triton_vm::prelude::BFieldCodec;
+
+use super::own::Bid;
+use super::own::BidKeys;
+use super::own::Closing;
+use super::Sofun;
+use super::SofunParams;
+use crate::standing_swap_order::StandingSwapOrder;
+use crate::vault::service::call;
+use crate::vault::service::positive;
+use crate::vault::service::with_note;
+use crate::vault::service::AmountRequest;
+use crate::vault::service::Failure;
+use crate::vault::service::VaultService;
+use crate::wallet::api;
+use crate::wallet::daemon;
+use crate::wallet::daemon::parse;
+use crate::wallet::daemon::NoParams;
+use crate::wallet::keys::LockHash;
+use crate::wallet::methods::Field;
+use crate::wallet::methods::FieldType;
+use crate::wallet::methods::Method;
+use crate::wallet::methods::MethodResult;
+use crate::wallet::session::CallError;
+use crate::wallet::session::DappSession;
+
+/// The parameters of `bid_cancel` and of `bid_claim`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BidRequest {
+    /// The bid's number, as `bid_list` gives it: the AOCL leaf index of its UTXO.
+    pub bid: u64,
+}
+
+/// One row of the result of `bid_list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BidRow {
+    pub bid: u64,
+    pub offers_vnpt: RpcNativeCurrencyAmount,
+
+    /// The reward, which is time-locked.
+    pub demands_npt: RpcNativeCurrencyAmount,
+
+    /// `open`, `cancelled`, `filled` or `claimed`.
+    pub status: String,
+
+    /// Until when the bid can be filled, if it is open.
+    pub fillable_until: Option<String>,
+
+    /// When the reward is released, if the bid is filled.
+    pub release_date: Option<String>,
+}
+
+/// The methods `bid_*`.
+pub(crate) fn methods() -> Vec<Method> {
+    let asks = |name: &str, help: &str, param| Method {
+        name: name.to_owned(),
+        help: help.to_owned(),
+        params: vec![param],
+        result: MethodResult::Transaction,
+        only_reads: false,
+    };
+    let bid = Field::new("bid", FieldType::Integer);
+    vec![
+        Method {
+            name: "bid_list".to_owned(),
+            help: "Show the account's bids".to_owned(),
+            params: vec![],
+            result: MethodResult::Rows(vec![
+                bid.clone(),
+                Field::new("offersVnpt", FieldType::Amount),
+                Field::new("demandsNpt", FieldType::Amount),
+                Field::new("status", FieldType::Text),
+                Field::new("fillableUntil", FieldType::Text),
+                Field::new("releaseDate", FieldType::Text),
+            ]),
+            only_reads: true,
+        },
+        asks(
+            "bid_place",
+            "Offer vNPT for half of a block subsidy, time-locked for three years. \
+             NPT is deposited for the vNPT that the account lacks",
+            Field::new("amount", FieldType::Amount),
+        ),
+        asks(
+            "bid_cancel",
+            "Take back the vNPT of an open bid",
+            bid.clone(),
+        ),
+        asks(
+            "bid_claim",
+            "Claim the NPT of a filled bid, once it is released",
+            bid,
+        ),
+    ]
+}
+
+impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
+    /// The result of the method `method`, one of [`methods`].
+    pub(crate) async fn call_bid(
+        &self,
+        account: u32,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, daemon::Failure> {
+        let failed = |error| daemon::Failure::new(daemon::Failure::REFUSED, error);
+        Ok(match method {
+            "bid_list" => {
+                let NoParams {} = parse(params)?;
+                json!(self.list_bids(account).await.map_err(failed)?)
+            }
+            "bid_place" => {
+                let request = parse(params)?;
+                json!(self.place_bid(account, request).await.map_err(failed)?)
+            }
+            "bid_cancel" => {
+                let request = parse(params)?;
+                json!(self.cancel_bid(account, request).await.map_err(failed)?)
+            }
+            "bid_claim" => {
+                let request = parse(params)?;
+                json!(self.claim_bid(account, request).await.map_err(failed)?)
+            }
+            _ => {
+                return Err(daemon::Failure::new(
+                    daemon::Failure::METHOD_NOT_FOUND,
+                    format!("there is no method {method}"),
+                ))
+            }
+        })
+    }
+
+    /// Have `keys` be the account's, as many as it takes to find all its bids.
+    ///
+    /// The first key is asked for every time, since `neptune-defi-wallet` may have
+    /// been restarted with another phrase.
+    async fn derive_keys(
+        &self,
+        wallet: &DappSession,
+        keys: &mut Vec<BidKeys>,
+    ) -> Result<(), Failure> {
+        let first = derive(wallet, 0).await?;
+        if keys.first() != Some(&first) {
+            *keys = vec![first];
+        }
+        loop {
+            let needed = {
+                let inner = self.inner.lock().await;
+                inner.check_synced()?;
+                inner.driver.state().1.keys_needed(keys)
+            };
+            if keys.len() >= needed {
+                return Ok(());
+            }
+            while keys.len() < needed {
+                keys.push(derive(wallet, keys.len()).await?);
+            }
+        }
+    }
+
+    /// The account's bid `number`, its index and its keys.
+    async fn own_bid(
+        &self,
+        wallet: &DappSession,
+        account: u32,
+        number: u64,
+    ) -> Result<(usize, Bid, BidKeys), Failure> {
+        let mut all_keys = self.bid_keys.lock().await;
+        let keys = all_keys.entry(account).or_default();
+        self.derive_keys(wallet, keys).await?;
+        let inner = self.inner.lock().await;
+        let own = inner.driver.state().1.own(keys);
+        let (index, bid) = own
+            .into_iter()
+            .find(|(_, bid)| bid.id.0 == number)
+            .ok_or_else(|| format!("account {account} has no bid {number}"))?;
+        Ok((index, bid.clone(), keys[index]))
+    }
+
+    /// The bids of the account, those placed last at the end.
+    async fn list_bids(&self, account: u32) -> Result<Vec<BidRow>, Failure> {
+        let wallet = self.wallet(account).await?;
+        let mut all_keys = self.bid_keys.lock().await;
+        let keys = all_keys.entry(account).or_default();
+        self.derive_keys(&wallet, keys).await?;
+        let own: Vec<_> = {
+            let inner = self.inner.lock().await;
+            let own = inner.driver.state().1.own(keys).into_iter();
+            own.map(|(index, bid)| (bid.clone(), keys[index])).collect()
+        };
+        drop(all_keys);
+
+        let mut rows = vec![];
+        for (bid, keys) in own {
+            let status = match bid.closed {
+                None => "open",
+                Some((_, Closing::Cancelled)) => "cancelled",
+                Some((_, Closing::Filled(_))) if self.is_claimed(&bid, &keys).await? => "claimed",
+                Some((_, Closing::Filled(_))) => "filled",
+            };
+            let last_release_date = bid.order.params().last_release_date();
+            let fillable_until = last_release_date
+                .ok()
+                .filter(|_| bid.closed.is_none())
+                .map(|last| (last - MINING_REWARD_TIME_LOCK_PERIOD).standard_format());
+            rows.push(BidRow {
+                bid: bid.id.0,
+                offers_vnpt: bid.order.offered_amount().into(),
+                demands_npt: bid.order.demanded_amount().into(),
+                status: status.to_owned(),
+                fillable_until,
+                release_date: bid.release_date().map(|date| date.standard_format()),
+            });
+        }
+        Ok(rows)
+    }
+
+    /// Whether the reward of the bid, made with `keys`, is spent.
+    async fn is_claimed(&self, bid: &Bid, keys: &BidKeys) -> Result<bool, Failure> {
+        let Some(index_set) = bid.reward_index_set(keys) else {
+            return Ok(false);
+        };
+        let answer = self.chain.client.are_bloom_indices_set(index_set).await;
+        Ok(answer.map_err(|error| error.to_string())?.are_set)
+    }
+
+    /// The file that holds the index of the next bid of the account whose keys at
+    /// index 0 are `first`. Another phrase has another file.
+    fn next_index_path(&self, account: u32, first: &BidKeys) -> PathBuf {
+        let phrase = &first.seed.to_hex()[..16];
+        let directory = self.settings.wallet_directory.join("dapps");
+        directory.join(format!("{account}-sofun-{phrase}.next-bid"))
+    }
+
+    /// Ask for a transaction that places a bid for a block of the generation of the
+    /// next one. It spends the account's vNPT, and deposits NPT for the rest.
+    //
+    // ponytail: the bid is for the current generation even shortly before it ends,
+    // after which nobody can fill it. Let the user name the generation when the next
+    // one, years away, comes near.
+    async fn place_bid(&self, account: u32, request: AmountRequest) -> Result<api::Asked, Failure> {
+        let offered = positive(request.amount)?;
+        let wallet = self.wallet(account).await?;
+
+        // The lock is held until the index is recorded as used, so that no other
+        // bid takes it.
+        let mut all_keys = self.bid_keys.lock().await;
+        let keys = all_keys.entry(account).or_default();
+        self.derive_keys(&wallet, keys).await?;
+        let (after_last, tip) = {
+            let inner = self.inner.lock().await;
+            let own = inner.driver.state().1.own(keys);
+            let last = own.iter().map(|(index, _)| *index).max();
+            let tip = inner.driver.tip().ok_or("no block was read yet")?;
+            (last.map_or(0, |last| last + 1), tip)
+        };
+
+        let path = self.next_index_path(account, &keys[0]);
+        let recorded = read_index(&path).map_err(|error| cannot("read", &path, &error))?;
+        if recorded.is_none() && self.settings.scan_from > BlockHeight::genesis() {
+            return Err(
+                "it is not known which bids the account placed before; start neptune-sofun \
+                 without --scan-from to place the first one"
+                    .to_owned(),
+            );
+        }
+        let index = recorded.unwrap_or(0).max(after_last);
+        let Some(bid_keys) = keys.get(index) else {
+            return Err(format!(
+                "none of the last {} bids was found on the chain, and after a restore no further \
+                 one would be found. Start neptune-sofun without --scan-from; if they are still \
+                 not found and none of them will be confirmed, delete {}",
+                index - after_last,
+                path.display()
+            ));
+        };
+
+        let epoch = tip.height.next().get_generation();
+        let order = StandingSwapOrder::<Sofun>::new(
+            offered,
+            SofunParams {
+                d_zero: Timestamp::now() + MINING_REWARD_TIME_LOCK_PERIOD,
+                epoch: epoch.try_into().map_err(|_| "the chain is too long")?,
+            },
+            bid_keys.seed,
+            bid_keys.hash_lock.post_image,
+            bid_keys.reward_lock_script_hash,
+            bid_keys.reward_receiver_preimage.hash(),
+        )
+        .map_err(|error| format!("cannot make the bid: {error:?}"))?;
+
+        let mut transaction = with_note(format!(
+            "bid {} vNPT for {} NPT, time-locked for three years",
+            api::exact(offered),
+            api::exact(order.demanded_amount())
+        ));
+        let lacking = self.spend_up_to(&wallet, offered, &mut transaction).await?;
+        if !lacking.is_zero() {
+            self.create_vault(lacking, &mut transaction);
+        }
+        let utxo = order.order_utxo();
+        transaction.outputs.push(api::Output::Utxo {
+            utxo: utxo.utxo.into(),
+            sender_randomness: utxo.sender_randomness,
+            receiver_digest: utxo.receiver_digest,
+        });
+        let announcement = order.announce(&Sofun::asset_pair());
+        transaction.announcements.push(announcement.message.into());
+
+        let record =
+            |next| write_index(&path, next).map_err(|error| cannot("write", &path, &error));
+        record(index + 1)?;
+        let drafted = match wallet.call("dapp_transact", transaction).await {
+            Ok(drafted) => drafted,
+            // There is no transaction, so the index is still free.
+            Err(error @ CallError::Refused(_)) => {
+                record(index)?;
+                return Err(error.to_string());
+            }
+            // There may be one.
+            Err(error) => return Err(error.to_string()),
+        };
+        let id = self.complete(&wallet, drafted).await?;
+        Ok(api::Asked { id })
+    }
+
+    /// Ask for a transaction that spends an open bid of the account's with its
+    /// cancel secret, and returns the vNPT.
+    async fn cancel_bid(&self, account: u32, request: BidRequest) -> Result<api::Asked, Failure> {
+        let wallet = self.wallet(account).await?;
+        let (index, bid, _) = self.own_bid(&wallet, account, request.bid).await?;
+        match bid.closed {
+            None => {}
+            Some((_, Closing::Cancelled)) => return Err("the bid is cancelled already".to_owned()),
+            Some((_, Closing::Filled(_))) => {
+                return Err("the bid is filled; `bid_claim` claims its reward".to_owned())
+            }
+        }
+
+        let secret = secret(&wallet, index).await?;
+        let offered = bid.order.offered_amount();
+        let mut transaction = with_note(format!(
+            "cancel bid {}, of {} vNPT",
+            request.bid,
+            api::exact(offered)
+        ));
+        transaction.foreign_inputs.push(foreign_input(
+            bid.order.order_utxo().utxo,
+            bid.id.0,
+            bid.order.offered_sender_randomness(),
+            bid.order.offered_receiver_preimage(),
+            &bid.order.lock_script().cancel(&secret),
+        ));
+        transaction.outputs.push(api::Output::Change {
+            coins: vec![self.token(offered)],
+        });
+        let id = self.ask_for(&wallet, transaction).await?;
+        Ok(api::Asked { id })
+    }
+
+    /// Ask for a transaction that spends the released reward of a filled bid of the
+    /// account's. It has no outputs of its own, so `neptune-defi-wallet` pays all
+    /// but the fee to the account.
+    async fn claim_bid(&self, account: u32, request: BidRequest) -> Result<api::Asked, Failure> {
+        let wallet = self.wallet(account).await?;
+        let (index, bid, keys) = self.own_bid(&wallet, account, request.bid).await?;
+        let (Some(reward), Some(release_date)) = (bid.reward(), bid.release_date()) else {
+            return Err("the bid is not filled".to_owned());
+        };
+        let paid = bid.order.reward(reward.grid_point);
+        let paid = paid.expect("a reward is at a point of the grid");
+        if !paid.utxo.can_spend_at(Timestamp::now()) {
+            return Err(format!(
+                "the reward is time-locked until {}",
+                release_date.standard_format()
+            ));
+        }
+        if self.is_claimed(&bid, &keys).await? {
+            return Err("the reward is claimed already".to_owned());
+        }
+
+        let secret = secret(&wallet, index).await?;
+        let mut transaction = with_note(format!("claim the reward of bid {}", request.bid));
+        transaction.foreign_inputs.push(foreign_input(
+            paid.utxo,
+            reward.aocl_leaf_index,
+            paid.sender_randomness,
+            keys.reward_receiver_preimage,
+            &keys.hash_lock.unlock(&secret),
+        ));
+        let id = self.ask_for(&wallet, transaction).await?;
+        Ok(api::Asked { id })
+    }
+}
+
+/// The keys of the account's bid at `index`.
+async fn derive(wallet: &DappSession, index: usize) -> Result<BidKeys, Failure> {
+    let request = hash_lock(index)?;
+    let key = api::DappKeyRequest {
+        index: request.index,
+    };
+    let key: api::DappKey = call(wallet, "dapp_key", key).await?;
+    let image: api::HashLockImage = call(wallet, "dapp_hashLock", request).await?;
+    Ok(BidKeys::new(key.key, &image.image))
+}
+
+/// The secret that cancels the account's bid at `index`, and unlocks its reward.
+async fn secret(wallet: &DappSession, index: usize) -> Result<[u8; 32], Failure> {
+    let secret: api::HashLockSecret =
+        call(wallet, "dapp_hashLockSecret", hash_lock(index)?).await?;
+    Ok(secret.secret)
+}
+
+fn hash_lock(index: usize) -> Result<api::HashLockRequest, Failure> {
+    Ok(api::HashLockRequest {
+        hash: LockHash::Sha3_256.code(),
+        index: index.try_into().map_err(|_| "there are too many bids")?,
+    })
+}
+
+fn foreign_input(
+    utxo: Utxo,
+    aocl_leaf_index: u64,
+    sender_randomness: Digest,
+    receiver_preimage: Digest,
+    unlock: &LockScriptAndWitness,
+) -> api::ForeignInput {
+    api::ForeignInput {
+        utxo: utxo.into(),
+        aocl_leaf_index,
+        sender_randomness,
+        receiver_preimage,
+        lock_script_and_witness: unlock.encode().into(),
+    }
+}
+
+fn cannot(what: &str, path: &Path, error: &io::Error) -> Failure {
+    format!("cannot {what} {}: {error}", path.display())
+}
+
+/// The index in the file at `path`, or none if there is no such file.
+fn read_index(path: &Path) -> io::Result<Option<usize>> {
+    match std::fs::read_to_string(path) {
+        Ok(index) => index.trim().parse().map(Some).map_err(io::Error::other),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Write `index` to the file at `path`, which is replaced by a rename, so that it
+/// always holds an index.
+fn write_index(path: &Path, index: usize) -> io::Result<()> {
+    let temporary = path.with_extension("next-bid-new");
+    let mut file = std::fs::File::create(&temporary)?;
+    writeln!(file, "{index}")?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temporary, path)
+}

@@ -159,3 +159,25 @@ vault holds; `vault_balance` shows how much that is.
 At every start `neptune-sofun` looks for the vaults on the whole chain, and
 withdraws nothing until it has read it. `--scan-from <HEIGHT>` starts at a later
 block, and finds no vault created and no order placed before it.
+
+## Bids
+
+A bid offers vNPT for half of a block's subsidy, time-locked for three years. A
+composer who takes it gets the vNPT and keeps the other half of the subsidy.
+`neptune-sofun` places bids for the accounts it is connected to:
+```
+neptune-defi-wallet-cli dapp sofun bid_place <AMOUNT>
+neptune-defi-wallet-cli dapp sofun bid_list
+neptune-defi-wallet-cli dapp sofun bid_cancel <BID>
+neptune-defi-wallet-cli dapp sofun bid_claim <BID>
+```
+`bid_place` spends the account's vNPT, and deposits NPT for what is lacking.
+`bid_list` shows the number of each bid, whether it is open, cancelled, filled or
+claimed, and when the NPT of a filled one is released. From then on `bid_claim`
+claims it. An open bid can be filled for about six months, and `bid_cancel` returns
+its vNPT at any time before it is filled.
+
+The phrase alone restores the bids. After a restore, start `neptune-sofun` without
+`--scan-from`: it otherwise refuses to place a bid, since it cannot know which ones
+were placed before. Do not place bids with one phrase on two machines at once: two
+bids could then be alike, and one payment could take both.

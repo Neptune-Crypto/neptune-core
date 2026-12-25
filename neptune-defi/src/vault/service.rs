@@ -5,8 +5,8 @@
 //! chain. It asks `neptune-defi-wallet` for transactions, through `neptune-defi`,
 //! in a session under the token the user gave it by connecting it. The user
 //! approves them there. It answers `neptune-defi-wallet`, which opens sessions
-//! too: the methods `vault_*`, which the user's client calls with `defi_askDapp`,
-//! and `dapp_describe` and `dapp_connected`.
+//! too: the methods `vault_*` and [`bid_*`](sofun::service), which the user's
+//! client calls with `defi_askDapp`, and `dapp_describe` and `dapp_connected`.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -17,7 +17,9 @@ use std::time::Duration;
 use neptune_consensus::transaction::lock_script::LockScriptAndWitness;
 use neptune_consensus::transaction::primitive_witness::SaltedUtxos;
 use neptune_consensus::transaction::transaction_kernel::TransactionKernel;
+use neptune_consensus::transaction::utxo::Utxo;
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
+use neptune_consensus::type_scripts::TypeScriptAndWitness;
 use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
 use neptune_primitives::block_height::BlockHeight;
 use neptune_rpc_api::api::rpc::RpcApi;
@@ -46,6 +48,8 @@ use crate::driver::Driver;
 use crate::driver::DriverError;
 use crate::driver::RpcChain;
 use crate::plugin::Requester;
+use crate::standing_swap_order::sofun;
+use crate::standing_swap_order::sofun::own::BidKeys;
 use crate::standing_swap_order::sofun::own::Bids;
 use crate::wallet::api;
 use crate::wallet::api::TransactionStatus;
@@ -155,13 +159,17 @@ fn methods() -> Vec<Method> {
     ]
 }
 
-/// Vaulted NPT, as a dapp of the wallet.
+/// Vaulted NPT and the bids that offer it, as a dapp of the wallet.
 #[derive(Debug)]
 pub struct VaultService<C> {
-    settings: Settings,
-    chain: RpcChain<C>,
+    pub(crate) settings: Settings,
+    pub(crate) chain: RpcChain<C>,
     vault: Vault,
-    inner: Mutex<Inner>,
+    pub(crate) inner: Mutex<Inner>,
+
+    /// The keys of the bids of each account, from index 0 on, as far as they were
+    /// needed.
+    pub(crate) bid_keys: Mutex<HashMap<u32, Vec<BidKeys>>>,
 
     /// Notified when there may be new blocks.
     blocks: Notify,
@@ -171,9 +179,9 @@ pub struct VaultService<C> {
 }
 
 #[derive(Debug)]
-struct Inner {
+pub(crate) struct Inner {
     /// The open vaults, and the bids.
-    driver: Driver<(OpenVaults, Bids)>,
+    pub(crate) driver: Driver<(OpenVaults, Bids)>,
     is_synced: bool,
 
     /// The vaults that the service's own transactions spend, by the
@@ -184,8 +192,19 @@ struct Inner {
     spending: HashMap<Digest, (u32, AbsoluteIndexSet)>,
 }
 
+impl Inner {
+    /// Fail unless the vaults and the bids reflect the tip.
+    pub(crate) fn check_synced(&self) -> Result<(), Failure> {
+        if self.is_synced {
+            Ok(())
+        } else {
+            Err("neptune-sofun is still reading the chain".to_owned())
+        }
+    }
+}
+
 /// Why a request failed, for the user.
-type Failure = String;
+pub(crate) type Failure = String;
 
 impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
     pub fn new(settings: Settings, client: C) -> Arc<Self> {
@@ -200,6 +219,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
                 is_synced: false,
                 spending: HashMap::new(),
             }),
+            bid_keys: Mutex::default(),
             blocks: Notify::new(),
             sessions: std::sync::Mutex::default(),
         })
@@ -294,7 +314,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
 
     /// The wallet's interface for the account `account`, with which the service
     /// has registered.
-    async fn wallet(&self, account: u32) -> Result<DappSession, Failure> {
+    pub(crate) async fn wallet(&self, account: u32) -> Result<DappSession, Failure> {
         let token = self.read_token(account)?;
         let requester = self.settings.requester.clone();
         let wallet = DappSession::open(requester, WALLET, token, DAPP, account)
@@ -303,7 +323,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
         let registration = api::RegisterRequest {
             dapp: DAPP.to_owned(),
             type_scripts: vec![self.vault.hash()],
-            methods: methods(),
+            methods: [methods(), sofun::service::methods()].concat(),
         };
         let _: api::Registered = call(&wallet, "dapp_register", registration).await?;
         Ok(wallet)
@@ -330,12 +350,16 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
             .sum()
     }
 
-    fn token(&self, amount: NativeCurrencyAmount) -> RpcCoin {
+    pub(crate) fn token(&self, amount: NativeCurrencyAmount) -> RpcCoin {
         self.vault.token(amount).into()
     }
 
     /// Have `request` also create a vault holding `holding`.
-    fn create_vault(&self, holding: NativeCurrencyAmount, request: &mut api::TransactRequest) {
+    pub(crate) fn create_vault(
+        &self,
+        holding: NativeCurrencyAmount,
+        request: &mut api::TransactRequest,
+    ) {
         let created = VaultAnnouncement {
             sender_randomness: rand::random(),
             receiver_preimage: rand::random(),
@@ -359,6 +383,26 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
         amount: NativeCurrencyAmount,
         request: &mut api::TransactRequest,
     ) -> Result<(), Failure> {
+        let lacking = self.spend_up_to(wallet, amount, request).await?;
+        if lacking.is_zero() {
+            return Ok(());
+        }
+        let total = amount.checked_sub(&lacking).unwrap_or_default();
+        Err(format!(
+            "the account can spend only {} vNPT now",
+            api::exact(total)
+        ))
+    }
+
+    /// Have `request` spend UTXOs with at least `amount` tokens, as
+    /// [`Self::spend_tokens`] does, or all that the account can spend if they hold
+    /// less. Return how many tokens are lacking.
+    pub(crate) async fn spend_up_to(
+        &self,
+        wallet: &DappSession,
+        amount: NativeCurrencyAmount,
+        request: &mut api::TransactRequest,
+    ) -> Result<NativeCurrencyAmount, Failure> {
         let utxos: Vec<api::DappUtxo> = call(wallet, "dapp_utxos", json!([])).await?;
         let mut utxos: Vec<_> = utxos
             .into_iter()
@@ -373,15 +417,15 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
             total = total.checked_add(&tokens).ok_or("too many tokens")?;
             request.inputs.push(id);
         }
-        let rest = total
-            .checked_sub(&amount)
-            .ok_or_else(|| format!("the account can spend only {} vNPT now", api::exact(total)))?;
+        let Some(rest) = total.checked_sub(&amount) else {
+            return Ok(amount.checked_sub(&total).unwrap_or_default());
+        };
         if !rest.is_zero() {
             request.outputs.push(api::Output::Change {
                 coins: vec![self.token(rest)],
             });
         }
-        Ok(())
+        Ok(NativeCurrencyAmount::zero())
     }
 
     async fn deposit(&self, account: u32, request: AmountRequest) -> Result<api::Asked, Failure> {
@@ -419,9 +463,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
         // The lock is held until the vault is recorded as spent, so that no other
         // withdrawal chooses it.
         let mut inner = self.inner.lock().await;
-        if !inner.is_synced {
-            return Err("still looking for the vaults on the chain".to_owned());
-        }
+        inner.check_synced()?;
         self.forget_decided(&mut inner).await;
         let excluded = inner.spending.values().map(|(_, vault)| *vault).collect();
         let (vaults, _) = inner.driver.state();
@@ -485,18 +527,29 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
     }
 
     /// Ask the wallet for `request`, and give it the vault type script's witness.
-    async fn ask_for(
+    pub(crate) async fn ask_for(
         &self,
         wallet: &DappSession,
         request: api::TransactRequest,
     ) -> Result<Digest, Failure> {
-        let drafted: api::Drafted = call(wallet, "dapp_transact", request).await?;
+        let drafted = call(wallet, "dapp_transact", request).await?;
+        self.complete(wallet, drafted).await
+    }
+
+    /// Give the wallet the vault type script's witness for `drafted`, if a coin of
+    /// the transaction names that type script.
+    pub(crate) async fn complete(
+        &self,
+        wallet: &DappSession,
+        drafted: api::Drafted,
+    ) -> Result<Digest, Failure> {
         let id = drafted.id;
         let given = match self.witness(&drafted) {
             Ok(witness) => {
+                let witnesses = witness.iter().map(|witness| witness.encode().into());
                 let request = api::ProveRequest {
                     id,
-                    witnesses: vec![witness.encode().into()],
+                    witnesses: witnesses.collect(),
                 };
                 call::<Value>(wallet, "dapp_prove", request).await
             }
@@ -512,10 +565,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
         Ok(id)
     }
 
-    fn witness(
-        &self,
-        drafted: &api::Drafted,
-    ) -> Result<neptune_consensus::type_scripts::TypeScriptAndWitness, Failure> {
+    fn witness(&self, drafted: &api::Drafted) -> Result<Option<TypeScriptAndWitness>, Failure> {
         let malformed = |error| format!("the wallet's draft is malformed: {error}");
         let kernel = TransactionKernel::decode(&drafted.kernel.0)
             .map_err(|error| malformed(error.to_string()))?;
@@ -523,9 +573,12 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
             .map_err(|error| malformed(error.to_string()))?;
         let outputs = SaltedUtxos::decode(&drafted.salted_outputs.0)
             .map_err(|error| malformed(error.to_string()))?;
-        Ok(self
-            .vault
-            .type_script_and_witness(&kernel, &inputs, &outputs))
+        let is_named = Utxo::type_script_hashes(inputs.utxos.iter().chain(&outputs.utxos))
+            .contains(&self.vault.hash());
+        Ok(is_named.then(|| {
+            self.vault
+                .type_script_and_witness(&kernel, &inputs, &outputs)
+        }))
     }
 
     async fn balance(&self, account: u32) -> Result<[Balance; 1], Failure> {
@@ -618,12 +671,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Answerer for VaultService<C> {
                 let api::DescribeRequest { coins } = parse(params)?;
                 json!(self.describe(&coins))
             }
-            _ => {
-                return Err(daemon::Failure::new(
-                    daemon::Failure::METHOD_NOT_FOUND,
-                    format!("there is no method {method}"),
-                ))
-            }
+            _ => self.call_bid(account, method, params).await?,
         })
     }
 }
@@ -638,7 +686,7 @@ fn largest(vaults: &OpenVaults, excluded: &HashSet<AbsoluteIndexSet>) -> NativeC
         .unwrap_or_else(NativeCurrencyAmount::zero)
 }
 
-fn positive(amount: RpcNativeCurrencyAmount) -> Result<NativeCurrencyAmount, Failure> {
+pub(crate) fn positive(amount: RpcNativeCurrencyAmount) -> Result<NativeCurrencyAmount, Failure> {
     if amount.0 > NativeCurrencyAmount::zero() {
         Ok(amount.0)
     } else {
@@ -646,7 +694,7 @@ fn positive(amount: RpcNativeCurrencyAmount) -> Result<NativeCurrencyAmount, Fai
     }
 }
 
-fn with_note(note: String) -> api::TransactRequest {
+pub(crate) fn with_note(note: String) -> api::TransactRequest {
     api::TransactRequest {
         inputs: vec![],
         foreign_inputs: vec![],
@@ -659,7 +707,7 @@ fn with_note(note: String) -> api::TransactRequest {
 
 /// The result of a method of `neptune-defi-wallet`'s, or why there is none, for the
 /// user.
-async fn call<R: DeserializeOwned>(
+pub(crate) async fn call<R: DeserializeOwned>(
     wallet: &DappSession,
     method: &str,
     params: impl Serialize,

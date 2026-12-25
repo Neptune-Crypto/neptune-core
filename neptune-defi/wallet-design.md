@@ -845,8 +845,7 @@ open it; a hardware wallet reveals the secret then.
 
 For an 18-word phrase too, a hash-lock secret does not follow from the dapp
 key, so a dapp that leaks an order's key does not leak the power to cancel the
-order. `sofun-design.md` still derives it from the order key, and changes with
-step 14.
+order.
 
 A session proves who wrote each message but does not encrypt it (§4.2), and
 `neptune-defi` passes a dapp's messages on. So `neptune-defi` can read the secrets
@@ -934,6 +933,10 @@ chain again, from a height the user can give, and withdraws nothing until it
 reached the tip. It also forgets which vaults its unconfirmed transactions
 spend, so a withdrawal after a restart may choose such a vault, and then only
 one of the two transactions can be confirmed.
+
+The methods `bid_*` place, cancel, claim and list the account's SOFuN orders in the
+same way. `neptune-sofun` keeps one thing about them on disk, the index of the next
+order (`sofun-design.md`).
 
 ## 5. Transactions
 

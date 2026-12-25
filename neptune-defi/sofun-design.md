@@ -577,7 +577,7 @@ the offsets of every field the two have in common, rather than the body itself.
 `G` = 1 week and `K` = 26. `G` sets the proposer's overshoot: at most two weeks
 on top of the three years, one step for quantization and one for §4.6's
 headroom. `K` sets shelf life, because the grid is anchored at order creation —
-the proposer takes `D₀` to be the first grid point at or after
+the proposer takes `D₀` to be
 `placement + 3 years`, and the order is fillable only while
 `D_max ≥ t + 3 years` (§4.6), which is `(K−1)·G` ≈ six months from placement.
 Six months is generous for the purpose. An order that has gone unfilled that
@@ -718,9 +718,8 @@ different pair, a different schema, and a body without the three grid fields.
 
 **Place.** Proposer builds a transaction that outputs the order UTXO holding
 `X` vNPT, depositing NPT into a new vault for whatever part of `X` they do not
-already hold as vNPT (§4.11), and attaches the order announcement. The
-proposer precomputes the `K` candidate addition records `AR(D₀ + k·G)` and adds
-them to a watch set.
+already hold as vNPT (§4.11), and attaches the order announcement. `D₀` is
+the time of placing plus three years.
 
 **Cancel.** Proposer spends the order UTXO via path (a) and pays the `X` vNPT
 to themselves, withdrawing them as NPT in the same transaction if they wish.
@@ -739,84 +738,68 @@ whose reward output still counts toward the mandatory lock, with a margin
 ordinary transaction, never the coinbase transaction: the vault input carries
 NPT, and in a coinbase transaction half of it would have to be time-locked.
 
-**Claim.** The proposer's wallet, the defi wallet, matches a block's addition
-records against the watch set, hits one, recovers `k` and hence the full reward UTXO, and registers
-it as an `ExpectedUtxo` (`neptune-wallet/src/expected_utxo.rs`). A wallet that
-has lost that state recovers the same thing from its seed (§4.5).
+**Claim.** `neptune-sofun` follows every order on the chain. When a block spends
+one, it compares the block's addition records with the order's `K` candidates
+`AR(D₀ + k·G)`. The order was filled if and only if one of them is there, which
+gives `k` and hence the full reward UTXO. Once `D₀ + k·G` has passed, the
+proposer spends the reward with the order's cancel secret (§4.5).
 
 **Expire.** There is no expiry mechanism. Orders become uneconomic as `D_max`
 approaches (§4.6) and can be cancelled at leisure.
 
 ### 4.5 Deriving an order, and recovering one from the seed alone
 
-`ExpectedUtxo` is a convenience that is allowed to fail. It is wallet-local
-state, and a wallet restored from its seed has none of it
-(`neptune-wallet/src/expected_utxo.rs:26-31`). What is not allowed to fail is
-recovery from the seed, which for ordinary incoming UTXOs means deterministic
-key derivation plus a scan for announcements that a *future* key decrypts, the
-counter advancing whenever one does
-(`neptune-wallet/src/scan_mode_configuration.rs:5-14`). A reward has no address
-and no encrypted notification, so that recogniser does not apply to it, and the
-question is whether anything replaces it.
-
-Something does, and it is simpler, because an order is *published*. **Everything
-per-order comes from one derivation index.** The proposer takes index `i` from
-the defi wallet's seed manager, which wraps `neptune-core`'s `WalletEntropy`
-for an 18-word phrase and an account's viewing entropy for a 24-word one
-(`wallet-design.md`). Index `i` gives two things: an order key `key_i`, derived
-the ordinary way — `Tip5::hash_varlen(entropy ‖ [FLAG, i])`, as
-`neptune-wallet/src/wallet_entropy.rs:101-113` does, with a flag of its own —
-and the cancel secret `s_i`. For an 18-word phrase, `s_i` is the 32
-little-endian bytes of the first four elements of `H(key_i ‖ <secret domain>)`.
-For a 24-word phrase, `s_i` is the hash-lock secret at index `i` for SHA3-256
-and the purpose `"sofun"`, the key of the BIP-32 node
-`m/44'/C'/a'/2'/0'/enc("sofun")/i'`, which the hardware wallet derives and does
-not hand out; it hands out `c_i = SHA3-256(s_i)`. From these:
+An order has an index `i` in the account that places it. The defi wallet gives
+`neptune-sofun` two things at `i`, for a phrase of 18 words and for one of 24
+alike (`wallet-design.md`): the dapp key `key_i`, and the image
+`c_i = SHA3-256(s_i)` of the hash-lock secret `s_i`, for SHA3-256 and the purpose
+`"sofun"`. The secret `s_i` itself is the cancel secret, and `neptune-sofun` asks
+for it only to cancel the order or to claim its reward. The order's four digests
+are:
 
 ```
-cancel_post_image        =  H(c_i),  c_i = SHA3-256(s_i)
+cancel_post_image        =  H(c_i)
 reward_lock_script_hash  =  hash of the hash lock on cancel_post_image
-reward_receiver_digest   =  H(key_i's receiver preimage)
-seed                     =  H(key_i ‖ <public-seed domain>)
+reward_receiver_digest   =  H(H(key_i ‖ "reward"))
+seed                     =  H(key_i ‖ "seed")
 ```
+
+where each string stands for its ASCII bytes read as one big-endian integer, and
+`H(key_i ‖ "reward")` is the reward's receiver preimage. An order is the
+account's own if and only if all four of its digests are those of one index.
 
 **The reward is locked by the same secret as the cancel path.** Its lock script
 is the cancel path alone: divine `s`, and assert that `H(SHA3-256(s))` is the
 cancel post-image. An order is either cancelled or filled in full, never both
 and never in part (§3), so at most one of the two locks is ever opened, and
 one secret serves both. The reward thus needs no key that authorizes spending,
-which a 24-word account's seed manager does not have. Its receiver digest still
-comes from `key_i`, since a receiver preimage only lets the wallet compute the
-reward's removal record and authorizes nothing. Spending a reward costs one
-proof at padded height 2^18, three years after the fill. The direction of the
-last derivation is the point: the public seed comes from the key, never the key
-from the seed.
+which `neptune-defi-wallet` does not have for a 24-word phrase. The receiver
+preimage only lets `neptune-sofun` compute the reward's removal record, which
+tells whether the reward is claimed, and authorizes nothing. Spending a reward
+costs one proof at padded height 2^18.
 
-Recovery is a scan over public data.
+**Recovery takes the phrase and the chain, and nothing else.** An announcement
+holds all of an order's terms, so one pass over the chain finds every order,
+whoever placed it, and how each was closed. `neptune-sofun` then derives the
+digests of index 0, 1, 2 and so on, until the last 100 of them belong to no order
+on the chain. An order is found if and only if no 100 consecutive indices before
+its own are without one.
 
-1. Derive the cancel post-images up to the last known index plus a lookahead,
-   from the `c_i` a hardware wallet hands out for a 24-word phrase, and collect
-   them into a set.
-2. One pass over the chain's announcements — flag 1000, body decodes,
-   `cancel_post_image` in the set. Each hit is one of the wallet's own orders,
-   and advances the index counter exactly as an observed self-payment does
-   today.
-3. The announcement carries everything else, so the order UTXO can be rebuilt
-   and cancelled with `s_i`, and the `K` candidate addition records
-   recomputed.
-4. One pass for those addition records: a hit gives `k`, hence `D`, hence the
-   reward UTXO in full.
+**No index is used twice**, since two orders with one index have the same reward
+addition records (§7.1). `neptune-sofun` keeps the next index in a file, and writes
+it before it asks the defi wallet for the transaction. The index of a new order is
+the larger of the one in the file and the one after the last order on the chain.
+`neptune-sofun` places no order:
 
-Step 3 is where fixing `G` and `K` in the schema (§4.3) pays a second time. A
-grid whose step and count were the proposer's private choice would be per-order
-state that the seed does not carry and the announcement does not have to state,
-and recovery would need a durable record of it — which is precisely the kind of
-state that is allowed to fail.
+- while it has not read the chain up to the tip;
+- if there is no file and it did not read the chain from the first block, since
+  an earlier order may then have taken the index;
+- if 100 consecutive indices before the new one belong to no order on the chain,
+  since a recovery would not find the new order.
 
-So `K` rows of `ExpectedUtxo` per open order is the right answer to the
-watch-set question: 26 rows, written for speed, losable without consequence. No
-lighter-weight index is needed, because the mechanism that must not fail is not
-an index at all.
+An order that the user rejects leaves its index unused. The file does not protect
+from a second `neptune-sofun` that places orders with the same phrase elsewhere at
+the same time.
 
 ### 4.6 Which grid point the accepter picks
 
@@ -1760,10 +1743,9 @@ It should be, which is why the wallet must never construct that situation.*
 
 ### 7.2 Reorganizations
 
-A fill can be reorganized away. Both the order UTXO and the reward UTXO revert;
-the proposer must un-register the `ExpectedUtxo` and restore the order to its
-watch set. Standard reorg handling applies; nothing SOFuN-specific, but it needs
-a test.
+A fill can be reorganized away. Both the order UTXO and the reward UTXO revert.
+`neptune-sofun` rolls back to the last common block, which makes the order open
+again, and then reads the new blocks.
 
 ### 7.3 The order announcement is unauthenticated
 
@@ -1876,8 +1858,8 @@ any vault.
       reward, and a nonzero selector with a wrong secret fails with it
 - [x] Reward lock script: the SHA3-256 hash lock on the cancel post-image
       (`Sha3HashLock`), whose code is the cancel path's
-- [x] Cancel secret for an 18-word phrase from `key_i`, and post-images from
-      a hardware wallet's `c_i` for a 24-word one
+- [x] Cancel secret from the defi wallet's hash-lock secrets, for either
+      phrase length (§4.5)
 - [x] Fill cost remeasured: 851 cycles, as the selector keeps the hash out of
       the fill, but padded height 2^16, set by the program's length (§4.2);
       accepted
@@ -2004,26 +1986,28 @@ any vault.
       announcement whose randomnesses do not give the vault's addition record,
       a negative token, a vault under another lock script and a vault with a
       third coin rejected
-- [ ] `neptune-sofun`, plugged into the defi wallet, holds the vaults: it
+- [x] `neptune-sofun`, plugged into the defi wallet, holds the vaults: it
       registers the vault type scripts, answers the wallet's requests for
       their witnesses, tracks vault announcements, and withdraws from a vault
       chosen at random among those holding enough (`wallet-design.md`)
 
 ### Phase 3 — proposer side (plugged into the defi wallet)
-- [ ] Wallet API to place an order, depositing NPT for any vNPT it lacks in the
-      same transaction (§4.4)
-- [ ] Order key derived by the defi wallet's seed manager at an index, with a
-      flag of its own; freshness of the seed follows from the index rather
-      than from an RNG (§4.5, §7.1)
-- [ ] Randomnesses derived from the public seed, matching §4.3's three domains
-- [ ] Recovery test: wipe the wallet database, restore from the seed, and
-      recover both an open order and a filled one (§4.5)
-- [ ] `K` candidate addition records computed and added to the watch set
-- [ ] Watch-set hit recovers `k`, materializes the `ExpectedUtxo`, claims it
-- [ ] Watch set restored on reorg (§7.2)
-- [ ] Cancel path, optionally withdrawing the order's vNPT as NPT in the same
-      transaction (§4.4)
-- [ ] CLI / RPC surface
+- [x] `bid_place`: place an order, depositing NPT for any vNPT the account lacks
+      in the same transaction (§4.4)
+- [x] An order's digests from the dapp key and the hash-lock secret at one index
+      (§4.5), and no index used twice (§7.1)
+- [x] Randomnesses derived from the public seed, matching §4.3's three domains
+- [x] Recovery test: a new `neptune-sofun` without the index file finds an open,
+      a cancelled and a filled order (§4.5)
+- [x] A fill recognised by the `K` candidate addition records, which gives `k`,
+      and undone on a reorganization (§7.2)
+- [x] `bid_cancel`, which returns the order's vNPT, and `bid_claim`, which refuses
+      while the reward is time-locked
+- [x] Commands in `neptune-defi-wallet-cli dapp sofun`
+- [ ] Withdrawing the order's vNPT as NPT in the transaction that cancels it (§4.4)
+- [ ] Naming the generation of an order, for one placed shortly before the next
+      halving
+- [ ] A fill and a claim with real proofs, which RegTest does not make
 
 ### Phase 4 — release
 - [ ] User guide under `docs/src/user-guides/`

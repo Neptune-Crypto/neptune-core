@@ -296,7 +296,7 @@ pub enum LockHash {
 }
 
 impl LockHash {
-    fn code(self) -> u32 {
+    pub fn code(self) -> u32 {
         match self {
             Self::Sha3_256 => 0,
         }
