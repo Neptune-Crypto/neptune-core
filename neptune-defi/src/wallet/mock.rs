@@ -1,9 +1,11 @@
-//! A stand-in for `neptune-defi-wallet` that answers the user's clients from
-//! made-up accounts, without a node, so that a client can be tried by hand. It
-//! speaks the real handshake and takes the real proofs of the password, and
+//! A stand-in for `neptune-defi-wallet` that answers a user's client from
+//! made-up accounts, without a node, so that the client can be tried by hand. It
+//! runs in the client's process, and speaks the real handshake and takes the real proofs of the password, and
 //! `neptune-sofun` is connected to account 0 from the start. What it is asked to
 //! do it does at once: a transaction is queued and stays queued.
 
+use std::io;
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -26,6 +28,7 @@ use super::api;
 use super::api::TransactionStatus;
 use super::approval::Approver;
 use super::client;
+use super::client::UserClient;
 use super::daemon::parse;
 use super::daemon::Failure;
 use super::daemon::NoParams;
@@ -42,29 +45,29 @@ const HEIGHT: u64 = 31_337;
 /// The dapp that is connected at the start.
 const SOFUN: &str = "neptune-sofun";
 
-/// Answer the user's clients on `listener`, which prove that they know `cookie`,
-/// as `neptune-defi-wallet` on `network` would. If `password` is given, what
-/// spends takes it. This does not end.
-pub async fn serve(
-    listener: TcpListener,
-    cookie: Cookie,
-    network: Network,
-    password: Option<&str>,
-) {
-    let mock = Arc::new(Mock::new(network, password));
-    loop {
-        let Ok((mut stream, _)) = listener.accept().await else {
-            continue;
-        };
+/// A connection to a stand-in for `neptune-defi-wallet` on `network`, which
+/// this starts in this process, on a free port of 127.0.0.1. If `password` is
+/// given, what spends takes it.
+pub async fn start(network: Network, password: Option<String>) -> io::Result<UserClient> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let address = listener.local_addr()?;
+    let cookie: Cookie = rand::random();
+    let mock = Arc::new(Mock::new(network, password.as_deref()));
+    tokio::spawn(serve(listener, cookie, mock));
+    UserClient::connect(address, &cookie).await
+}
+
+/// Answer the clients on `listener` that prove that they know `cookie`. This
+/// prints nothing, since it shares the terminal with the client.
+async fn serve(listener: TcpListener, cookie: Cookie, mock: Arc<Mock>) {
+    while let Ok((mut stream, _)) = listener.accept().await {
         let mock = mock.clone();
         tokio::spawn(async move {
-            if let Err(reason) = client::admit(&mut stream, &cookie).await {
-                eprintln!("neptune-defi-wallet-mock: refused a client: {reason}");
+            if client::admit(&mut stream, &cookie).await.is_err() {
                 return;
             }
             let mut stream = BufReader::new(stream);
             while let Ok(Some(line)) = read_line(&mut stream).await {
-                eprintln!("neptune-defi-wallet-mock: {line}");
                 if send(&mut stream, &mock.respond(&line)).await.is_err() {
                     return;
                 }

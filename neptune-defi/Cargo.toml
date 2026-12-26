@@ -27,19 +27,15 @@ arbitrary-impls = [
 # in place of `neptune-core`
 test-stand-in = []
 
-# builds `neptune-defi-wallet-mock`, which answers the user's clients from
-# made-up accounts, without a node, so that a client can be tried by hand
+# gives `neptune-defi-wallet-cli` the flag --mock, with which it answers itself
+# from made-up accounts, without neptune-defi-wallet or a node, so that it can
+# be tried by hand
 mock = []
 
 [[bin]]
 name = "neptune-core-stand-in"
 path = "src/bin/neptune-core-stand-in.rs"
 required-features = ["test-stand-in"]
-
-[[bin]]
-name = "neptune-defi-wallet-mock"
-path = "src/bin/neptune-defi-wallet-mock.rs"
-required-features = ["mock"]
 
 [dependencies]
 arbitrary = { version = "1.4.1", features = ["derive"], optional = true }

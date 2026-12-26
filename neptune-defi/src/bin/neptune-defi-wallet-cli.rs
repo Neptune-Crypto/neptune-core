@@ -60,6 +60,17 @@ struct Args {
     #[clap(long, default_value_t = api::DEFAULT_PORT)]
     port: u16,
 
+    /// Answer from made-up accounts in this process, without
+    /// neptune-defi-wallet or a node, to try the client by hand.
+    #[cfg(feature = "mock")]
+    #[clap(long)]
+    mock: bool,
+
+    /// With --mock, make what spends take this password.
+    #[cfg(feature = "mock")]
+    #[clap(long, requires = "mock", value_name = "PASSWORD")]
+    mock_password: Option<String>,
+
     /// The account that the command is about.
     #[clap(long, default_value = "0", global = true)]
     account: u32,
@@ -320,9 +331,19 @@ fn message(error: CallError) -> Box<dyn Error> {
     .into()
 }
 
+/// The connection to `neptune-defi-wallet`, or with --mock to a stand-in.
+async fn open(args: &Args) -> Result<UserClient, Box<dyn Error>> {
+    #[cfg(feature = "mock")]
+    if args.mock {
+        let password = args.mock_password.clone();
+        return Ok(neptune_defi::wallet::mock::start(args.network, password).await?);
+    }
+    let data_directory = DataDirectory::get(args.data_dir.clone(), args.network)?;
+    Ok(UserClient::open(&data_directory, args.port).await?)
+}
+
 async fn run(args: Args) -> Result<(), Box<dyn Error>> {
-    let data_directory = DataDirectory::get(args.data_dir, args.network)?;
-    let client = Client(UserClient::open(&data_directory, args.port).await?);
+    let client = Client(open(&args).await?);
     let fee = |fee: Option<NativeCurrencyAmount>| fee.map(RpcNativeCurrencyAmount::from);
     let account = args.account;
 
