@@ -267,7 +267,7 @@ impl Client {
             .find(|method| method.name == *name)
             .ok_or_else(|| format!("{dapp} has no command {name}; `dapp {dapp}` shows them"))?;
         let request = api::AskDappRequest {
-            params: method.read(typed, network)?,
+            params: method.read_in_order(typed, network)?,
             dapp,
             account,
             method: method.name,
@@ -275,6 +275,7 @@ impl Client {
         let result = self.ask_dapp(&request).await?;
         match method.result {
             MethodResult::Rows(fields) => print!("{}", methods::show(&fields, &result)?),
+            MethodResult::Record(fields) => print!("{}", methods::show_record(&fields, &result)?),
             MethodResult::Transaction => {
                 let api::Asked { id } = serde_json::from_value(result)?;
                 match self.pending(id).await? {

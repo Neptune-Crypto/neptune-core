@@ -1,21 +1,25 @@
 //! What a dapp says about its own methods, so that a client can offer them
-//! without knowing the dapp.
+//! without knowing the dapp. `neptune-defi-wallet` describes its own methods the
+//! same way, for the screens that clients draw.
 //!
 //! A dapp registers a [`Method`] for each of its operations. From these alone a
 //! client reads the parameters that the user typed and shows the result. All of it
 //! is in the dapp's words, so it is checked when it is registered, and a result
 //! loses its control characters before the user sees it.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
 use neptune_primitives::network::Network;
+use neptune_primitives::timestamp::Timestamp;
 use neptune_rpc_api::model::common::RpcNativeCurrencyAmount;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::json;
 use serde_json::Map;
 use serde_json::Value;
+use tasm_lib::prelude::Digest;
 
 use super::api;
 use super::build::Recipient;
@@ -24,7 +28,7 @@ use super::build::Recipient;
 const MAX_METHODS: usize = 100;
 
 /// The most parameters that a method may have, and the most fields that a row of
-/// its result may.
+/// its result may, counting those of the lists inside it.
 const MAX_FIELDS: usize = 20;
 
 /// The longest name of a method or of a field.
@@ -34,7 +38,7 @@ const MAX_NAME: usize = 64;
 const MAX_TEXT: usize = 200;
 
 /// The type of a parameter, or of a field of a result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FieldType {
     /// A string that counts nau, which the user reads and types in coins.
@@ -48,15 +52,36 @@ pub enum FieldType {
 
     /// Any other string.
     Text,
+
+    /// A [`Timestamp`], which the user reads as a date. It is shown, never typed.
+    Date,
+
+    /// A [`Digest`], which the user reads and types in hex.
+    Hash,
+
+    /// `true` or `false`.
+    Boolean,
+
+    /// A list of objects with these fields, none of which is a list itself.
+    Rows(Vec<Field>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Field {
+    /// The field's name. That of a result's field may be a path, names joined by
+    /// dots, which reaches into objects: `status.state` is the field `state` of
+    /// the field `status`.
     pub name: String,
 
     #[serde(rename = "type")]
     pub field_type: FieldType,
+
+    /// Whether a parameter may be left out, which it is if the user types
+    /// nothing. A result's field is not shown if it is absent or null, whether
+    /// or not it is optional.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
 }
 
 impl Field {
@@ -64,6 +89,14 @@ impl Field {
         Self {
             name: name.to_owned(),
             field_type,
+            optional: false,
+        }
+    }
+
+    pub fn optional(name: &str, field_type: FieldType) -> Self {
+        Self {
+            optional: true,
+            ..Self::new(name, field_type)
         }
     }
 }
@@ -75,12 +108,15 @@ pub enum MethodResult {
     /// An [`Asked`](api::Asked), the transaction that the dapp asked for.
     Transaction,
 
+    /// One object with these fields.
+    Record(Vec<Field>),
+
     /// A list of objects with these fields. A field may be null, or absent.
     Rows(Vec<Field>),
 }
 
 /// One of a dapp's own methods, which the user's client calls with
-/// `defi_askDapp`.
+/// `defi_askDapp`, or one of `neptune-defi-wallet`'s, which it calls directly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Method {
@@ -89,7 +125,7 @@ pub struct Method {
     /// What the method does, in one line.
     pub help: String,
 
-    /// The parameters, all of them required, which the method takes as an object.
+    /// The parameters, which the method takes as an object.
     #[serde(default)]
     pub params: Vec<Field>,
 
@@ -101,6 +137,14 @@ pub struct Method {
     pub only_reads: bool,
 }
 
+/// What the user typed for one parameter: text, or, for a parameter of type
+/// [`Rows`](FieldType::Rows), the text typed for each field of each row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Typed {
+    Text(String),
+    Rows(Vec<HashMap<String, String>>),
+}
+
 impl Method {
     /// The method's name and parameters, as the user types them.
     pub fn usage(&self) -> String {
@@ -108,27 +152,40 @@ impl Method {
         [self.name.clone()].into_iter().chain(params).collect()
     }
 
+    /// The parameters that the user typed, by name, as the method takes them. An
+    /// optional parameter typed as nothing is left out.
+    pub fn read(&self, typed: &HashMap<String, Typed>, network: Network) -> Result<Value, String> {
+        read_fields(&self.params, typed, network).map(Value::Object)
+    }
+
     /// The parameters that the user typed, in order, as the method takes them.
-    pub fn read(&self, typed: &[String], network: Network) -> Result<Value, String> {
+    pub fn read_in_order(&self, typed: &[String], network: Network) -> Result<Value, String> {
         if typed.len() != self.params.len() {
             return Err(format!("usage: {}", self.usage()));
         }
-        let mut params = Map::new();
-        for (param, typed) in self.params.iter().zip(typed) {
-            let value = match param.field_type {
-                FieldType::Amount => api::parse_amount(typed)
-                    .map(|amount| json!(RpcNativeCurrencyAmount::from(amount))),
-                FieldType::Address => Recipient::parse(typed, network).map(|_| json!(typed)),
-                FieldType::Integer => typed
-                    .parse::<u64>()
-                    .map(|integer| json!(integer))
-                    .map_err(|error| error.to_string()),
-                FieldType::Text => Ok(json!(typed)),
+        let names = self.params.iter().map(|param| param.name.clone());
+        let typed = names.zip(typed.iter().cloned().map(Typed::Text)).collect();
+        self.read(&typed, network)
+    }
+
+    /// The parameters that a client fills in for the user, which the user may
+    /// change. A parameter named `account` is the account `account` that the
+    /// user selected, and one with the name of a field of `row`, the row that
+    /// the user selected, takes that field's value.
+    pub fn filled(&self, account: u32, row: Option<&Map<String, Value>>) -> HashMap<String, Typed> {
+        let mut typed = HashMap::new();
+        for param in &self.params {
+            let value = match param.name.as_str() {
+                "account" => Some(account.to_string()),
+                name => row
+                    .and_then(|row| row.get(name))
+                    .and_then(|value| shown(&param.field_type, value)),
             };
-            let value = value.map_err(|error| format!("{}: {error}", param.name))?;
-            params.insert(param.name.clone(), value);
+            if let Some(value) = value {
+                typed.insert(param.name.clone(), Typed::Text(value));
+            }
         }
-        Ok(Value::Object(params))
+        typed
     }
 
     /// Check that the method can be offered to the user, and make its help fit to
@@ -142,21 +199,55 @@ impl Method {
                 ))
             }
             MethodResult::Transaction => &vec![],
-            MethodResult::Rows(fields) => fields,
+            MethodResult::Record(fields) | MethodResult::Rows(fields) => fields,
         };
-        check_names([&self.name])?;
-        for fields in [&self.params, fields] {
-            if fields.len() > MAX_FIELDS {
+        check_names([&self.name], false)?;
+        for (fields, are_results) in [(&self.params, false), (fields, true)] {
+            let inner = fields.iter().map(|field| match &field.field_type {
+                FieldType::Rows(fields) => fields.len(),
+                _ => 0,
+            });
+            if fields.len() + inner.sum::<usize>() > MAX_FIELDS {
                 return Err(format!(
                     "the method {} has more than {MAX_FIELDS} parameters or fields",
                     self.name
                 ));
             }
-            check_names(fields.iter().map(|field| &field.name))?;
+            check_fields(fields, are_results)?;
         }
         self.help = plain(&self.help);
         Ok(())
     }
+}
+
+/// Check that `fields`, a method's parameters or the fields of its result, as
+/// `are_results` says, can be typed or shown.
+fn check_fields(fields: &[Field], are_results: bool) -> Result<(), String> {
+    check_names(fields.iter().map(|field| &field.name), are_results)?;
+    for field in fields {
+        match &field.field_type {
+            FieldType::Date if !are_results => {
+                return Err(format!(
+                    "the parameter {} is a date, which is not typed",
+                    field.name
+                ))
+            }
+            FieldType::Rows(inner) => {
+                if inner
+                    .iter()
+                    .any(|inner| matches!(inner.field_type, FieldType::Rows(_)))
+                {
+                    return Err(format!(
+                        "the field {} has lists inside its rows",
+                        field.name
+                    ));
+                }
+                check_fields(inner, are_results)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The methods `methods` as a client can offer them, or why it cannot.
@@ -167,18 +258,26 @@ pub fn checked(mut methods: Vec<Method>) -> Result<Vec<Method>, String> {
     for method in &mut methods {
         method.check()?;
     }
-    check_names(methods.iter().map(|method| &method.name))?;
+    check_names(methods.iter().map(|method| &method.name), false)?;
     Ok(methods)
 }
 
-/// Check that `names` are distinct, and each fit to be typed and shown.
-fn check_names<'a>(names: impl IntoIterator<Item = &'a String>) -> Result<(), String> {
-    let mut seen = HashSet::new();
-    for name in names {
-        let is_name = (1..=MAX_NAME).contains(&name.len())
+/// Check that `names` are distinct, and each fit to be typed and shown. A name
+/// may be a path, names joined by dots, if and only if `paths`.
+fn check_names<'a>(names: impl IntoIterator<Item = &'a String>, paths: bool) -> Result<(), String> {
+    let is_name = |name: &str| {
+        !name.is_empty()
             && name
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    };
+    let mut seen = HashSet::new();
+    for name in names {
+        let is_name = name.len() <= MAX_NAME
+            && match paths {
+                true => name.split('.').all(is_name),
+                false => is_name(name),
+            };
         if !is_name {
             return Err(format!(
                 "a method's or field's name has 1 to {MAX_NAME} letters, digits and \
@@ -193,37 +292,150 @@ fn check_names<'a>(names: impl IntoIterator<Item = &'a String>) -> Result<(), St
     Ok(())
 }
 
+/// The parameters `fields` from what the user typed, `typed`.
+fn read_fields(
+    fields: &[Field],
+    typed: &HashMap<String, Typed>,
+    network: Network,
+) -> Result<Map<String, Value>, String> {
+    if let Some(name) = typed
+        .keys()
+        .find(|name| !fields.iter().any(|field| field.name == **name))
+    {
+        return Err(format!("there is no parameter {}", plain(name)));
+    }
+    let mut params = Map::new();
+    for field in fields {
+        let typed = typed.get(&field.name);
+        let is_blank = match typed {
+            None => true,
+            Some(Typed::Text(text)) => text.is_empty(),
+            Some(Typed::Rows(_)) => false,
+        };
+        if is_blank && field.optional {
+            continue;
+        }
+        let value = match (&field.field_type, typed) {
+            (_, None) => Err("missing".to_owned()),
+            (FieldType::Rows(fields), Some(Typed::Rows(rows))) => rows
+                .iter()
+                .map(|row| {
+                    let row = row
+                        .iter()
+                        .map(|(name, text)| (name.clone(), Typed::Text(text.clone())))
+                        .collect();
+                    read_fields(fields, &row, network).map(Value::Object)
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(Value::Array),
+            (field_type, Some(Typed::Text(text))) => read_one(field_type, text, network),
+            (_, Some(Typed::Rows(_))) => Err("takes text, not rows".to_owned()),
+        };
+        let value = value.map_err(|error| format!("{}: {error}", field.name))?;
+        params.insert(field.name.clone(), value);
+    }
+    Ok(params)
+}
+
+/// The value of type `field_type` that the user typed as `typed`.
+fn read_one(field_type: &FieldType, typed: &str, network: Network) -> Result<Value, String> {
+    match field_type {
+        FieldType::Amount => {
+            api::parse_amount(typed).map(|amount| json!(RpcNativeCurrencyAmount::from(amount)))
+        }
+        FieldType::Address => Recipient::parse(typed, network).map(|_| json!(typed)),
+        FieldType::Integer => typed
+            .parse::<u64>()
+            .map(|integer| json!(integer))
+            .map_err(|error| error.to_string()),
+        FieldType::Text => Ok(json!(typed)),
+        FieldType::Hash => Digest::try_from_hex(typed)
+            .map(|digest| json!(digest))
+            .map_err(|error| error.to_string()),
+        FieldType::Boolean => typed
+            .parse::<bool>()
+            .map(|boolean| json!(boolean))
+            .map_err(|_| "neither true nor false".to_owned()),
+        FieldType::Date | FieldType::Rows(_) => Err("is not typed as text".to_owned()),
+    }
+}
+
+/// `value`, of type `field_type`, as text for the user; none if it is not of that
+/// type, or is a list.
+fn shown(field_type: &FieldType, value: &Value) -> Option<String> {
+    match field_type {
+        FieldType::Amount => serde_json::from_value::<RpcNativeCurrencyAmount>(value.clone())
+            .ok()
+            .map(|amount| api::exact(NativeCurrencyAmount::from(amount))),
+        FieldType::Address => value.as_str().map(printable),
+        FieldType::Integer => value.as_u64().map(|integer| integer.to_string()),
+        FieldType::Text => value.as_str().map(plain),
+        FieldType::Date => serde_json::from_value::<Timestamp>(value.clone())
+            .ok()
+            .map(|timestamp| timestamp.standard_format()),
+        FieldType::Hash => serde_json::from_value::<Digest>(value.clone())
+            .ok()
+            .map(|digest| digest.to_hex()),
+        FieldType::Boolean => value.as_bool().map(|boolean| boolean.to_string()),
+        FieldType::Rows(_) => None,
+    }
+}
+
+/// The value at `path`, names joined by dots, in `object`.
+fn at<'a>(object: &'a Map<String, Value>, path: &str) -> Option<&'a Value> {
+    let mut names = path.split('.');
+    let first = object.get(names.next()?)?;
+    names.try_fold(first, |value, name| value.get(name))
+}
+
+fn malformed() -> String {
+    "the result is not what its method's description says".to_owned()
+}
+
 /// The rows `result`, whose fields are `fields`, as text for the user: one line
 /// for each field, and an empty line between two rows.
 pub fn show(fields: &[Field], result: &Value) -> Result<String, String> {
-    let malformed = || "the dapp's result is not what it registered".to_owned();
+    show_rows(fields, result, "")
+}
+
+/// The object `result`, whose fields are `fields`, as text for the user: one line
+/// for each field.
+pub fn show_record(fields: &[Field], result: &Value) -> Result<String, String> {
+    show_object(fields, result, "")
+}
+
+/// As [`show`], each line after `indent`.
+fn show_rows(fields: &[Field], rows: &Value, indent: &str) -> Result<String, String> {
+    let rows = rows.as_array().ok_or_else(malformed)?;
+    let rows = rows.iter().map(|row| show_object(fields, row, indent));
+    Ok(rows.collect::<Result<Vec<_>, _>>()?.join("\n"))
+}
+
+/// As [`show_record`], each line after `indent`. A list is shown under its name,
+/// indented further.
+fn show_object(fields: &[Field], object: &Value, indent: &str) -> Result<String, String> {
+    let object = object.as_object().ok_or_else(malformed)?;
     let width = fields.iter().map(|field| field.name.len()).max();
     let width = width.unwrap_or(0) + 1;
-    let mut rows = vec![];
-    for row in result.as_array().ok_or_else(malformed)? {
-        let row = row.as_object().ok_or_else(malformed)?;
-        let mut lines = String::new();
-        for field in fields {
-            let value = match row.get(&field.name) {
-                None | Some(Value::Null) => continue,
-                Some(value) => value,
-            };
-            let shown = match field.field_type {
-                FieldType::Amount => {
-                    let amount: Option<RpcNativeCurrencyAmount> =
-                        serde_json::from_value(value.clone()).ok();
-                    amount.map(|amount| api::exact(NativeCurrencyAmount::from(amount)))
-                }
-                FieldType::Address => value.as_str().map(printable),
-                FieldType::Integer => value.as_u64().map(|integer| integer.to_string()),
-                FieldType::Text => value.as_str().map(plain),
-            };
-            let name = format!("{}:", field.name);
-            lines += &format!("{name:width$} {}\n", shown.ok_or_else(malformed)?);
+    let mut lines = String::new();
+    for field in fields {
+        let value = match at(object, &field.name) {
+            None | Some(Value::Null) => continue,
+            Some(value) => value,
+        };
+        let name = format!("{}:", field.name);
+        match &field.field_type {
+            FieldType::Rows(fields) => {
+                lines += &format!("{indent}{name}\n");
+                lines += &show_rows(fields, value, &format!("{indent}  "))?;
+            }
+            field_type => {
+                let shown = shown(field_type, value).ok_or_else(malformed)?;
+                lines += &format!("{indent}{name:width$} {shown}\n");
+            }
         }
-        rows.push(lines);
     }
-    Ok(rows.join("\n"))
+    Ok(lines)
 }
 
 /// `text`, which a dapp wrote, without characters that move the cursor or reorder
@@ -258,7 +470,7 @@ mod tests {
     fn method(params: &[(&str, FieldType)], result: MethodResult) -> Method {
         let params = params
             .iter()
-            .map(|(name, field_type)| Field::new(name, *field_type));
+            .map(|(name, field_type)| Field::new(name, field_type.clone()));
         Method {
             name: "do_it".to_owned(),
             help: "Do it.".to_owned(),
@@ -285,7 +497,7 @@ mod tests {
 
         let key = GenerationSpendingKey::derive_from_seed(Digest::default());
         let address = key.to_address().to_bech32m(NETWORK).unwrap();
-        let read = |typed: [&str; 4]| method.read(&typed.map(str::to_owned), NETWORK);
+        let read = |typed: [&str; 4]| method.read_in_order(&typed.map(str::to_owned), NETWORK);
         let half = NativeCurrencyAmount::coins(1).half().to_nau().to_string();
         let largest = u64::MAX.to_string();
         let expected = json!({
@@ -302,7 +514,9 @@ mod tests {
             let error = read(typed).unwrap_err();
             assert!(error.starts_with(&format!("{name}: ")), "{error}");
         }
-        let error = method.read(&["1".to_owned()], NETWORK).unwrap_err();
+        let error = method
+            .read_in_order(&["1".to_owned()], NETWORK)
+            .unwrap_err();
         assert!(error.contains(&method.usage()), "{error}");
     }
 
@@ -386,5 +600,171 @@ mod tests {
         ] {
             assert!(show(&fields, &wrong).is_err(), "{wrong}");
         }
+    }
+
+    /// The types added for `neptune-defi-wallet`'s own methods are read and shown,
+    /// a list is read row by row and shown under its name, a path reaches into
+    /// objects, and an optional parameter typed as nothing is left out.
+    #[test]
+    fn records_lists_and_paths_are_read_and_shown() {
+        let row_fields = vec![
+            Field::new("id", FieldType::Hash),
+            Field::new("status.state", FieldType::Text),
+        ];
+        let fields = [
+            Field::new("at", FieldType::Date),
+            Field::new("isSynced", FieldType::Boolean),
+            Field::new("items", FieldType::Rows(row_fields)),
+        ];
+        let id = Digest::default().to_hex();
+        let at = Timestamp::now();
+        let record = json!({
+            "at": at,
+            "isSynced": true,
+            "items": [{ "id": id, "status": { "state": "queued" } }, { "id": id }],
+        });
+        let expected = format!(
+            "at:       {}\nisSynced: true\nitems:\n  id:           {id}\n  \
+             status.state: queued\n\n  id:           {id}\n",
+            at.standard_format()
+        );
+        assert_eq!(Ok(expected), show_record(&fields, &record));
+        for wrong in [
+            json!([]),
+            json!({ "at": "now" }),
+            json!({ "isSynced": 1 }),
+            json!({ "items": [{ "id": "xyz" }] }),
+            json!({ "items": {} }),
+        ] {
+            assert!(show_record(&fields, &wrong).is_err(), "{wrong}");
+        }
+
+        let payment = vec![
+            Field::new("note", FieldType::Text),
+            Field::new("allow", FieldType::Boolean),
+        ];
+        let method = method(
+            &[
+                ("payments", FieldType::Rows(payment)),
+                ("id", FieldType::Hash),
+            ],
+            MethodResult::Record(vec![]),
+        );
+        let mut method = method;
+        method
+            .params
+            .push(Field::optional("fee", FieldType::Amount));
+        let row = |note: &str, allow: &str| {
+            HashMap::from([
+                ("note".to_owned(), note.to_owned()),
+                ("allow".to_owned(), allow.to_owned()),
+            ])
+        };
+        let typed = |rows, id: &str, fee: &str| {
+            HashMap::from([
+                ("payments".to_owned(), Typed::Rows(rows)),
+                ("id".to_owned(), Typed::Text(id.to_owned())),
+                ("fee".to_owned(), Typed::Text(fee.to_owned())),
+            ])
+        };
+        let read = method.read(
+            &typed(vec![row("a", "true"), row("b", "false")], &id, ""),
+            NETWORK,
+        );
+        let expected = json!({
+            "payments": [{ "note": "a", "allow": true }, { "note": "b", "allow": false }],
+            "id": id,
+        });
+        assert_eq!(Ok(expected), read);
+        let read = method.read(&typed(vec![], &id, "1"), NETWORK).unwrap();
+        assert_eq!(
+            json!(NativeCurrencyAmount::coins(1).to_nau().to_string()),
+            read["fee"]
+        );
+
+        for (typed, name) in [
+            (typed(vec![row("a", "yes")], &id, ""), "payments"),
+            (typed(vec![], "xyz", ""), "id"),
+            (
+                HashMap::from([("id".to_owned(), Typed::Text(id.clone()))]),
+                "payments",
+            ),
+        ] {
+            let error = method.read(&typed, NETWORK).unwrap_err();
+            assert!(error.starts_with(&format!("{name}: ")), "{error}");
+        }
+        let mut unknown = typed(vec![], &id, "");
+        unknown.insert("fees".to_owned(), Typed::Text("1".to_owned()));
+        assert!(method.read(&unknown, NETWORK).is_err());
+    }
+
+    /// A list inside a list's rows, a path as a parameter's name, and a date as
+    /// a parameter are refused, and so are too many fields, counting those of
+    /// the lists. A path as a result's field's name is accepted.
+    #[test]
+    fn what_a_client_cannot_type_or_show_is_refused() {
+        let rows = |fields| FieldType::Rows(fields);
+        let text = |name: &str| Field::new(name, FieldType::Text);
+        let offered = |params: Vec<Field>, result: Vec<Field>| {
+            let method = Method {
+                params,
+                ..method(&[], MethodResult::Record(result))
+            };
+            checked(vec![method]).is_ok()
+        };
+        assert!(offered(vec![], vec![text("status.state")]));
+        assert!(!offered(vec![text("status.state")], vec![]));
+        assert!(!offered(vec![], vec![text("status..state")]));
+        assert!(!offered(vec![Field::new("at", FieldType::Date)], vec![]));
+        assert!(offered(vec![], vec![Field::new("at", FieldType::Date)]));
+        let list = Field::new("list", rows(vec![text("a")]));
+        assert!(offered(vec![list.clone()], vec![list.clone()]));
+        let nested = Field::new("nested", rows(vec![list]));
+        assert!(!offered(vec![nested.clone()], vec![]));
+        assert!(!offered(vec![], vec![nested]));
+        let wide = |count: usize| {
+            let inner = (0..count).map(|i| text(&format!("f{i}"))).collect();
+            vec![Field::new("list", rows(inner))]
+        };
+        assert!(offered(wide(MAX_FIELDS - 1), vec![]));
+        assert!(!offered(wide(MAX_FIELDS), vec![]));
+        assert!(!offered(vec![], wide(MAX_FIELDS)));
+    }
+
+    /// The account and the fields of the selected row fill the parameters of
+    /// their names, as the user would type them.
+    #[test]
+    fn the_account_and_the_selected_row_fill_parameters() {
+        let method = method(
+            &[
+                ("account", FieldType::Integer),
+                ("bid", FieldType::Integer),
+                ("amount", FieldType::Amount),
+                ("note", FieldType::Text),
+            ],
+            MethodResult::Transaction,
+        );
+        let amount = NativeCurrencyAmount::coins(5).half().to_nau().to_string();
+        let row = json!({ "bid": 7, "amount": amount, "other": 1 });
+        let filled = method.filled(3, row.as_object());
+        let text = |text: &str| Typed::Text(text.to_owned());
+        let expected = HashMap::from([
+            ("account".to_owned(), text("3")),
+            ("bid".to_owned(), text("7")),
+            ("amount".to_owned(), text("2.5")),
+        ]);
+        assert_eq!(expected, filled);
+        assert_eq!(
+            HashMap::from([("account".to_owned(), text("0"))]),
+            method.filled(0, None)
+        );
+
+        let mut typed = filled;
+        typed.insert("note".to_owned(), text("n"));
+        let read = method.read(&typed, NETWORK).unwrap();
+        assert_eq!(
+            json!({ "account": 3, "bid": 7, "amount": amount, "note": "n" }),
+            read
+        );
     }
 }

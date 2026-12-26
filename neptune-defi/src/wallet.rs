@@ -10,6 +10,7 @@ pub mod keys;
 pub mod methods;
 pub mod prove;
 pub mod scan;
+pub mod screens;
 pub mod session;
 pub mod signing;
 pub mod state;

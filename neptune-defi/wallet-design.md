@@ -1275,6 +1275,7 @@ marked P are called through `defi_withPassword` if there is a password:
 | `defi_connections` | | the connections, each with its type scripts, its methods and whether it is always allowed |
 | `defi_pending` | | the transactions that wait for approval, each as §4.4 describes, with its MAST hash |
 | `defi_approve` | an id and a MAST hash (P) | as `defi_send` |
+| `defi_screens` | an account | the screens of §6.1: the wallet's, then one for each dapp connected to the account |
 | `defi_passwordNonce` | | a nonce, the salt and the rounds |
 | `defi_withPassword` | a nonce, a method, its parameters and a proof | the result of the method |
 

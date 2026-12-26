@@ -1,0 +1,626 @@
+//! The screens that a user's client draws, in the terminal or as a web page,
+//! from this description alone.
+//!
+//! A screen is a list of methods that a client shows together: optionally a view,
+//! a method that only reads, which the client calls when the screen opens and
+//! whose result it shows, and actions, which the user starts after typing their
+//! parameters. `neptune-defi-wallet` describes its own screens here, and a dapp's
+//! screen follows from the methods that the dapp registered.
+//!
+//! Approving a dapp's transaction is not drawn from a screen. Each client shows a
+//! waiting transaction in its own fixed words, since it is what the account pays.
+
+use serde::Deserialize;
+use serde::Serialize;
+
+use super::api;
+use super::methods::Field;
+use super::methods::FieldType;
+use super::methods::Method;
+use super::methods::MethodResult;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Screen {
+    pub name: String,
+
+    /// What the screen is for, in one line.
+    pub help: String,
+
+    /// The dapp whose methods these are, which the client calls through
+    /// `defi_askDapp`; none for `neptune-defi-wallet`'s own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dapp: Option<String>,
+
+    /// The method that the client calls, without typed parameters, when the
+    /// screen opens.
+    #[serde(default)]
+    pub view: Option<Method>,
+
+    pub actions: Vec<Method>,
+}
+
+/// The screen of the dapp of `connection`. Its view is the first of the dapp's
+/// methods that only reads and takes no parameter, if there is one, and its
+/// actions are the others.
+pub fn dapp_screen(connection: &api::ConnectedDapp) -> Screen {
+    let mut actions = connection.methods.clone();
+    let view = actions
+        .iter()
+        .position(|method| method.only_reads && method.params.is_empty())
+        .map(|index| actions.remove(index));
+    Screen {
+        name: connection.dapp.clone(),
+        help: format!("What {} can do", connection.dapp),
+        dapp: Some(connection.dapp.clone()),
+        view,
+        actions,
+    }
+}
+
+/// The screens of `neptune-defi-wallet`'s own methods.
+pub fn wallet_screens() -> Vec<Screen> {
+    use FieldType::Address;
+    use FieldType::Amount;
+    use FieldType::Boolean;
+    use FieldType::Date;
+    use FieldType::Hash;
+    use FieldType::Integer;
+    use FieldType::Rows;
+    use FieldType::Text;
+    let field = Field::new;
+    let account = || field("account", Integer);
+    let fee = || Field::optional("fee", Amount);
+    let none = || MethodResult::Record(vec![]);
+    let method = |name: &str, help: &str, params, result, only_reads| Method {
+        name: name.to_owned(),
+        help: help.to_owned(),
+        params,
+        result,
+        only_reads,
+    };
+    let screen = |name: &str, help: &str, view, actions| Screen {
+        name: name.to_owned(),
+        help: help.to_owned(),
+        dapp: None,
+        view,
+        actions,
+    };
+    let sent = || {
+        MethodResult::Record(vec![
+            field("id", Hash),
+            field("fee", Amount),
+            field("retirement", Date),
+        ])
+    };
+    let other_coins = |name: &str| {
+        field(
+            name,
+            Rows(vec![
+                field("description", Text),
+                field("typeScriptHash", Hash),
+            ]),
+        )
+    };
+    let cancel = || {
+        method(
+            "defi_cancel",
+            "Drop a transaction that was not submitted",
+            vec![field("id", Hash)],
+            none(),
+            false,
+        )
+    };
+
+    vec![
+        screen(
+            "Accounts",
+            "The accounts, and the NPT that each can spend now",
+            Some(method(
+                "defi_accounts",
+                "Show the accounts",
+                vec![],
+                MethodResult::Rows(vec![
+                    field("account", Integer),
+                    field("label", Text),
+                    field("available", Amount),
+                ]),
+                true,
+            )),
+            vec![
+                method(
+                    "defi_createAccount",
+                    "Create an account",
+                    vec![field("label", Text)],
+                    MethodResult::Record(vec![field("account", Integer)]),
+                    false,
+                ),
+                method(
+                    "defi_labelAccount",
+                    "Give the account a label",
+                    vec![account(), field("label", Text)],
+                    none(),
+                    false,
+                ),
+            ],
+        ),
+        screen(
+            "Balance",
+            "What the account holds",
+            Some(method(
+                "defi_balance",
+                "Show the account's balance",
+                vec![account()],
+                MethodResult::Record(vec![
+                    field("available", Amount),
+                    field("timeLocked", Amount),
+                    field("unconfirmed", Amount),
+                    field("withOtherCoins", Amount),
+                    other_coins("otherCoins"),
+                ]),
+                true,
+            )),
+            vec![
+                method(
+                    "defi_receivingAddress",
+                    "Show an address to receive a payment",
+                    vec![account()],
+                    MethodResult::Record(vec![field("address", Address)]),
+                    true,
+                ),
+                method(
+                    "defi_consolidate",
+                    "Join the account's UTXOs into one",
+                    vec![fee(), account()],
+                    sent(),
+                    false,
+                ),
+            ],
+        ),
+        screen(
+            "Send",
+            "Pay addresses from the account",
+            None,
+            vec![method(
+                "defi_send",
+                "Send NPT",
+                vec![
+                    field(
+                        "payments",
+                        Rows(vec![field("address", Address), field("amount", Amount)]),
+                    ),
+                    fee(),
+                    account(),
+                ],
+                sent(),
+                false,
+            )],
+        ),
+        screen(
+            "History",
+            "What the account received, and the transactions it made",
+            Some(method(
+                "defi_history",
+                "Show the account's history",
+                vec![Field::optional("page", Integer), account()],
+                MethodResult::Record(vec![
+                    field(
+                        "received",
+                        Rows(vec![
+                            field("amount", Amount),
+                            field("block.height", Integer),
+                            field("spentIn.height", Integer),
+                            field("releaseDate", Date),
+                            field("isChange", Boolean),
+                        ]),
+                    ),
+                    field(
+                        "transactions",
+                        Rows(vec![
+                            field("id", Hash),
+                            field("dapp", Text),
+                            field("fee", Amount),
+                            field("timestamp", Date),
+                            field("retirement", Date),
+                            field("status.state", Text),
+                            field("status.block.height", Integer),
+                            field("status.reason", Text),
+                        ]),
+                    ),
+                ]),
+                true,
+            )),
+            vec![cancel()],
+        ),
+        screen(
+            "Approvals",
+            "The dapps' transactions that wait for approval",
+            Some(method(
+                "defi_pending",
+                "Show the transactions that wait for approval",
+                vec![],
+                MethodResult::Rows(vec![
+                    field("id", Hash),
+                    field("dapp", Text),
+                    field("account", Integer),
+                    field("summary.netNpt", Amount),
+                    field("summary.fee", Amount),
+                    field("expires", Date),
+                    field("note", Text),
+                ]),
+                true,
+            )),
+            vec![cancel()],
+        ),
+        screen(
+            "Dapps",
+            "The dapps connected, and what each may do",
+            Some(method(
+                "defi_connections",
+                "Show the dapps connected",
+                vec![],
+                MethodResult::Rows(vec![
+                    field("dapp", Text),
+                    field("account", Integer),
+                    field("alwaysAllowed", Boolean),
+                ]),
+                true,
+            )),
+            vec![
+                method(
+                    "defi_connect",
+                    "Let a dapp use the account",
+                    vec![field("dapp", Text), account()],
+                    MethodResult::Record(vec![field("tokenFile", Text)]),
+                    false,
+                ),
+                method(
+                    "defi_disconnect",
+                    "End a dapp's connection to the account",
+                    vec![field("dapp", Text), account()],
+                    none(),
+                    false,
+                ),
+                method(
+                    "defi_alwaysAllow",
+                    "Let a dapp spend without approval, or no longer",
+                    vec![field("dapp", Text), account(), field("allow", Boolean)],
+                    none(),
+                    false,
+                ),
+            ],
+        ),
+        screen(
+            "Status",
+            "How far the wallet has caught up with the node",
+            Some(method(
+                "defi_status",
+                "Show the wallet's status",
+                vec![],
+                MethodResult::Record(vec![
+                    field("network", Text),
+                    field("block.height", Integer),
+                    field("nodeHeight", Integer),
+                    field("isSynced", Boolean),
+                    field("needsPassword", Boolean),
+                ]),
+                true,
+            )),
+            vec![method(
+                "defi_rescan",
+                "Scan the chain again",
+                vec![],
+                none(),
+                false,
+            )],
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
+    use neptune_primitives::network::Network;
+    use neptune_primitives::timestamp::Timestamp;
+    use neptune_wallet::address::generation_address::GenerationSpendingKey;
+    use serde::de::DeserializeOwned;
+    use serde_json::json;
+    use serde_json::Value;
+    use tasm_lib::prelude::Digest;
+
+    use super::*;
+    use crate::chain::BlockId;
+    use crate::standing_swap_order::sofun;
+    use crate::vault;
+    use crate::wallet::api::TransactionStatus;
+    use crate::wallet::daemon::NoParams;
+    use crate::wallet::methods::checked;
+    use crate::wallet::methods::show;
+    use crate::wallet::methods::show_record;
+    use crate::wallet::methods::Typed;
+
+    const NETWORK: Network = Network::RegTest;
+
+    fn every_method() -> Vec<Method> {
+        let screens = wallet_screens().into_iter();
+        screens
+            .flat_map(|screen| screen.view.into_iter().chain(screen.actions))
+            .collect()
+    }
+
+    fn connected(methods: Vec<Method>) -> api::ConnectedDapp {
+        api::ConnectedDapp {
+            dapp: "sofun".to_owned(),
+            account: 0,
+            type_scripts: vec![],
+            methods,
+            always_allowed: false,
+        }
+    }
+
+    /// Whether a method whose request type is `T` takes `params`.
+    fn takes<T: DeserializeOwned>(params: Value) -> Result<(), String> {
+        serde_json::from_value::<T>(params)
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    fn names(methods: &[Method]) -> Vec<&str> {
+        methods.iter().map(|method| method.name.as_str()).collect()
+    }
+
+    /// A dapp's view is the first of its methods that only reads and takes no
+    /// parameter, and its actions are the others, in order.
+    #[test]
+    fn a_dapps_screen_follows_from_its_methods() {
+        let sofun = [sofun::service::methods(), vault::service::methods()].concat();
+        let screen = dapp_screen(&connected(sofun));
+        assert_eq!(Some("sofun"), screen.dapp.as_deref());
+        assert_eq!("bid_list", screen.view.unwrap().name);
+        let actions = [
+            "bid_place",
+            "bid_cancel",
+            "bid_claim",
+            "vault_balance",
+            "vault_deposit",
+            "vault_withdraw",
+            "vault_send",
+        ];
+        assert_eq!(actions.to_vec(), names(&screen.actions));
+
+        let screen = dapp_screen(&connected(vault::service::methods()));
+        assert_eq!("vault_balance", screen.view.unwrap().name);
+
+        let mut methods = sofun::service::methods();
+        methods.retain(|method| method.name != "bid_list");
+        let screen = dapp_screen(&connected(methods.clone()));
+        assert_eq!(None, screen.view);
+        assert_eq!(methods, screen.actions);
+    }
+
+    /// The wallet's screens could be offered as a dapp's are, and every view
+    /// only reads.
+    #[test]
+    fn the_wallets_screens_can_be_offered() {
+        for screen in wallet_screens() {
+            let view = screen.view.clone().into_iter();
+            assert!(view.clone().all(|view| view.only_reads), "{}", screen.name);
+            let methods: Vec<_> = view.chain(screen.actions.clone()).collect();
+            assert_eq!(Ok(&methods), checked(methods.clone()).as_ref());
+        }
+    }
+
+    /// A value of each method's result type is shown by its description.
+    #[test]
+    fn each_result_is_shown_by_its_description() {
+        let amount = || NativeCurrencyAmount::coins(5).half().into();
+        let hash = Digest::default();
+        let now = Timestamp::now();
+        let block = BlockId {
+            height: 3u64.into(),
+            hash,
+        };
+        let sent = || {
+            json!(api::Sent {
+                id: hash,
+                fee: amount(),
+                retirement: Some(now)
+            })
+        };
+        let results = HashMap::from([
+            (
+                "defi_accounts",
+                json!([api::Account {
+                    account: 0,
+                    label: Some("main".to_owned()),
+                    available: amount(),
+                }]),
+            ),
+            (
+                "defi_createAccount",
+                json!(api::CreatedAccount { account: 1 }),
+            ),
+            (
+                "defi_balance",
+                json!(api::Balance {
+                    available: amount(),
+                    time_locked: amount(),
+                    unconfirmed: amount(),
+                    with_other_coins: amount(),
+                    other_coins: vec![api::OtherCoins {
+                        type_script_hash: hash,
+                        states: vec![],
+                        description: Some("12.5 vNPT".to_owned()),
+                    }],
+                }),
+            ),
+            (
+                "defi_receivingAddress",
+                json!(api::Receive {
+                    address: "nolgam1x".to_owned()
+                }),
+            ),
+            ("defi_consolidate", sent()),
+            ("defi_send", sent()),
+            (
+                "defi_history",
+                json!(api::History {
+                    received: vec![api::Received {
+                        amount: amount(),
+                        other_coins: vec![],
+                        block,
+                        spent_in: None,
+                        release_date: Some(now),
+                        is_change: true,
+                    }],
+                    transactions: vec![api::Transaction {
+                        id: hash,
+                        payments: vec![],
+                        dapp: Some("sofun".to_owned()),
+                        fee: amount(),
+                        timestamp: now,
+                        retirement: None,
+                        status: TransactionStatus::Confirmed { block },
+                    }],
+                }),
+            ),
+            (
+                "defi_pending",
+                json!([api::Pending {
+                    id: hash,
+                    mast_hash: hash,
+                    dapp: "sofun".to_owned(),
+                    account: 0,
+                    expires: now,
+                    summary: api::Summary {
+                        net_npt: amount(),
+                        fee: amount(),
+                        spent: vec![],
+                        returned: vec![],
+                        outputs: vec![],
+                        foreign_inputs: vec![],
+                    },
+                    note: Some("a bid".to_owned()),
+                }]),
+            ),
+            (
+                "defi_connections",
+                json!([api::ConnectedDapp {
+                    always_allowed: true,
+                    ..connected(vec![])
+                }]),
+            ),
+            (
+                "defi_connect",
+                json!(api::Connected {
+                    token_file: PathBuf::from("/token")
+                }),
+            ),
+            (
+                "defi_status",
+                json!(api::Status {
+                    network: NETWORK,
+                    block: Some(block),
+                    node_height: Some(4),
+                    is_synced: true,
+                    needs_password: false,
+                }),
+            ),
+        ]);
+        let mut shown = HashMap::new();
+        for method in every_method() {
+            let result = results.get(method.name.as_str()).cloned();
+            let result = result.unwrap_or(json!({}));
+            let text = match &method.result {
+                MethodResult::Record(fields) => show_record(fields, &result),
+                MethodResult::Rows(fields) => show(fields, &result),
+                MethodResult::Transaction => panic!("{} asks for a transaction", method.name),
+            };
+            let text = text.unwrap_or_else(|error| panic!("{}: {error}", method.name));
+            shown.insert(method.name, text);
+        }
+        for (name, expected) in [
+            ("defi_balance", "description:    12.5 vNPT"),
+            ("defi_history", "status.state:        confirmed"),
+            ("defi_history", "status.block.height: 3"),
+            ("defi_history", "isChange:       true"),
+            ("defi_pending", "summary.netNpt: 2.5"),
+            ("defi_status", "block.height:  3"),
+            ("defi_connect", "tokenFile: /token"),
+            ("defi_send", &format!("id:         {}", hash.to_hex())),
+        ] {
+            assert!(shown[name].contains(expected), "{name}:\n{}", shown[name]);
+        }
+    }
+
+    /// What the user typed, as a method's description reads it, is what the
+    /// method takes.
+    #[test]
+    fn each_method_takes_the_parameters_that_its_description_reads() {
+        let key = GenerationSpendingKey::derive_from_seed(Digest::default());
+        let address = key.to_address().to_bech32m(NETWORK).unwrap();
+        let hash = Digest::default().to_hex();
+        let sample = |field_type: &FieldType| match field_type {
+            FieldType::Amount => "1.5".to_owned(),
+            FieldType::Address => address.clone(),
+            FieldType::Integer => "1".to_owned(),
+            FieldType::Text => "x".to_owned(),
+            FieldType::Hash => hash.clone(),
+            FieldType::Boolean => "true".to_owned(),
+            FieldType::Date | FieldType::Rows(_) => unreachable!(),
+        };
+        for method in every_method() {
+            let typed = method.params.iter().map(|param| {
+                let typed = match &param.field_type {
+                    FieldType::Rows(fields) => Typed::Rows(vec![fields
+                        .iter()
+                        .map(|field| (field.name.clone(), sample(&field.field_type)))
+                        .collect()]),
+                    field_type => Typed::Text(sample(field_type)),
+                };
+                (param.name.clone(), typed)
+            });
+            let params = method.read(&typed.collect(), NETWORK).unwrap();
+            let taken = match method.name.as_str() {
+                "defi_createAccount" => takes::<api::CreateAccountRequest>(params),
+                "defi_labelAccount" => takes::<api::LabelAccountRequest>(params),
+                "defi_balance" | "defi_receivingAddress" => takes::<api::AccountRequest>(params),
+                "defi_consolidate" => takes::<api::ConsolidateRequest>(params),
+                "defi_send" => takes::<api::SendRequest>(params),
+                "defi_history" => takes::<api::HistoryRequest>(params),
+                "defi_cancel" => takes::<api::IdRequest>(params),
+                "defi_connect" | "defi_disconnect" => takes::<api::ConnectionRequest>(params),
+                "defi_alwaysAllow" => takes::<api::AlwaysAllowRequest>(params),
+                "defi_accounts" | "defi_pending" | "defi_connections" | "defi_status"
+                | "defi_rescan" => takes::<NoParams>(params),
+                name => panic!("no request type for {name}"),
+            };
+            assert_eq!(Ok(()), taken, "{}", method.name);
+        }
+    }
+
+    /// `defi_send` without a fee typed takes the default fee.
+    #[test]
+    fn a_fee_typed_as_nothing_is_the_default_fee() {
+        let [send] = wallet_screens()
+            .into_iter()
+            .find(|screen| screen.name == "Send")
+            .unwrap()
+            .actions
+            .try_into()
+            .unwrap();
+        let read = |fee: &str| {
+            let mut typed = send.filled(2, None);
+            typed.insert("payments".to_owned(), Typed::Rows(vec![]));
+            typed.insert("fee".to_owned(), Typed::Text(fee.to_owned()));
+            let params = send.read(&typed, NETWORK).unwrap();
+            serde_json::from_value::<api::SendRequest>(params).unwrap()
+        };
+        assert_eq!((None, 2), (read("").fee, read("").account));
+        let fee = Some(NativeCurrencyAmount::coins(1).half().into());
+        assert_eq!(fee, read("0.5").fee);
+    }
+}

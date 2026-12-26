@@ -121,7 +121,7 @@ pub struct Balance {
 }
 
 /// The methods of the service that the user calls.
-fn methods() -> Vec<Method> {
+pub(crate) fn methods() -> Vec<Method> {
     let amount = Field::new("amount", FieldType::Amount);
     let asks = |name: &str, help: &str, params| Method {
         name: name.to_owned(),
@@ -323,7 +323,9 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
         let registration = api::RegisterRequest {
             dapp: DAPP.to_owned(),
             type_scripts: vec![self.vault.hash()],
-            methods: [methods(), sofun::service::methods()].concat(),
+            // The bids come first, so that a client shows the list of them as
+            // the dapp's screen.
+            methods: [sofun::service::methods(), methods()].concat(),
         };
         let _: api::Registered = call(&wallet, "dapp_register", registration).await?;
         Ok(wallet)

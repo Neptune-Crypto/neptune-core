@@ -70,7 +70,11 @@ use neptune_defi::wallet::keys::LockHash;
 use neptune_defi::wallet::keys::Phrase;
 use neptune_defi::wallet::keys::SeedManager;
 use neptune_defi::wallet::keys::StoredNode;
+use neptune_defi::wallet::methods::Method;
+use neptune_defi::wallet::methods::MethodResult;
 use neptune_defi::wallet::scan::Scanner;
+use neptune_defi::wallet::screens::wallet_screens;
+use neptune_defi::wallet::screens::Screen;
 use neptune_defi::wallet::session;
 use neptune_defi::wallet::session::Answerer;
 use neptune_defi::wallet::session::Asker;
@@ -915,6 +919,72 @@ async fn requests_without_the_cookie_and_malformed_ones_are_refused() {
     let named = json!({ "payments": [{ "address": elsewhere(), "amount": amount }] });
     let _: api::Sent = wallet.ok("defi_send", named).await;
     assert_eq!(1, wallet.transactions().await.len());
+}
+
+/// `defi_screens` gives the wallet's screens, then one for each dapp connected
+/// to the account, and the wallet answers every method on its own screens.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_screens_are_the_wallets_and_those_of_the_dapps_connected() {
+    let setup = Setup::new().await;
+    let driver = Driver::new(Accounts::single(setup.scanner()), 10);
+    let wallet = InProcess::new(&setup, driver, setup.data_dir.join("state")).await;
+    wallet.follow().await;
+
+    let dapp = wallet.connect(DAPP, 0).await;
+    let list = Method {
+        name: "list".to_owned(),
+        help: "List".to_owned(),
+        params: vec![],
+        result: MethodResult::Rows(vec![]),
+        only_reads: true,
+    };
+    let act = Method {
+        name: "act".to_owned(),
+        result: MethodResult::Transaction,
+        only_reads: false,
+        ..list.clone()
+    };
+    let registration = api::RegisterRequest {
+        dapp: DAPP.to_owned(),
+        type_scripts: vec![Vault::vnpt().hash()],
+        methods: vec![act.clone(), list.clone()],
+    };
+    let _: api::Registered = dapp.ok("dapp_register", json!(registration)).await;
+    let _idle = wallet.connect("idle", 0).await;
+
+    let screens: Vec<Screen> = wallet.ok("defi_screens", json!({ "account": 0 })).await;
+    let names: Vec<_> = screens.iter().map(|screen| screen.name.as_str()).collect();
+    let expected = [
+        "Accounts",
+        "Balance",
+        "Send",
+        "History",
+        "Approvals",
+        "Dapps",
+        "Status",
+        DAPP,
+        "idle",
+    ];
+    assert_eq!(expected.to_vec(), names);
+    assert_eq!(wallet_screens(), screens[..7]);
+    let screen = |dapp: &str, view, actions| Screen {
+        name: dapp.to_owned(),
+        help: format!("What {dapp} can do"),
+        dapp: Some(dapp.to_owned()),
+        view,
+        actions,
+    };
+    assert_eq!(screen(DAPP, Some(list), vec![act]), screens[7]);
+    assert_eq!(screen("idle", None, vec![]), screens[8]);
+    let others: Vec<Screen> = wallet.ok("defi_screens", json!([1])).await;
+    assert_eq!(wallet_screens(), others);
+
+    let wallets = screens[..7].iter();
+    let methods = wallets.flat_map(|screen| screen.view.iter().chain(&screen.actions));
+    for method in methods {
+        let error = wallet.refused(&method.name, json!("not parameters")).await;
+        assert_eq!(-32602, error.code(), "{}: {error:?}", method.name);
+    }
 }
 
 /// The name of the test's dapp, whose type script is vNPT's.

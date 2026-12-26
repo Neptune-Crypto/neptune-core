@@ -57,6 +57,7 @@ use super::methods::plain;
 use super::prove::prove;
 use super::prove::submit;
 use super::prove::SubmitError;
+use super::screens;
 use super::session;
 use super::session::Answerer;
 use super::session::Asker;
@@ -1137,6 +1138,16 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
             "defi_pending" => {
                 let NoParams {} = parse(params)?;
                 json!(self.pending().await)
+            }
+            "defi_screens" => {
+                let api::AccountRequest { account } = parse(params)?;
+                let connections = self.connections().await.into_iter();
+                let dapps = connections.filter(|connection| connection.account == account);
+                let dapps = dapps.map(|connection| screens::dapp_screen(&connection));
+                json!(screens::wallet_screens()
+                    .into_iter()
+                    .chain(dapps)
+                    .collect::<Vec<_>>())
             }
             "defi_approve" => {
                 let request = parse(params)?;
