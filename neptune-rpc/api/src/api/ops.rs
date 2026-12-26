@@ -251,6 +251,8 @@ pub enum RpcMethods {
     ResetRelayReservations,
     #[namespace(Namespace::Network)]
     NetworkOverview,
+    #[namespace(Namespace::Network)]
+    Peers,
 }
 
 #[cfg(test)]

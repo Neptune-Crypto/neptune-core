@@ -990,4 +990,12 @@ pub trait RpcApi: Sync + Send {
         &self,
         _request: NetworkOverviewRequest,
     ) -> RpcResult<NetworkOverviewResponse>;
+
+    /// The peers that the node is connected to, each with the block that it
+    /// last claimed as its tip. A peer's tip is what it announced in its
+    /// handshake or in a notification of a new block, and is not checked.
+    async fn peers(&self) -> RpcResult<PeersResponse> {
+        self.peers_call(PeersRequest {}).await
+    }
+    async fn peers_call(&self, request: PeersRequest) -> RpcResult<PeersResponse>;
 }

@@ -868,3 +868,51 @@ pub struct RpcNetworkOverview {
 pub struct NetworkOverviewResponse {
     pub network_overview: RpcNetworkOverview,
 }
+
+#[derive(Clone, Copy, Debug, Serialize_tuple, Deserialize_tuple)]
+#[serde(rename_all = "camelCase")]
+pub struct PeersRequest {}
+
+/// The block that a peer last claimed as the tip of its chain, in its handshake
+/// or in a notification of a new block. The claim is not checked.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcPeerTip {
+    /// The block's digest, unknown until the peer notifies a block, since its
+    /// handshake gives only the block's header.
+    pub digest: Option<Digest>,
+    pub height: RpcBlockHeight,
+}
+
+/// RPC representation of a connected peer. The libp2p types are rendered to
+/// their string forms, as in [`RpcNetworkOverview`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcPeer {
+    pub peer_id: String,
+
+    /// The address of the connection. For a peer that connected to this node,
+    /// its port is usually not one that the peer listens on.
+    pub address: String,
+
+    /// The address where the peer accepts connections, if it does.
+    pub listen_address: Option<String>,
+
+    /// Whether the peer connected to this node, rather than the other way.
+    pub inbound: bool,
+    pub connected_since: Timestamp,
+
+    /// The version of neptune-core that the peer reports.
+    pub version: String,
+    pub is_archival: bool,
+
+    /// The peer's standing now. The higher, the better.
+    pub standing: i32,
+    pub tip: RpcPeerTip,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeersResponse {
+    pub peers: Vec<RpcPeer>,
+}
