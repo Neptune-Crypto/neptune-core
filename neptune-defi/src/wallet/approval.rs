@@ -116,7 +116,7 @@ impl Approver {
         Ok(Self::with_salt(salt, password))
     }
 
-    fn with_salt(salt: [u8; KEY_FILE_SALT_LEN], password: &str) -> Self {
+    pub(super) fn with_salt(salt: [u8; KEY_FILE_SALT_LEN], password: &str) -> Self {
         Self {
             key: ApprovalKey::derive(password, &salt, KEY_FILE_PBKDF2_ROUNDS),
             salt,

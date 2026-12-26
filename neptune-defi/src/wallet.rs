@@ -8,6 +8,8 @@ pub mod client;
 pub mod daemon;
 pub mod keys;
 pub mod methods;
+#[cfg(feature = "mock")]
+pub mod mock;
 pub mod prove;
 pub mod scan;
 pub mod screens;
