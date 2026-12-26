@@ -1149,10 +1149,10 @@ A *user's client* is a program with which the user operates
 ```
 browser page
      |  HTTP
-web server      desktop wallet      neptune-defi-wallet-cli
-     |                 |                 |
-     +-----------------+-----------------+
-                       |  127.0.0.1:9803
+web server      neptune-defi-wallet-cli
+     |                 |
+     +--------+--------+
+              |  127.0.0.1:9803
 neptune-defi-wallet ------ neptune-defi ------ neptune-sofun
                     plugin              plugin  \--- other dapps
 ```
@@ -1339,6 +1339,130 @@ typing the phrase and its password into the terminal, at
 `neptune-defi-wallet --import-phrase`, after which the password is typed at
 every start (§2.2). The daemon holds the accounts of the phrase that was typed in,
 if there is one, and otherwise those of `neptune-core`'s phrase.
+
+### 6.1 Screens
+
+A *screen* is a list of methods that a user's client shows together. It is
+data, which `neptune-defi-wallet` hands out: a name, a line of help, optionally a
+*view*, and a list of *actions*. The view is a method that only reads. The client
+calls it when the screen opens, and shows its result. An action is a method that
+the user starts after typing its parameters. One description of the screens is
+drawn by two clients: one in the terminal, and one as a web page.
+
+Each method is described as a dapp describes its own (`Method`, of
+`dapp_register`), with these additions:
+
+- A result may be a `record`, one object with fields, beside `rows` and
+  `transaction`.
+- A field may be of type `rows`, with fields of its own: a list of objects inside
+  a parameter or a result. Its fields are not of type `rows`.
+- A field may be `optional`. The client leaves it out if the user types nothing.
+- A field may be of type `date`, `hash` or `boolean`.
+- A field's name may be a path, names joined by dots, which reaches into an
+  object: `status.state` is the field `state` of the field `status`.
+
+A client fills in the parameters by these rules, the same for every method:
+
+- A parameter named `account` is not typed. It is the account that the user
+  selected.
+- A parameter that has the name of a field of the row that the user selected in
+  the view takes that field's value, which the user may change. So `bid_cancel`
+  takes `bid` from the selected row of `bid_list`.
+- The view is called with no typed parameter: with `account`, and without the
+  optional ones.
+
+A client calls a dapp's method through `defi_askDapp`, and the wallet's own
+directly. If the call is refused because it takes the password, the client asks
+for it and calls again through `defi_withPassword`. So no description says which
+method takes the password: `neptune-defi-wallet` decides, as before.
+
+Approving is the one thing not drawn from a screen. What the user approves is
+what the account pays, so each client shows a waiting transaction in its own
+fixed words, as the command-line client does, and then calls `defi_approve`. It
+does so after an action whose result is `transaction`, and when the user selects a
+row of the screen whose view is `defi_pending`.
+
+`defi_screens` takes an account and returns its screens: those of the wallet, then
+one for each dapp connected to the account. A dapp's screen follows from what the
+dapp registered. Its name is the dapp's, its view is the first of its methods that
+only reads and takes no parameter, if there is one, and its actions are the
+others. Dapps register nothing new.
+
+| Screen | View | Actions |
+|---|---|---|
+| Accounts | `defi_accounts` | `defi_createAccount`, `defi_labelAccount` |
+| Balance | `defi_balance` | `defi_receivingAddress`, `defi_consolidate` |
+| Send | | `defi_send` |
+| History | `defi_history` | `defi_cancel` |
+| Approvals | `defi_pending` | `defi_cancel` |
+| Dapps | `defi_connections` | `defi_connect`, `defi_disconnect`, `defi_alwaysAllow` |
+| Status | `defi_status` | `defi_rescan` |
+
+```
+{"method":"defi_screens","params":{"account":0}}
+{"result":[
+  {"name":"Balance","help":"…",
+   "view":{"name":"defi_balance","help":"…","onlyReads":true,
+           "params":[{"name":"account","type":"integer"}],
+           "result":{"record":[{"name":"available","type":"amount"},…,
+             {"name":"otherCoins","type":{"rows":[{"name":"description",
+               "type":"text","optional":true},…]}}]}},
+   "actions":[…]},
+  …,
+  {"name":"neptune-sofun","dapp":"neptune-sofun",
+   "view":{"name":"bid_list",…},
+   "actions":[{"name":"bid_cancel",…,"params":[{"name":"bid","type":"integer"}],
+               "result":"transaction"},…]}]}
+```
+
+**The terminal client** is `neptune-defi-wallet-cli ui`, drawn with `ratatui`,
+which the workspace has already. The screens are listed on the left, the selected
+screen's view on the right, and its actions below it. The line commands stay as
+they are.
+
+**The web client** is a page that the web server of §6 serves: one HTML file and
+one script, compiled into the web server, with no build step and no framework.
+The web server is `neptune-defi-wallet-web`, written with `axum`, which the
+workspace has already. It draws nothing itself: it relays.
+
+At its start the web server takes a key B of 32 random bytes and opens the link
+`http://127.0.0.1:9805/#<B in hex>`. The port is fixed. A port chosen at random
+would not keep another program from it, since there are only 65,536 ports to
+try. The page reads B after the `#` and removes it from the address bar. The
+web server answers these requests, and refuses every request whose `Host` is not
+`127.0.0.1:9805`:
+
+- `GET /` and `GET /page.js`: the page. Neither holds a secret. Both carry the
+  header `Content-Security-Policy: default-src 'self'`, so no other script runs,
+  and the page puts a dapp's text into the document as text, never as HTML.
+- `GET /nonce`: a nonce M of 16 random bytes, which works once and for 60 seconds.
+- `POST /rpc`: one JSON-RPC request, with the headers `X-Nonce`, which is M, and
+  `X-Proof`, which is HMAC-SHA256 under B of M in lowercase hex, a newline, and
+  the body. The web server refuses the request unless its `Origin` is
+  `http://127.0.0.1:9805`, M is one it gave and has not taken back, and the proof
+  is right. It takes M back whether or not the proof is right. Then it opens a
+  connection to `neptune-defi-wallet`, as any user's client does, sends the
+  request on one line, and returns the response.
+
+A proof under B goes with every request, rather than a cookie, so the browser
+attaches no credential by itself to a request that another page makes.
+
+```
+browser page               web server                 neptune-defi-wallet
+   |-- GET / --------------->|                              |
+   |<- page -----------------|                              |
+   |   reads B after the #   |                              |
+   |-- GET /nonce ---------->|                              |
+   |<- M --------------------|                              |
+   |-- POST /rpc: M, proof,  |                              |
+   |   defi_screens -------->|-- handshake, defi_screens -->|
+   |<- screens --------------|<- screens -------------------|
+   |   draws the screens     |                              |
+   |-- (M', proof) defi_send>|-- defi_send ---------------->|
+   |<- refused: password ----|<- refused: password ---------|
+   |-- (M'') defi_passwordNonce, then (M''') defi_withPassword,
+   |   relayed as above      |                              |
+```
 
 ## 7. Plugins asking each other, and SOFuN
 
@@ -1539,6 +1663,34 @@ Each phase ends with its tests passing and is committed separately.
     only.
 15. **Coin type.** Freeze `C` at the coin type the SLIP-44 registry assigns,
     1031 (§2.4). Test: a phrase's secrets equal fixed vectors.
+16. **Screens** (§6.1). The additions to `Method`, and `defi_screens`. Tests:
+    `defi_screens` gives the wallet's screens, then one for each connected
+    dapp, and the view of `neptune-sofun`'s is `bid_list`; a dapp without a
+    method that only reads and takes no parameter has a screen without a view;
+    `neptune-defi-wallet` answers every method on a screen; a value of each
+    result type is shown by its description without an error, and parameters
+    read by each description are taken by the method; a field of the selected
+    row fills the parameter of its name, and `account` is never typed; an
+    optional field typed as nothing is left out; a registration with rows
+    inside rows is refused.
+17. **The terminal client** (§6.1). Tests, on `ratatui`'s test backend: fixed
+    screens and results draw a fixed buffer; a dapp's text draws without its
+    control and reordering characters; the values typed in a form give the
+    parameters that `Method::read` gives; a call refused for the password is
+    made again through `defi_withPassword`; an action whose result is
+    `transaction` shows the waiting transaction in the client's fixed words
+    before it calls `defi_approve`.
+18. **The web client** (§6.1). Tests: a request with another `Host`, and a
+    `POST` with another `Origin` or none, are refused; a request without a
+    proof, with a wrong one, with the proof of another body, with a nonce used
+    already or older than 60 seconds, is refused, and its nonce is taken back
+    all the same; a request with a right proof reaches `neptune-defi-wallet`
+    on one line and its response returns unchanged; a proof of the password
+    passes through unchanged and is accepted; B is in no response; the page
+    carries the security policy and has no inline script. The script's proofs
+    equal fixed vectors, checked by `node neptune-defi/web/proof.test.mjs`,
+    since `cargo test` runs no JavaScript. How the page draws is checked by
+    hand.
 
 ## 9. Open questions
 
