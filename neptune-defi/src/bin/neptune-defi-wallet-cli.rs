@@ -375,7 +375,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             }
             for coins in balance.other_coins {
                 if let Some(description) = coins.description {
-                    println!("  {description}");
+                    println!("  {}", methods::plain(&description));
                     continue;
                 }
                 println!("  type script {}", coins.type_script_hash.to_hex());

@@ -1046,14 +1046,16 @@ pub fn others(coins: &[api::OtherCoins]) -> String {
     coins
         .iter()
         .map(|coins| match &coins.description {
-            Some(description) => format!(", {description}"),
+            Some(description) => format!(", {}", plain(description)),
             None => format!(", coins of type script {}", coins.type_script_hash.to_hex()),
         })
         .collect()
 }
 
 /// What a dapp's transaction does, in `neptune-defi-wallet`'s fixed words. Only
-/// the last line and the descriptions of coins are the dapp's words.
+/// the last line and the descriptions of coins are the dapp's words, and they are
+/// shown without control and reordering characters, even if
+/// `neptune-defi-wallet` left some in.
 pub fn pending_lines(pending: &api::Pending) -> Vec<String> {
     let summary = &pending.summary;
     let mut lines = vec![
@@ -1097,7 +1099,7 @@ pub fn pending_lines(pending: &api::Pending) -> Vec<String> {
         ));
     }
     if let Some(note) = &pending.note {
-        lines.push(format!("  the dapp says: {note}"));
+        lines.push(format!("  the dapp says: {}", plain(note)));
     }
     lines
 }
@@ -1288,6 +1290,38 @@ mod tests {
         let drawn = drawn(&app).concat();
         assert!(drawn.contains("[2Jopened"), "{drawn}");
         assert!(!drawn.contains(['\u{1b}', '\u{202e}']));
+    }
+
+    /// The words of a waiting transaction, which the line client prints as
+    /// they are, hold no control or reordering character of the dapp's, even
+    /// if `neptune-defi-wallet` left some in.
+    #[test]
+    fn a_dapps_words_in_a_waiting_transaction_are_plain() {
+        let raw = "\u{1b}[31mred\u{202e}ed\u{7}";
+        let coins = api::OtherCoins {
+            type_script_hash: Digest::default(),
+            states: vec![],
+            description: Some(raw.to_owned()),
+        };
+        let pending = api::Pending {
+            id: Digest::default(),
+            mast_hash: Digest::default(),
+            dapp: "neptune-sofun".to_owned(),
+            account: 0,
+            expires: Timestamp::now(),
+            summary: api::Summary {
+                net_npt: NativeCurrencyAmount::coins(1).into(),
+                fee: NativeCurrencyAmount::coins(1).into(),
+                spent: vec![coins],
+                returned: vec![],
+                outputs: vec![],
+                foreign_inputs: vec![],
+            },
+            note: Some(raw.to_owned()),
+        };
+        let lines = pending_lines(&pending).concat();
+        assert_eq!(2, lines.matches("[31mreded").count(), "{lines}");
+        assert!(!lines.contains(['\u{1b}', '\u{202e}', '\u{7}']));
     }
 
     /// A double-click on a value highlights it, and Ctrl+C copies the whole
