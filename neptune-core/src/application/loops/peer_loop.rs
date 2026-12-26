@@ -48,6 +48,7 @@ use neptune_p2p::peer::handshake_data::HandshakeData;
 use neptune_p2p::peer::peer_block_notifications::PeerBlockNotification;
 use neptune_p2p::peer::peer_info::PeerConnectionInfo;
 use neptune_p2p::peer::peer_info::PeerInfo;
+use neptune_p2p::peer::peer_info::PeerTip;
 use neptune_p2p::peer::transfer_block::TransferBlock;
 use neptune_p2p::peer::transfer_link_tx::TransferLinkTx;
 use neptune_p2p::peer::BlockProposalRequest;
@@ -1585,6 +1586,15 @@ impl PeerLoopHandler {
                     }
                     _ => unreachable!(),
                 };
+                // The peer claims this block as its tip, whatever is done with
+                // the notification below.
+                self.global_state_lock.peers().set_tip(
+                    self.peer_id,
+                    PeerTip {
+                        digest: Some(block_notification.hash),
+                        height: block_notification.height,
+                    },
+                );
                 let (tip_header, sync_anchor_height) = {
                     let state = self.global_state_lock.lock_guard().await;
                     (
@@ -9139,7 +9149,7 @@ mod tests {
 
         /// A notification with pow witness of the block of height 1, together
         /// with the block.
-        async fn notification_with_witness(
+        pub(super) async fn notification_with_witness(
             setup: &TestSetup,
         ) -> (Block, BlockHeaderWithBlockHashWitness) {
             let block1 = fake_valid_block_for_tests(
@@ -9838,6 +9848,138 @@ mod tests {
                 .await
                 .unwrap();
             assert!(bob_stream_later.is_done(), "asked after the timeout");
+        }
+    }
+
+    mod peer_tips {
+        use neptune_p2p::peer::peer_info::PeerTip;
+
+        use super::block_proposals::genesis_setup;
+        use super::block_proposals::TestSetup;
+        use super::pending_requests::notification_with_witness;
+        use super::*;
+        use crate::state::networking_state::SyncAnchor;
+
+        fn recorded_tip(setup: &TestSetup) -> PeerTip {
+            let peer_id = setup.peer_loop_handler.peer_id;
+            setup
+                .peer_loop_handler
+                .global_state_lock
+                .peers()
+                .with_connected(|connected| connected[&peer_id].tip())
+        }
+
+        fn tip_of(block: &Block) -> PeerTip {
+            PeerTip {
+                digest: Some(block.hash()),
+                height: block.header().height,
+            }
+        }
+
+        /// The tip that a handshake with `block` as tip gives.
+        fn handshake_tip(block: &Block) -> PeerTip {
+            PeerTip {
+                digest: None,
+                height: block.header().height,
+            }
+        }
+
+        /// Run the peer loop of `setup` on `stream` until the peer says bye.
+        async fn run(setup: &mut TestSetup, stream: Mock<PeerMessage>) {
+            let from_main = setup.peer_broadcast_tx.subscribe();
+            setup
+                .peer_loop_handler
+                .run(stream, from_main, &mut setup.peer_state)
+                .await
+                .unwrap();
+        }
+
+        /// A peer's tip is at first the one of its handshake, of which only
+        /// the height is known.
+        #[apply(shared_tokio_runtime)]
+        async fn a_peers_first_tip_is_that_of_its_handshake() {
+            let setup = genesis_setup(cli_args::Args::default_with_network(Network::Main)).await;
+            assert_eq!(handshake_tip(&setup.genesis_block), recorded_tip(&setup));
+        }
+
+        /// A notification of a block makes it the peer's tip.
+        #[apply(shared_tokio_runtime)]
+        async fn a_block_notification_sets_the_peers_tip() {
+            let cli = cli_args::Args::default_with_network(Network::Testnet(42));
+            let mut setup = genesis_setup(cli).await;
+            let (block1, with_witness) = notification_with_witness(&setup).await;
+            let stream = Mock::new(vec![
+                Action::Read(PeerMessage::BlockNotificationWithPowWitness(Box::new(
+                    with_witness,
+                ))),
+                Action::Write(PeerMessage::BlockRequestByHeight(block1.header().height)),
+                Action::Read(PeerMessage::Bye),
+            ]);
+            run(&mut setup, stream).await;
+            assert_eq!(tip_of(&block1), recorded_tip(&setup));
+        }
+
+        /// A notification sets the peer's tip in sync mode too, where it is
+        /// otherwise handled differently.
+        #[apply(shared_tokio_runtime)]
+        async fn a_block_notification_sets_the_peers_tip_in_sync_mode() {
+            let cli = cli_args::Args::default_with_network(Network::Testnet(42));
+            let mut setup = genesis_setup(cli).await;
+            let genesis = setup.genesis_block.clone();
+            setup
+                .peer_loop_handler
+                .global_state_lock
+                .lock_guard_mut()
+                .await
+                .net
+                .sync_anchor = Some(SyncAnchor::new(
+                genesis.header().cumulative_proof_of_work,
+                MmrAccumulator::new_from_leafs(vec![genesis.hash()]),
+                *genesis.header(),
+                genesis.hash(),
+            ));
+            let (block1, with_witness) = notification_with_witness(&setup).await;
+            let stream = Mock::new(vec![
+                Action::Read(PeerMessage::BlockNotificationWithPowWitness(Box::new(
+                    with_witness,
+                ))),
+                Action::Write(PeerMessage::BlockRequestByHeight(block1.header().height)),
+                Action::Read(PeerMessage::Bye),
+            ]);
+            run(&mut setup, stream).await;
+            assert_eq!(tip_of(&block1), recorded_tip(&setup));
+        }
+
+        /// A notification for which the peer is punished leaves its tip as
+        /// it was: here, one without the proof of work that the peer's version
+        /// must send.
+        #[apply(shared_tokio_runtime)]
+        async fn a_punished_block_notification_leaves_the_peers_tip() {
+            let cli = cli_args::Args::default_with_network(Network::Testnet(42));
+            let mut setup = genesis_setup(cli).await;
+            assert!(setup
+                .peer_loop_handler
+                .peer_handshake_data
+                .version
+                .announces_blocks_with_pow());
+            let (block1, _) = notification_with_witness(&setup).await;
+            let stream = Mock::new(vec![
+                Action::Read(PeerMessage::BlockNotification((&block1).into())),
+                Action::Read(PeerMessage::Bye),
+            ]);
+            run(&mut setup, stream).await;
+            assert_eq!(handshake_tip(&setup.genesis_block), recorded_tip(&setup));
+            let punished = setup
+                .peer_loop_handler
+                .global_state_lock
+                .peers()
+                .with_connected(|connected| {
+                    connected[&setup.peer_loop_handler.peer_id]
+                        .standing
+                        .latest_punishment
+                        .is_some()
+                });
+            assert!(punished);
         }
     }
 

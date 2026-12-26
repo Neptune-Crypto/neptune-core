@@ -16,6 +16,7 @@ use neptune_database::create_db_if_missing;
 use neptune_database::NeptuneLevelDb;
 use neptune_database::WriteBatchAsync;
 use neptune_p2p::peer::peer_info::PeerInfo;
+use neptune_p2p::peer::peer_info::PeerTip;
 use neptune_p2p::peer::PeerSanction;
 use neptune_p2p::peer::PeerStanding;
 use neptune_p2p::peer::StandingExceedsBanThreshold;
@@ -123,6 +124,16 @@ impl Peers {
             let peer_info = connected.get_mut(&peer_id)?;
             Some(peer_info.standing.sanction(sanction))
         })
+    }
+
+    /// Record `tip` as the block that a connected peer now claims as its tip.
+    /// Does nothing if the peer is not connected.
+    pub(crate) fn set_tip(&self, peer_id: PeerId, tip: PeerTip) {
+        self.with_connected_mut(|connected| {
+            if let Some(peer_info) = connected.get_mut(&peer_id) {
+                peer_info.set_tip(tip);
+            }
+        });
     }
 
     /// The stored standing of the IP address, if any.

@@ -6,6 +6,7 @@ use libp2p_identity::PeerId;
 use multiaddr::Multiaddr;
 use multiaddr::Protocol;
 use multihash::Multihash;
+use neptune_primitives::block_height::BlockHeight;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
@@ -80,6 +81,18 @@ impl PeerConnectionInfo {
     }
 }
 
+/// The block that a peer last claimed as the tip of its chain: in its
+/// handshake, or in a notification of a new block. The claim is not checked,
+/// so a peer can claim any block.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct PeerTip {
+    /// The block's digest. A handshake gives only the block's header, of which
+    /// the digest is not a function, so this is `None` until the peer notifies
+    /// a block.
+    pub digest: Option<tasm_lib::prelude::Digest>,
+    pub height: BlockHeight,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct PeerInfo {
     peer_connection_info: PeerConnectionInfo,
@@ -89,6 +102,10 @@ pub struct PeerInfo {
     pub standing: PeerStanding,
     version: String,
     is_archival_node: bool,
+
+    /// Absent from what an older node sends.
+    #[serde(default)]
+    tip: PeerTip,
 }
 
 impl PeerInfo {
@@ -108,7 +125,21 @@ impl PeerInfo {
             standing,
             version: peer_handshake.version.to_string(),
             is_archival_node: peer_handshake.is_archival_node,
+            tip: PeerTip {
+                digest: None,
+                height: peer_handshake.tip_header.height,
+            },
         }
+    }
+
+    /// The block that the peer last claimed as its tip.
+    pub fn tip(&self) -> PeerTip {
+        self.tip
+    }
+
+    /// Record `tip` as the block that the peer now claims as its tip.
+    pub fn set_tip(&mut self, tip: PeerTip) {
+        self.tip = tip;
     }
 
     pub fn with_standing(mut self, standing: PeerStanding) -> Self {
@@ -279,6 +310,10 @@ impl rand::distr::Distribution<PeerInfo> for rand::distr::StandardUniform {
             .map(char::from)
             .collect(),
             is_archival_node: rng.random(),
+            tip: PeerTip {
+                digest: rng.random::<bool>().then(|| rng.random()),
+                height: rng.random(),
+            },
         }
     }
 }
