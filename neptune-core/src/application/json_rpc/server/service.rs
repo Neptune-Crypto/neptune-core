@@ -20,6 +20,7 @@ use neptune_mutator_set::addition_record::AdditionRecord;
 use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
 use neptune_primitives::announcement_flag::AnnouncementFlag;
 use neptune_primitives::block_selector::BlockSelector;
+use neptune_primitives::timestamp::Timestamp;
 use neptune_rpc_api::api::rpc::*;
 use neptune_rpc_api::model::block::header::RpcBlockHeader;
 use neptune_rpc_api::model::block::header::TransactionKernelWithPriority;
@@ -1860,6 +1861,42 @@ impl RpcApi for RpcServer {
             Err(_e) => Err(RpcError::Timeout(timeout_period)),
         }
     }
+
+    async fn peers_call(&self, _request: PeersRequest) -> RpcResult<PeersResponse> {
+        if !self.unrestricted {
+            return Err(RpcError::RestrictedAccess);
+        }
+
+        let peers = self.state.peers().with_connected(|connected| {
+            connected
+                .iter()
+                .map(|(peer_id, peer_info)| {
+                    let since = peer_info
+                        .connection_established()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    let tip = peer_info.tip();
+                    RpcPeer {
+                        peer_id: peer_id.to_string(),
+                        address: peer_info.address().to_string(),
+                        listen_address: peer_info
+                            .listen_address()
+                            .map(|address| address.to_string()),
+                        inbound: peer_info.connection_is_inbound(),
+                        connected_since: Timestamp::millis(since.as_millis() as u64),
+                        version: peer_info.version().to_owned(),
+                        is_archival: peer_info.is_archival_node(),
+                        standing: peer_info.standing().standing_now(),
+                        tip: RpcPeerTip {
+                            digest: tip.digest,
+                            height: tip.height,
+                        },
+                    }
+                })
+                .collect()
+        });
+        Ok(PeersResponse { peers })
+    }
 }
 
 #[cfg(test)]
@@ -1887,6 +1924,7 @@ pub mod tests {
     use neptune_mempool::upgrade_priority::UpgradePriority;
     use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
     use neptune_mutator_set::shared::NUM_TRIALS;
+    use neptune_p2p::peer::peer_info::PeerTip;
     use neptune_primitives::announcement_flag::AnnouncementFlag;
     use neptune_primitives::block_height::BlockHeight;
     use neptune_primitives::block_height::NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT;
@@ -2739,6 +2777,7 @@ pub mod tests {
         rpc_server.dial(multiaddr).await.unwrap();
         rpc_server.probe_nat().await.unwrap();
         rpc_server.reset_relay_reservations().await.unwrap();
+        rpc_server.peers().await.unwrap();
         rpc_server.get_network_overview().await
             .expect_err("dummy main loop consumes and drops incoming messages including oneshot back-communication channel");
     }
@@ -2760,6 +2799,35 @@ pub mod tests {
             rpc_server.reset_relay_reservations().await.unwrap_err()
         );
         assert_eq!(err, rpc_server.get_network_overview().await.unwrap_err());
+        assert_eq!(err, rpc_server.peers().await.unwrap_err());
+    }
+
+    /// The connected peers are listed, each with the tip that it last claimed.
+    #[apply(shared_tokio_runtime)]
+    async fn peers_are_listed_with_their_tips() {
+        let mut rpc_server = test_rpc_server().await;
+        rpc_server.unrestricted = true;
+        let genesis = Block::genesis(rpc_server.state.cli().network);
+
+        let connected = rpc_server.state.peers().snapshot();
+        let (moved, _) = connected.iter().next().unwrap();
+        let claimed = PeerTip {
+            digest: Some(Digest::default()),
+            height: 7u64.into(),
+        };
+        rpc_server.state.peers().set_tip(*moved, claimed);
+
+        let peers = rpc_server.peers().await.unwrap().peers;
+        assert_eq!(connected.len(), peers.len());
+        for peer in peers {
+            let (expected_digest, expected_height) = if peer.peer_id == moved.to_string() {
+                (claimed.digest, claimed.height)
+            } else {
+                (None, genesis.header().height)
+            };
+            assert_eq!(expected_digest, peer.tip.digest, "{}", peer.peer_id);
+            assert_eq!(expected_height, peer.tip.height, "{}", peer.peer_id);
+        }
     }
 
     #[apply(shared_tokio_runtime)]
