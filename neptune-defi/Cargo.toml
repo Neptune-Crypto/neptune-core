@@ -62,6 +62,9 @@ sha3 = "0.10"
 tiny-bip39 = "1.0"
 tokio = { version = "1.47", features = ["macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 zeroize = { version = "1.8.1", features = ["derive"] }
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+ratatui = "0.30"
+base64 = "0.22"
 
 [dev-dependencies]
 async-trait = "0.1.83"

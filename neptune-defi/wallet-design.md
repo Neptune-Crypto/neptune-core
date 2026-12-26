@@ -1417,9 +1417,32 @@ others. Dapps register nothing new.
 ```
 
 **The terminal client** is `neptune-defi-wallet-cli ui`, drawn with `ratatui`,
-which the workspace has already. The screens are listed on the left, the selected
-screen's view on the right, and its actions below it. The line commands stay as
-they are.
+which the workspace has already, in the layout of `neptune-dashboard`: a title
+line, the screens listed in a box on the left, and the open screen on the right,
+its view's result as lines of a name and a value, then its actions. It draws only
+ASCII characters and the 16 basic colours, which GNU screen and tmux show.
+
+A value too long for its line, such as an address of 3,482 characters, is shown
+with its middle replaced by `...`. Highlighting and copying take the whole value.
+A double-click on a value highlights it, and so do the arrow keys, so that the
+mouse is never needed, and Ctrl+C copies the highlighted value; with none
+highlighted it does nothing. Since the client takes the mouse for this, the
+terminal's own selection takes Shift. Copying sets the desktop's clipboard, which
+does not work over SSH, and sends OSC 52, which asks the terminal to set its
+clipboard, wrapped for GNU screen. GNOME Terminal ignores OSC 52, and tmux takes
+`set-clipboard on`. A paste goes into the field that has the focus, where every
+printable key is text.
+
+No key is Ctrl-A or Ctrl-B, which GNU screen and tmux take, nor a function key or
+an Alt combination, which they may garble. Esc, which they delay, has Ctrl-G
+beside it. The line commands stay as they are.
+
+Checked by hand on 2026-12-26, in GNU screen on a desktop with Wayland: the
+client draws whole, the keys work, a double-click sent as the terminal sends it
+highlights a value, Ctrl+C puts all 3,482 characters of an address on the
+desktop's clipboard, and the address typed into the Send form as key presses, as
+screen passes on a paste without bracketed paste, is read and sent. Not checked
+yet: tmux, a desktop terminal's own mouse, and OSC 52 over SSH.
 
 **The web client** is a page that the web server of §6 serves: one HTML file and
 one script, compiled into the web server, with no build step and no framework.

@@ -1,8 +1,11 @@
 //! `neptune-defi-wallet-cli`, a command-line client of `neptune-defi-wallet`.
 
+use std::collections::VecDeque;
 use std::error::Error;
+use std::io::stdout;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Instant;
 
 use clap::Parser;
 use clap::Subcommand;
@@ -14,11 +17,26 @@ use neptune_defi::wallet::daemon::Failure;
 use neptune_defi::wallet::keys::ask;
 use neptune_defi::wallet::methods;
 use neptune_defi::wallet::methods::MethodResult;
+use neptune_defi::wallet::screens::Screen;
 use neptune_defi::wallet::session::CallError;
+use neptune_defi::wallet::ui;
+use neptune_defi::wallet::ui::clipboard::Clipboard;
+use neptune_defi::wallet::ui::date;
+use neptune_defi::wallet::ui::npt;
+use neptune_defi::wallet::ui::others;
+use neptune_defi::wallet::ui::App;
+use neptune_defi::wallet::ui::Effect;
 use neptune_primitives::data_directory::DataDirectory;
 use neptune_primitives::network::Network;
-use neptune_primitives::timestamp::Timestamp;
 use neptune_rpc_api::model::common::RpcNativeCurrencyAmount;
+use ratatui::crossterm::event;
+use ratatui::crossterm::event::DisableBracketedPaste;
+use ratatui::crossterm::event::DisableMouseCapture;
+use ratatui::crossterm::event::EnableBracketedPaste;
+use ratatui::crossterm::event::EnableMouseCapture;
+use ratatui::crossterm::execute;
+use ratatui::layout::Rect;
+use ratatui::DefaultTerminal;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::json;
@@ -147,6 +165,9 @@ enum Command {
         #[clap(value_parser = parse_id)]
         id: Digest,
     },
+    /// Show the wallet's screens in the terminal, to use with the keyboard or the
+    /// mouse.
+    Ui,
 }
 
 fn parse_id(typed: &str) -> Result<Digest, String> {
@@ -467,17 +488,9 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             let pending = pending.ok_or("no such transaction waits for approval")?;
             client.approve(pending).await?;
         }
+        Command::Ui => run_ui(client.0, args.network, account).await?,
     }
     Ok(())
-}
-
-/// `amount` in NPT, exact to the last nau, without trailing zeros.
-fn npt(amount: RpcNativeCurrencyAmount) -> String {
-    format!("{} NPT", api::exact(amount.0))
-}
-
-fn date(timestamp: Option<Timestamp>) -> String {
-    timestamp.map_or("never".to_owned(), |timestamp| timestamp.standard_format())
 }
 
 fn print_sent(sent: api::Sent) {
@@ -486,65 +499,11 @@ fn print_sent(sent: api::Sent) {
     println!("retires: {}", date(sent.retirement));
 }
 
-/// The coins besides NPT, each after a comma.
-fn others(coins: &[api::OtherCoins]) -> String {
-    coins
-        .iter()
-        .map(|coins| match &coins.description {
-            Some(description) => format!(", {description}"),
-            None => format!(", coins of type script {}", coins.type_script_hash.to_hex()),
-        })
-        .collect()
-}
-
 /// What a dapp's transaction does. Only the last line and the descriptions of
 /// coins are the dapp's words.
 fn print_pending(pending: &api::Pending) {
-    let summary = &pending.summary;
-    println!("{}", pending.id.to_hex());
-    println!("  by:       {}", pending.dapp);
-    println!("  account:  {}", pending.account);
-    println!("  expires:  {}", date(Some(pending.expires)));
-    println!("  costs:    {}", npt(summary.net_npt));
-    println!("  fee:      {}", npt(summary.fee));
-    if !summary.spent.is_empty() {
-        println!(
-            "  spends:   {}",
-            others(&summary.spent).trim_start_matches(", ")
-        );
-    }
-    if !summary.returned.is_empty() {
-        println!(
-            "  returns:  {}",
-            others(&summary.returned).trim_start_matches(", ")
-        );
-    }
-    for input in &summary.foreign_inputs {
-        println!(
-            "  spends what is not yours: {}{}",
-            npt(input.amount),
-            others(&input.other_coins)
-        );
-    }
-    for output in &summary.outputs {
-        let whither = match (&output.address, output.returns) {
-            (_, true) => "to this account".to_owned(),
-            (Some(address), false) => format!("to {address}"),
-            (None, false) => "leaves this account".to_owned(),
-        };
-        let lock = output
-            .release_date
-            .map_or_else(String::new, |release_date| {
-                format!(", locked until {}", release_date.standard_format())
-            });
-        println!(
-            "  output:   {}{}{lock}, {whither}",
-            npt(output.amount),
-            others(&output.other_coins)
-        );
-    }
-    if let Some(note) = &pending.note {
-        println!("  the dapp says: {note}");
+    for line in ui::pending_lines(pending) {
+        println!("{line}");
     }
 }
 
@@ -606,6 +565,64 @@ fn print_history(history: api::History) {
                 others(&payment.other_coins),
                 payment.address
             );
+        }
+    }
+}
+
+/// Show the wallet's screens in the terminal until the user quits.
+async fn run_ui(client: UserClient, network: Network, account: u32) -> Result<(), Box<dyn Error>> {
+    let screens: Vec<Screen> = client
+        .call("defi_screens", json!({ "account": account }))
+        .await
+        .map_err(message)?;
+    let title = format!(" neptune-defi-wallet - {network} - account {account}");
+    let mut terminal = ratatui::init();
+    execute!(stdout(), EnableMouseCapture, EnableBracketedPaste)?;
+    // `ratatui::init` restores the terminal after a panic, but for the mouse.
+    let restore = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
+        restore(info);
+    }));
+
+    let size = terminal.size()?;
+    let area = Rect::new(0, 0, size.width, size.height);
+    let app = App::new(title, network, account, screens, area);
+    let result = ui_loop(&mut terminal, &client, app).await;
+    let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
+    ratatui::restore();
+    result
+}
+
+/// Draw `app`, carry out its effects, and hand it the terminal's events, until
+/// the user quits.
+async fn ui_loop(
+    terminal: &mut DefaultTerminal,
+    client: &UserClient,
+    mut app: App,
+) -> Result<(), Box<dyn Error>> {
+    let mut clipboard = Clipboard::new();
+    let mut effects = VecDeque::from(app.start());
+    loop {
+        terminal.draw(|frame| ui::draw(&app, frame))?;
+        match effects.pop_front() {
+            Some(Effect::Quit) => return Ok(()),
+            Some(Effect::Copy(text)) => {
+                let done = clipboard.copy(&text, &mut stdout());
+                app.set_status(done);
+            }
+            Some(Effect::Call(request)) => {
+                let (method, params) = (&request.method, &request.params);
+                let answer = match &request.password {
+                    Some(password) => client.call_with_password(password, method, params).await,
+                    None => client.call(method, params).await,
+                };
+                effects.extend(app.answered(request, answer));
+            }
+            None => {
+                let event = tokio::task::block_in_place(event::read)?;
+                effects.extend(app.handle(event, Instant::now()));
+            }
         }
     }
 }

@@ -392,50 +392,118 @@ fn malformed() -> String {
     "the result is not what its method's description says".to_owned()
 }
 
+/// One line of a result as the user sees it: a field's name and its value, the
+/// name of a list, or the empty line between two rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// How many lists the line is inside.
+    pub depth: usize,
+
+    /// The field's name; empty for the line between two rows.
+    pub name: String,
+
+    /// The width of the names of the line's object, a colon included.
+    pub width: usize,
+
+    /// The whole value, as text; none for the name of a list and the line between
+    /// two rows.
+    pub value: Option<String>,
+
+    /// The object that the line is a field of; empty for the line between two
+    /// rows.
+    pub row: Map<String, Value>,
+}
+
+impl Entry {
+    /// The line before its value: the indentation and the name, padded.
+    pub fn label(&self) -> String {
+        let indent = "  ".repeat(self.depth);
+        let name = format!("{}:", self.name);
+        match (&self.value, self.name.is_empty()) {
+            (_, true) => String::new(),
+            (None, false) => format!("{indent}{name}"),
+            (Some(_), false) => format!("{indent}{name:width$} ", width = self.width),
+        }
+    }
+
+    /// The line, with the whole value.
+    pub fn line(&self) -> String {
+        self.label() + self.value.as_deref().unwrap_or("")
+    }
+}
+
+/// The lines of `result`, which a method whose result is `result_type`
+/// returned. A transaction has none.
+pub fn entries(result_type: &MethodResult, result: &Value) -> Result<Vec<Entry>, String> {
+    match result_type {
+        MethodResult::Transaction => Ok(vec![]),
+        MethodResult::Record(fields) => object_entries(fields, result, 0),
+        MethodResult::Rows(fields) => rows_entries(fields, result, 0),
+    }
+}
+
 /// The rows `result`, whose fields are `fields`, as text for the user: one line
 /// for each field, and an empty line between two rows.
 pub fn show(fields: &[Field], result: &Value) -> Result<String, String> {
-    show_rows(fields, result, "")
+    Ok(text(&rows_entries(fields, result, 0)?))
 }
 
 /// The object `result`, whose fields are `fields`, as text for the user: one line
 /// for each field.
 pub fn show_record(fields: &[Field], result: &Value) -> Result<String, String> {
-    show_object(fields, result, "")
+    Ok(text(&object_entries(fields, result, 0)?))
 }
 
-/// As [`show`], each line after `indent`.
-fn show_rows(fields: &[Field], rows: &Value, indent: &str) -> Result<String, String> {
-    let rows = rows.as_array().ok_or_else(malformed)?;
-    let rows = rows.iter().map(|row| show_object(fields, row, indent));
-    Ok(rows.collect::<Result<Vec<_>, _>>()?.join("\n"))
+fn text(entries: &[Entry]) -> String {
+    entries.iter().map(|entry| entry.line() + "\n").collect()
 }
 
-/// As [`show_record`], each line after `indent`. A list is shown under its name,
-/// indented further.
-fn show_object(fields: &[Field], object: &Value, indent: &str) -> Result<String, String> {
+/// The lines of the rows `rows`, inside `depth` lists.
+fn rows_entries(fields: &[Field], rows: &Value, depth: usize) -> Result<Vec<Entry>, String> {
+    let mut entries = vec![];
+    for (index, row) in rows.as_array().ok_or_else(malformed)?.iter().enumerate() {
+        if index > 0 {
+            entries.push(Entry {
+                depth,
+                name: String::new(),
+                width: 0,
+                value: None,
+                row: Map::new(),
+            });
+        }
+        entries.extend(object_entries(fields, row, depth)?);
+    }
+    Ok(entries)
+}
+
+/// The lines of the object `object`, inside `depth` lists. A list is shown under
+/// its name, indented further.
+fn object_entries(fields: &[Field], object: &Value, depth: usize) -> Result<Vec<Entry>, String> {
     let object = object.as_object().ok_or_else(malformed)?;
     let width = fields.iter().map(|field| field.name.len()).max();
     let width = width.unwrap_or(0) + 1;
-    let mut lines = String::new();
+    let mut entries = vec![];
     for field in fields {
         let value = match at(object, &field.name) {
             None | Some(Value::Null) => continue,
             Some(value) => value,
         };
-        let name = format!("{}:", field.name);
-        match &field.field_type {
-            FieldType::Rows(fields) => {
-                lines += &format!("{indent}{name}\n");
-                lines += &show_rows(fields, value, &format!("{indent}  "))?;
-            }
-            field_type => {
-                let shown = shown(field_type, value).ok_or_else(malformed)?;
-                lines += &format!("{indent}{name:width$} {shown}\n");
-            }
+        let shown = match &field.field_type {
+            FieldType::Rows(_) => None,
+            field_type => Some(shown(field_type, value).ok_or_else(malformed)?),
+        };
+        entries.push(Entry {
+            depth,
+            name: field.name.clone(),
+            width,
+            value: shown,
+            row: object.clone(),
+        });
+        if let FieldType::Rows(fields) = &field.field_type {
+            entries.extend(rows_entries(fields, value, depth + 1)?);
         }
     }
-    Ok(lines)
+    Ok(entries)
 }
 
 /// `text`, which a dapp wrote, without characters that move the cursor or reorder
