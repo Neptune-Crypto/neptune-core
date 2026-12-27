@@ -1313,10 +1313,12 @@ A dapp calls these in its session (§4.2), for its connection's account:
 | `dapp_hashLockSecret` | a hash function's code and an index | the hash-lock secret |
 
 An output goes to an address, goes back to the account, or is a UTXO that the
-dapp gives in full. `neptune-defi-wallet` calls two methods on a dapp by itself.
+dapp gives in full. `neptune-defi-wallet` calls three methods on a dapp by itself.
 `dapp_describe` takes a list of coins, grouped by type script, and returns a text for
-each group. `dapp_connected` tells the dapp that the user connected it, so that it
-registers.
+each group. `dapp_constrained` takes nothing and returns what the dapp holds for
+the account under a condition, each an amount and a text naming its coin, such as the vNPT
+that an open bid offers; the balance lists them. `dapp_connected` tells the dapp
+that the user connected it, so that it registers.
 
 The user rejects a dapp's transaction with `defi_cancel`. The command-line
 client shows a waiting transaction in full and asks for the password to approve

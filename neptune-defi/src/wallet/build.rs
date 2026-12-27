@@ -189,12 +189,15 @@ pub struct Signer<'a> {
 #[derive(Debug)]
 pub enum BuildError {
     /// The spendable UTXOs that fit in one transaction pay at most `payable`
-    /// after the fee; consolidating may raise it. Unconfirmed transactions
-    /// of the wallet's hold `reserved` more, which becomes spendable as their
-    /// change when they are confirmed.
+    /// after the fee. `capped` is true if and only if more spendable UTXOs
+    /// are left out because one transaction has no room for them, which
+    /// consolidating fixes. Unconfirmed transactions of the wallet's hold
+    /// `reserved` more, which becomes spendable as their change when they are
+    /// confirmed.
     Insufficient {
         payable: NativeCurrencyAmount,
         reserved: NativeCurrencyAmount,
+        capped: bool,
     },
 
     /// There are fewer than two spendable UTXOs to consolidate, or they do not
@@ -236,15 +239,29 @@ impl From<RpcError> for BuildError {
 impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Insufficient { payable, reserved } => {
-                write!(
-                    f,
-                    "one transaction can pay at most {payable} after the fee; consolidate to pay more"
-                )?;
+            // Money that unconfirmed transactions hold is spendable once they
+            // are confirmed, so then waiting is the remedy, and consolidating
+            // is the remedy if and only if nothing is held.
+            Self::Insufficient {
+                payable,
+                reserved,
+                capped,
+            } => {
+                let payable = super::api::rounded(*payable);
+                match capped {
+                    true => write!(
+                        f,
+                        "one transaction can pay at most {payable} NPT after the fee; \
+                         consolidate to pay more"
+                    )?,
+                    false => write!(f, "the account can pay at most {payable} NPT after the fee")?,
+                }
                 if *reserved > NativeCurrencyAmount::zero() {
                     write!(
                         f,
-                        "; unconfirmed transactions hold {reserved} more until they are confirmed"
+                        "; unconfirmed transactions hold {} NPT more, which can be paid once \
+                         they are confirmed, in a block or two",
+                        super::api::rounded(*reserved)
                     )?;
                 }
                 Ok(())
@@ -327,7 +344,9 @@ fn cover(
     fee: Option<NativeCurrencyAmount>,
 ) -> Result<(Vec<&WalletUtxo>, NativeCurrencyAmount), BuildError> {
     spendable.sort_by_key(|utxo| std::cmp::Reverse(self::amount(utxo)));
-    spendable.truncate(MAX_NPT_INPUTS.saturating_sub(num_given));
+    let room = MAX_NPT_INPUTS.saturating_sub(num_given);
+    let capped = spendable.len() > room;
+    spendable.truncate(room);
 
     for count in 0..=spendable.len() {
         if count > 0 {
@@ -354,6 +373,7 @@ fn cover(
     Err(BuildError::Insufficient {
         payable,
         reserved: NativeCurrencyAmount::zero(),
+        capped,
     })
 }
 
@@ -424,10 +444,13 @@ pub async fn send(
     let utxos = unlustrated(utxos, allow_lustration, client, network).await?;
     let selected = select(utxos, total, fee);
     let (inputs, fee) = match selected {
-        Err(BuildError::Insufficient { payable, .. }) => {
+        Err(BuildError::Insufficient {
+            payable, capped, ..
+        }) => {
             return Err(BuildError::Insufficient {
                 payable,
                 reserved: reserved_amount(state),
+                capped,
             })
         }
         selected => selected?,
@@ -458,7 +481,8 @@ pub async fn send(
         network,
     )
     .await?;
-    state.record(&witness.kernel, recorded, None);
+    let returned = returned_npt(state.scanner(), &witness);
+    state.record(&witness.kernel, recorded, None, returned);
     Ok(witness)
 }
 
@@ -491,7 +515,8 @@ pub async fn consolidate(
         network,
     )
     .await?;
-    state.record(&witness.kernel, vec![], None);
+    let returned = returned_npt(state.scanner(), &witness);
+    state.record(&witness.kernel, vec![], None, returned);
     Ok(witness)
 }
 
@@ -717,10 +742,13 @@ pub async fn transact(
 
     let npt = spendable(state.utxos(), &reserved, timestamp);
     let (added, fee) = match cover(npt, given.len(), total_in, total_out, fee) {
-        Err(BuildError::Insufficient { payable, .. }) => {
+        Err(BuildError::Insufficient {
+            payable, capped, ..
+        }) => {
             return Err(BuildError::Insufficient {
                 payable,
                 reserved: reserved_amount(state),
+                capped,
             })
         }
         covered => covered?,
@@ -759,7 +787,8 @@ pub async fn transact(
     .await?;
     let foreign: Vec<_> = foreign.iter().map(|(utxo, _)| utxo).collect();
     let summary = summary(state.scanner(), &draft.witness, &own, &foreign, addresses);
-    state.record(&draft.witness.kernel, payments, Some(dapp));
+    let returned = returned_npt(state.scanner(), &draft.witness);
+    state.record(&draft.witness.kernel, payments, Some(dapp), returned);
     Ok((draft, summary))
 }
 
@@ -806,6 +835,25 @@ pub fn summarize(
 /// An output returns to the account if and only if the account's scanner would
 /// find it in a block with the transaction. So an output that merely resembles
 /// the account's own, such as one that nobody notifies the account of, does not.
+/// The NPT that the transaction of `witness` pays to the account of `scanner`
+/// and that the account can spend at once when it is confirmed.
+fn returned_npt(scanner: &Scanner, witness: &PrimitiveWitness) -> NativeCurrencyAmount {
+    let records = output_records(witness);
+    let returning = scanner.would_find(&witness.kernel.announcements, &records);
+    let utxos = witness.output_utxos.utxos.iter().zip(&records);
+    utxos
+        .filter(|(utxo, record)| {
+            returning.contains(record)
+                && utxo
+                    .coins()
+                    .iter()
+                    .all(|coin| is_known_type_script(coin.type_script_hash))
+                && utxo.can_spend_at(witness.kernel.timestamp)
+        })
+        .map(|(utxo, _)| utxo.get_native_currency_amount())
+        .sum()
+}
+
 fn summary(
     scanner: &Scanner,
     witness: &PrimitiveWitness,
@@ -1105,6 +1153,7 @@ async fn assemble(
                 .checked_sub(&fee)
                 .unwrap_or_else(NativeCurrencyAmount::zero),
             reserved: NativeCurrencyAmount::zero(),
+            capped: false,
         })?;
     let mut outputs = outputs;
     if rest > NativeCurrencyAmount::zero() {
@@ -1512,7 +1561,28 @@ mod tests {
 
         let more = payable + NativeCurrencyAmount::from_nau(1);
         match select(utxos.iter().collect(), more, None) {
-            Err(BuildError::Insufficient { payable: said, .. }) => assert_eq!(payable, said),
+            Err(BuildError::Insufficient {
+                payable: said,
+                capped,
+                ..
+            }) => {
+                assert_eq!(payable, said);
+                assert!(capped);
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+
+        // Within the cap, more than there is is refused without advice to
+        // consolidate.
+        let few = &utxos[..3];
+        match select(
+            few.iter().collect(),
+            NativeCurrencyAmount::from_nau(coins(100)),
+            None,
+        ) {
+            Err(error @ BuildError::Insufficient { capped: false, .. }) => {
+                assert!(!error.to_string().contains("consolidate"), "{error}");
+            }
             other => panic!("expected a refusal, got {other:?}"),
         }
     }

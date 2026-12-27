@@ -55,8 +55,11 @@ use super::keys::LockHash;
 use super::keys::StateKey;
 use super::methods;
 use super::methods::plain;
+use super::prove::advance;
 use super::prove::prove;
 use super::prove::submit;
+use super::prove::Kept;
+use super::prove::ProveError;
 use super::prove::SubmitError;
 use super::screens;
 use super::session;
@@ -135,6 +138,9 @@ pub struct Wallet<C> {
 
     /// Notified when there may be blocks to apply.
     blocks: Notify,
+
+    /// Notified when the wallet caught up, so the tip may have moved.
+    tip_moved: Notify,
 
     /// The dapps' sessions.
     sessions: std::sync::Mutex<Sessions>,
@@ -270,6 +276,7 @@ impl<C: Transport + Clone + Send + Sync + 'static> Wallet<C> {
             }),
             queue,
             blocks: Notify::new(),
+            tip_moved: Notify::new(),
             sessions: std::sync::Mutex::default(),
             requester: std::sync::Mutex::default(),
         };
@@ -320,8 +327,9 @@ impl<C: Transport + Clone + Send + Sync + 'static> Wallet<C> {
         let following = async {
             loop {
                 let result = self.catch_up().await;
-                if let Err(error) = &result {
-                    eprintln!("neptune-defi-wallet: {error}");
+                match &result {
+                    Ok(()) => self.tip_moved.notify_one(),
+                    Err(error) => eprintln!("neptune-defi-wallet: {error}"),
                 }
                 tokio::select! {
                     () = self.blocks.notified() => {}
@@ -370,10 +378,21 @@ impl<C: Transport + Clone + Send + Sync + 'static> Wallet<C> {
     /// Prove and submit the transactions of `jobs`, one after another, since
     /// one proof may take most of the machine's memory.
     ///
-    /// A transaction is submitted once. If the node does not answer, the
-    /// transaction counts as submitted until a block decides it.
+    /// If the node does not answer, a transaction counts as submitted until a
+    /// block decides it. Between transactions, those submitted are brought to
+    /// a new tip and submitted again, as `advance_kept` does.
     pub async fn prove_and_submit(&self, mut jobs: mpsc::UnboundedReceiver<Job>) {
-        while let Some(job) = jobs.recv().await {
+        loop {
+            let job = tokio::select! {
+                job = jobs.recv() => match job {
+                    Some(job) => job,
+                    None => return,
+                },
+                () = self.tip_moved.notified() => {
+                    self.advance_kept().await;
+                    continue;
+                }
+            };
             {
                 let mut inner = self.inner.lock().await;
                 if !inner.unproven.contains_key(&job.id) {
@@ -401,12 +420,19 @@ impl<C: Transport + Clone + Send + Sync + 'static> Wallet<C> {
             let record = record.clone();
             let failure = match proven {
                 Err(error) => error.to_string(),
-                Ok(transaction) => {
+                Ok(kept) => {
                     let persist = |driver: &Driver<Accounts>| self.save(driver);
+                    let transaction = kept.transaction.clone();
                     match submit(&mut inner.driver, transaction, &self.client, persist).await {
-                        Ok(()) => continue,
+                        Ok(()) => {
+                            inner.keep(job.id, kept);
+                            self.save_or_report(&inner.driver);
+                            continue;
+                        }
                         Err(error @ SubmitError::Unknown(_)) => {
                             eprintln!("neptune-defi-wallet: {}: {error}", job.id.to_hex());
+                            inner.keep(job.id, kept);
+                            self.save_or_report(&inner.driver);
                             continue;
                         }
                         Err(error) => error.to_string(),
@@ -420,22 +446,89 @@ impl<C: Transport + Clone + Send + Sync + 'static> Wallet<C> {
         }
     }
 
+    /// Forget the kept transactions that a block decided, and bring each other
+    /// one to the tip, if it is behind, and submit it again. One that cannot be
+    /// brought to the tip is tried again after the next block.
+    async fn advance_kept(&self) {
+        let kept: Vec<_> = {
+            let mut inner = self.inner.lock().await;
+            let mut dropped = false;
+            let mut kept = vec![];
+            for record in inner.driver.state_mut().transactions_mut() {
+                match (&record.outcome, &record.proven) {
+                    (Some(_), Some(_)) => {
+                        record.proven = None;
+                        dropped = true;
+                    }
+                    (None, Some(proven)) => kept.push((record.id(), (**proven).clone())),
+                    _ => {}
+                }
+            }
+            if dropped {
+                self.save_or_report(&inner.driver);
+            }
+            kept
+        };
+        let network = self.settings.network;
+        for (id, old) in kept {
+            let fail = |error: &dyn fmt::Display| {
+                eprintln!(
+                    "neptune-defi-wallet: {}: cannot bring it to the tip: {error}",
+                    id.to_hex()
+                );
+            };
+            let new = match advance(&old, &self.client, network).await {
+                Ok(Some(new)) => new,
+                Ok(None) => continue,
+                Err(error @ ProveError::Reorganized) => {
+                    fail(&error);
+                    let mut inner = self.inner.lock().await;
+                    inner.keep_none(id);
+                    self.save_or_report(&inner.driver);
+                    continue;
+                }
+                Err(error) => {
+                    fail(&error);
+                    continue;
+                }
+            };
+            match new.transaction.clone().try_into() {
+                Ok(transaction) => match self.client.submit_transaction(transaction).await {
+                    Ok(response) if response.success => {
+                        eprintln!(
+                            "neptune-defi-wallet: {}: brought to the tip and submitted again",
+                            id.to_hex()
+                        );
+                    }
+                    Ok(_) => fail(&"the node is shutting down"),
+                    Err(error) => fail(&error),
+                },
+                Err(error) => fail(&error),
+            }
+            let mut inner = self.inner.lock().await;
+            inner.keep(id, new);
+            self.save_or_report(&inner.driver);
+        }
+    }
+
     async fn status(&self) -> api::Status {
         let node_height = self.client.height().await.ok();
         let tip_time = self.client.tip_header().await.ok();
         let tip_time = tip_time.map(|response| response.header.timestamp);
         let peers = node_peers(&self.client).await;
+        let node_height = node_height.map(|response| response.height.value());
         let inner = self.inner.lock().await;
         api::Status {
-            ready: api::is_ready(
+            ready: api::readiness(
                 inner.is_synced,
+                node_height,
                 peers.as_deref(),
                 tip_time,
                 Timestamp::now(),
             ),
             network: self.settings.network,
             block: inner.driver.tip(),
-            node_height: node_height.map(|response| response.height.value()),
+            node_height,
             tip_time,
             peers,
             is_synced: inner.is_synced,
@@ -499,7 +592,37 @@ impl<C: Transport + Clone + Send + Sync + 'static> Wallet<C> {
         };
         self.describe(request.account, balance.other_coins.iter_mut().collect())
             .await;
+        balance
+            .constrained
+            .extend(self.dapps_constrained(request.account).await);
         Ok(balance)
+    }
+
+    /// What the dapps connected to `account` hold for it under a condition. A
+    /// dapp that does not answer in time adds nothing. The caller must not hold
+    /// the lock.
+    async fn dapps_constrained(&self, account: u32) -> Vec<api::Constrained> {
+        let dapps: Vec<_> = {
+            let inner = self.inner.lock().await;
+            let connections = inner.driver.state().connections.iter();
+            let of_account = connections.filter(|connection| connection.account == account);
+            of_account
+                .map(|connection| connection.dapp.clone())
+                .collect()
+        };
+        let mut constrained = vec![];
+        for dapp in dapps {
+            let call = self.ask_dapp(&dapp, account, "dapp_constrained", json!([]));
+            let Ok(Ok(result)) = tokio::time::timeout(DAPP_TIMEOUT, call).await else {
+                continue;
+            };
+            let rows: Vec<api::Constrained> = serde_json::from_value(result).unwrap_or_default();
+            constrained.extend(rows.into_iter().map(|row| api::Constrained {
+                what: format!("{dapp}: {}", plain(&row.what)),
+                ..row
+            }));
+        }
+        constrained
     }
 
     /// The result of the method `method` of the dapp `dapp`, connected to
@@ -1142,6 +1265,14 @@ impl<C: Transport + Clone + Send + Sync + 'static> Wallet<C> {
                 json!({})
             }
             "defi_history" => json!(self.history(parse(params)?).await?),
+            "defi_transaction" => {
+                let api::TransactionRequest { account, id } = parse(params)?;
+                let mut transaction = self.inner.lock().await.transaction(account, id)?;
+                let paid = transaction.payments.iter_mut();
+                let other_coins = paid.flat_map(|payment| &mut payment.other_coins);
+                self.describe(account, other_coins.collect()).await;
+                json!(transaction)
+            }
             "defi_dial" => {
                 let api::DialRequest { address } = parse(params)?;
                 let dialled = self.client.call("network_dial", json!([address])).await;
@@ -1433,6 +1564,23 @@ impl Inner {
             .ok_or_else(|| Failure::wallet("the dapp has no such transaction"))
     }
 
+    /// Keep `kept` as the proven form of the transaction `id`, if a block has
+    /// not decided it.
+    fn keep(&mut self, id: Digest, kept: Kept) {
+        let mut records = self.driver.state_mut().transactions_mut();
+        if let Some(record) = records.find(|record| record.id() == id && record.outcome.is_none()) {
+            record.proven = Some(Box::new(kept));
+        }
+    }
+
+    /// Keep no proven form of the transaction `id`.
+    fn keep_none(&mut self, id: Digest) {
+        let mut records = self.driver.state_mut().transactions_mut();
+        if let Some(record) = records.find(|record| record.id() == id) {
+            record.proven = None;
+        }
+    }
+
     /// Forget the transaction `id`, which was not submitted, and make its inputs
     /// available again. If it is being proven, the prover stops.
     fn drop_unsent(&mut self, id: Digest) {
@@ -1501,29 +1649,28 @@ impl Inner {
             .into_iter()
             .skip(skip)
             .take(api::PAGE_SIZE)
-            .map(|(transaction, status)| api::Transaction {
-                id: transaction.id(),
-                payments: transaction
-                    .payments
-                    .iter()
-                    .map(|payment| api::Paid {
-                        address: payment.address.clone(),
-                        amount: payment.amount.into(),
-                        other_coins: by_type_script(&payment.other_coins),
-                    })
-                    .collect(),
-                dapp: transaction.dapp.clone(),
-                fee: transaction.fee.into(),
-                timestamp: transaction.timestamp,
-                retirement: transaction.retirement,
-                status,
-            })
+            .map(|(transaction, status)| shown_transaction(transaction, status))
             .collect();
 
         Ok(api::History {
             received,
             transactions,
         })
+    }
+
+    /// The transaction `id` of the account `account`, with its status.
+    fn transaction(&self, account: u32, id: Digest) -> Result<api::Transaction, Failure> {
+        if let Some(transaction) = self.account(account)?.transaction(id) {
+            return Ok(shown_transaction(transaction, self.status_of(transaction)));
+        }
+        self.failed
+            .iter()
+            .find(|(of, transaction, _)| *of == account && transaction.id() == id)
+            .map(|(_, transaction, reason)| {
+                let reason = reason.clone();
+                shown_transaction(transaction, TransactionStatus::Failed { reason })
+            })
+            .ok_or_else(|| Failure::wallet(format!("account {account} has no such transaction")))
     }
 
     fn status_of(&self, transaction: &SentTransaction) -> TransactionStatus {
@@ -1539,6 +1686,30 @@ impl Inner {
                 None => TransactionStatus::Queued,
             },
         }
+    }
+}
+
+/// `transaction`, whose status is `status`, as a client sees it.
+fn shown_transaction(transaction: &SentTransaction, status: TransactionStatus) -> api::Transaction {
+    let payments: Vec<_> = transaction
+        .payments
+        .iter()
+        .map(|payment| api::Paid {
+            address: payment.address.clone(),
+            amount: payment.amount.into(),
+            other_coins: by_type_script(&payment.other_coins),
+        })
+        .collect();
+    api::Transaction {
+        id: transaction.id(),
+        paid: api::paid(&payments),
+        to: api::recipients(&payments),
+        payments,
+        dapp: transaction.dapp.clone(),
+        fee: transaction.fee.into(),
+        timestamp: transaction.timestamp,
+        retirement: transaction.retirement,
+        status,
     }
 }
 
@@ -1624,26 +1795,71 @@ fn balance(state: &WalletState, now: Timestamp) -> api::Balance {
     let reserved = state.reserved();
     let mut available = NativeCurrencyAmount::zero();
     let mut time_locked = NativeCurrencyAmount::zero();
-    let mut unconfirmed = NativeCurrencyAmount::zero();
+    let mut first_release: Option<Timestamp> = None;
     let mut with_other_coins = NativeCurrencyAmount::zero();
     let unspent = || state.utxos().iter().filter(|utxo| utxo.spent_in.is_none());
     for utxo in unspent() {
         let sum = if utxo.other_coins().next().is_some() {
             &mut with_other_coins
         } else if reserved.contains(&utxo.absolute_index_set) {
-            &mut unconfirmed
+            continue;
         } else if utxo.utxo.can_spend_at(now) {
             &mut available
         } else {
+            let release = utxo.utxo.release_date();
+            first_release = [first_release, release].into_iter().flatten().min();
             &mut time_locked
         };
         *sum += utxo.utxo.get_native_currency_amount();
     }
+
+    // Each transaction that no block decided spends some of the NPT that was
+    // available, and pays some back: up to what it spends, that is change, and
+    // beyond it, the account gains.
+    let mut spent = NativeCurrencyAmount::zero();
+    let mut change = NativeCurrencyAmount::zero();
+    let mut incoming = NativeCurrencyAmount::zero();
+    let pending = state.transactions().iter().filter(|t| t.outcome.is_none());
+    for transaction in pending {
+        let inputs: NativeCurrencyAmount = unspent()
+            .filter(|utxo| transaction.inputs.contains(&utxo.absolute_index_set))
+            .filter(|utxo| utxo.other_coins().next().is_none() && utxo.utxo.can_spend_at(now))
+            .map(|utxo| utxo.utxo.get_native_currency_amount())
+            .sum();
+        let back = transaction.returned;
+        spent += inputs;
+        if back > inputs {
+            change += inputs;
+            incoming += NativeCurrencyAmount::from_nau(back.to_nau() - inputs.to_nau());
+        } else {
+            change += back;
+        }
+    }
+    let before = available + spent;
+    let after = available + change;
     api::Balance {
-        available: available.into(),
-        time_locked: time_locked.into(),
-        unconfirmed: unconfirmed.into(),
-        with_other_coins: with_other_coins.into(),
+        available: before.min(after).into(),
+        unconfirmed: incoming.into(),
+        constrained: [
+            (
+                time_locked,
+                format!(
+                    "NPT time-locked; the first is released {}",
+                    first_release.map_or_else(String::new, crate::wallet::methods::to_the_minute)
+                ),
+            ),
+            (
+                with_other_coins,
+                "NPT beside other coins; only their dapp spends it".to_owned(),
+            ),
+        ]
+        .into_iter()
+        .filter(|(amount, _)| !amount.is_zero())
+        .map(|(amount, what)| api::Constrained {
+            amount: amount.into(),
+            what,
+        })
+        .collect(),
         other_coins: by_type_script(unspent().flat_map(WalletUtxo::other_coins)),
     }
 }
@@ -1683,6 +1899,69 @@ mod tests {
     use crate::wallet::scan::tests::pay_coins;
     use crate::wallet::scan::Scanner;
     use crate::wallet::state::load;
+
+    /// While a transaction waits for a block, `available` is the smaller of
+    /// what the account could spend before it and what it can spend once it is
+    /// confirmed, its change included, and `unconfirmed` is what it pays the
+    /// account beyond what it spends of it.
+    #[test]
+    fn change_is_available_and_only_a_gain_is_unconfirmed() {
+        use neptune_consensus::transaction::transaction_kernel::TransactionKernelProxy;
+        use neptune_mutator_set::removal_record::chunk_dictionary::ChunkDictionary;
+        use neptune_mutator_set::removal_record::RemovalRecord;
+
+        let coins = NativeCurrencyAmount::coins;
+        let now = Timestamp::now();
+        let with_pending = |returned: u32| {
+            let (seed_manager, public_keys) = account();
+            let mut state = Accounts::single(Scanner::ml_dsa(seed_manager, public_keys, 3));
+            let pay = |n| {
+                pay_coins(
+                    KeyType::Generation,
+                    0,
+                    true,
+                    vec![Coin::new_native_currency(coins(n))],
+                )
+            };
+            state.apply(&block(1, 0, vec![pay(10), pay(60)], vec![]));
+            let state = state.first_mut();
+            let sixty = state
+                .utxos()
+                .iter()
+                .find(|utxo| utxo.utxo.get_native_currency_amount() == coins(60));
+            let input = RemovalRecord {
+                absolute_indices: sixty.unwrap().absolute_index_set,
+                target_chunks: ChunkDictionary::default(),
+            };
+            let kernel = TransactionKernelProxy {
+                inputs: vec![input],
+                outputs: vec![],
+                announcements: vec![],
+                fee: coins(1),
+                coinbase: None,
+                timestamp: now,
+                mutator_set_hash: Digest::default(),
+                merge_bit: false,
+            }
+            .into_kernel();
+            state.record(&kernel, vec![], None, coins(returned));
+            balance(state, now)
+        };
+
+        // A payment of 5 from the 60, with a fee of 1, has 54 change.
+        let paying = with_pending(54);
+        assert_eq!(
+            (coins(64), coins(0)),
+            (paying.available.0, paying.unconfirmed.0)
+        );
+
+        // A withdrawal that spends the 60 and gets 70 back gains 10.
+        let withdrawing = with_pending(70);
+        assert_eq!(
+            (coins(70), coins(10)),
+            (withdrawing.available.0, withdrawing.unconfirmed.0)
+        );
+    }
 
     /// The wallet keeps a UTXO with a coin that `neptune-core` does not know,
     /// also after a restart, reports its coins apart from the NPT it can spend,
@@ -1743,9 +2022,11 @@ mod tests {
         assert_eq!(
             api::Balance {
                 available: NativeCurrencyAmount::coins(1).into(),
-                time_locked: zero.into(),
                 unconfirmed: zero.into(),
-                with_other_coins: NativeCurrencyAmount::coins(4).into(),
+                constrained: vec![api::Constrained {
+                    amount: NativeCurrencyAmount::coins(4).into(),
+                    what: "NPT beside other coins; only their dapp spends it".to_owned(),
+                }],
                 other_coins: vec![vnpt_coins(&[2, 3]), foreign_coins],
             },
             before
@@ -1760,7 +2041,7 @@ mod tests {
         let mixed = state.utxos()[2].absolute_index_set;
         state.apply(&block(2, 10, vec![], vec![mixed]));
         let after = balance(state, now);
-        assert_eq!(zero, after.with_other_coins.0);
+        assert_eq!(Vec::<api::Constrained>::new(), after.constrained);
         assert_eq!(vec![vnpt_coins(&[2])], after.other_coins);
         state.roll_back_to(created.id);
         assert_eq!(before, balance(state, now));

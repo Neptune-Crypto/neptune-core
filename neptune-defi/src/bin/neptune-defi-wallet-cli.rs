@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::error::Error;
 use std::io::stdout;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -105,14 +106,13 @@ enum Command {
     /// Show an address to receive a payment.
     Receive,
 
-    /// Send NPT. The wallet proves the transaction, which takes minutes, and
-    /// then submits it; `history` shows how far it is.
+    /// Send NPT, in one transaction, to each address the amount after it. The
+    /// wallet proves the transaction, which takes minutes, and then submits it;
+    /// `history` shows how far it is.
     Send {
-        address: String,
-
-        /// The amount, in NPT.
-        #[clap(value_parser = api::parse_amount)]
-        amount: NativeCurrencyAmount,
+        /// Addresses, each followed by the amount it gets, in NPT.
+        #[clap(value_names = ["ADDRESS", "AMOUNT"], required = true, num_args = 2..)]
+        payments: Vec<String>,
 
         /// The fee, in NPT, instead of the default one.
         #[clap(long, value_parser = api::parse_amount)]
@@ -146,6 +146,12 @@ enum Command {
 
     /// Cancel a transaction that was not submitted yet.
     Cancel {
+        #[clap(value_parser = parse_id)]
+        id: Digest,
+    },
+
+    /// Show one transaction and how far it is.
+    Transaction {
         #[clap(value_parser = parse_id)]
         id: Digest,
     },
@@ -184,6 +190,11 @@ enum Command {
     /// have it do that. Both programs must be running.
     Dapp {
         dapp: String,
+
+        /// Go on without showing what the command would do and asking first,
+        /// for a command that the dapp can preview.
+        #[clap(long)]
+        yes: bool,
 
         /// The dapp's command, and what it takes. Without it, the commands are
         /// shown.
@@ -268,7 +279,7 @@ impl Client {
     async fn confirm(&self, method: &str, request: impl Serialize) -> Result<(), Box<dyn Error>> {
         let summary: api::Summary = self.call(method, request).await?;
         for line in ui::summary_lines(&summary) {
-            println!("{line}");
+            println!("{}", linked(&line));
         }
         println!("Send? [y/N]");
         let mut answer = String::new();
@@ -312,6 +323,7 @@ impl Client {
         account: u32,
         typed: &[String],
         network: Network,
+        yes: bool,
     ) -> Result<(), Box<dyn Error>> {
         let connections: Vec<api::ConnectedDapp> = self.call("defi_connections", json!([])).await?;
         let methods = connections
@@ -333,12 +345,31 @@ impl Client {
             }
             return Ok(());
         };
-        let method = methods
-            .into_iter()
-            .find(|method| method.name == *name)
+        let find = |name: &str| methods.iter().find(|method| method.name == name).cloned();
+        let method = find(name)
             .ok_or_else(|| format!("{dapp} has no command {name}; `dapp {dapp}` shows them"))?;
+        let params = method.read_in_order(typed, network)?;
+        let preview = method.preview.as_deref().and_then(find);
+        if let (Some(preview), false) = (preview, yes) {
+            let request = api::AskDappRequest {
+                params: params.clone(),
+                dapp: dapp.clone(),
+                account,
+                method: preview.name,
+            };
+            let result = self.ask_dapp(&request).await?;
+            if let MethodResult::Record(fields) = preview.result {
+                print!("{}", methods::show_record(&fields, &result)?);
+            }
+            println!("Go on? [y/N]");
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            if answer.trim() != "y" {
+                return Err("not done".into());
+            }
+        }
         let request = api::AskDappRequest {
-            params: method.read_in_order(typed, network)?,
+            params,
             dapp,
             account,
             method: method.name,
@@ -353,7 +384,7 @@ impl Client {
                     Some(pending) => self.approve(pending).await?,
                     None => {
                         println!("id:      {}", id.to_hex());
-                        println!("It needs no approval; `history` shows how far it is.");
+                        println!("It needs no approval; `transaction <id>` tracks it.");
                     }
                 }
             }
@@ -391,7 +422,10 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             let status: api::Status = client.call("defi_status", json!([])).await?;
             let height = |height: Option<u64>| height.map_or("none".to_owned(), |h| h.to_string());
             let yes = |is: bool| if is { "yes" } else { "no" };
-            println!("ready:       {}", yes(status.ready));
+            println!(
+                "ready:       {}",
+                json!(status.ready).as_str().unwrap_or_default()
+            );
             println!("network:     {}", status.network);
             println!(
                 "wallet at:   {}",
@@ -448,10 +482,16 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             let request = api::AccountRequest { account };
             let balance: api::Balance = client.call("defi_balance", request).await?;
             println!("available:   {}", npt(balance.available));
-            println!("time-locked: {}", npt(balance.time_locked));
             println!("unconfirmed: {}", npt(balance.unconfirmed));
+            if !balance.constrained.is_empty() {
+                println!("Constrained:");
+            }
+            for constrained in balance.constrained {
+                let what = methods::plain(&constrained.what);
+                let amount = api::rounded(constrained.amount.0);
+                println!("  {amount} {what}");
+            }
             if !balance.other_coins.is_empty() {
-                println!("with others: {}", npt(balance.with_other_coins));
                 println!("Other coins, which only their dapp can spend:");
             }
             for coins in balance.other_coins {
@@ -472,17 +512,13 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             println!("{}", receive.address);
         }
         Command::Send {
-            address,
-            amount,
+            payments,
             fee: typed_fee,
             yes,
             no_lustration,
         } => {
             let mut request = api::SendRequest {
-                payments: vec![api::Payment {
-                    address,
-                    amount: amount.into(),
-                }],
+                payments: payments_of(&payments)?,
                 fee: fee(typed_fee),
                 account,
                 preview: true,
@@ -520,6 +556,10 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         Command::Cancel { id } => {
             let _: serde_json::Value = client.call("defi_cancel", api::IdRequest { id }).await?;
             println!("cancelled");
+        }
+        Command::Transaction { id } => {
+            let request = api::TransactionRequest { id, account };
+            print_transaction(client.call("defi_transaction", request).await?);
         }
         Command::History { page } => {
             let request = api::HistoryRequest { page, account };
@@ -563,7 +603,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
                 client.call("defi_connections", json!([])).await?;
             for connection in connections {
                 let note = if connection.always_allowed {
-                    ", always allowed"
+                    ", always allowed: its transactions are sent without approval"
                 } else {
                     ""
                 };
@@ -573,8 +613,10 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
                 );
             }
         }
-        Command::Dapp { dapp, typed } => {
-            client.run_dapp(dapp, account, &typed, args.network).await?;
+        Command::Dapp { dapp, yes, typed } => {
+            client
+                .run_dapp(dapp, account, &typed, args.network, yes)
+                .await?;
         }
         Command::Pending => {
             let pending: Vec<api::Pending> = client.call("defi_pending", json!([])).await?;
@@ -592,17 +634,46 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// The payments typed as `typed`: addresses, each followed by its amount.
+fn payments_of(typed: &[String]) -> Result<Vec<api::Payment>, Box<dyn Error>> {
+    if !typed.len().is_multiple_of(2) {
+        return Err("each address needs an amount after it".into());
+    }
+    typed
+        .chunks(2)
+        .map(|pair| {
+            let amount =
+                api::parse_amount(&pair[1]).map_err(|error| format!("{}: {error}", pair[1]))?;
+            Ok(api::Payment {
+                address: pair[0].clone(),
+                amount: amount.into(),
+            })
+        })
+        .collect()
+}
+
 fn print_sent(sent: api::Sent) {
     println!("id:      {}", sent.id.to_hex());
     println!("fee:     {}", npt(sent.fee));
     println!("retires: {}", date(sent.retirement));
+    println!("queued for proving; `transaction <id>` tracks it");
+    println!("if no block includes it before it retires, its inputs are free again");
 }
 
 /// What a dapp's transaction does. Only the last line and the descriptions of
 /// coins are the dapp's words.
 fn print_pending(pending: &api::Pending) {
     for line in ui::pending_lines(pending) {
-        println!("{line}");
+        println!("{}", linked(&line));
+    }
+}
+
+/// `line` with lustration a link to its documentation, if it goes to a
+/// terminal.
+fn linked(line: &str) -> String {
+    match std::io::stdout().is_terminal() {
+        true => ui::link_lustration_text(line),
+        false => line.to_owned(),
     }
 }
 
@@ -629,6 +700,13 @@ fn print_history(history: api::History) {
 
     println!("Transactions:");
     for transaction in history.transactions {
+        print_transaction(transaction);
+    }
+}
+
+/// Print `transaction`, its status first.
+fn print_transaction(transaction: api::Transaction) {
+    {
         let status = match transaction.status {
             TransactionStatus::Drafted => "waiting for its dapp".to_owned(),
             TransactionStatus::WaitingForApproval => "waiting for approval".to_owned(),
@@ -676,6 +754,10 @@ async fn run_ui(client: UserClient, network: Network, account: u32) -> Result<()
         .map_err(message)?;
     let title = format!(" neptune-defi-wallet - {network} - account {account}");
     let mut terminal = ratatui::init();
+    // A terminal without an alternate screen, such as GNU screen by default,
+    // still shows what was there before, which the first frame would not
+    // overwrite.
+    terminal.clear()?;
     execute!(stdout(), EnableMouseCapture, EnableBracketedPaste)?;
     // `ratatui::init` restores the terminal after a panic, but for the mouse.
     let restore = std::panic::take_hook();
@@ -730,15 +812,21 @@ async fn ui_loop(
                     match tokio::time::timeout(QUICK_ANSWER, &mut call).await {
                         Ok(answer) => answer,
                         Err(_) => {
-                            terminal.draw(|frame| ui::draw(&app, frame))?;
+                            terminal.draw(|frame| {
+                                ui::draw(&app, frame);
+                                ui::link_lustration(frame.buffer_mut());
+                            })?;
                             call.await
                         }
                     }
                 };
-                effects.extend(app.answered(request, answer));
+                effects.extend(app.answered(*request, answer));
             }
             None => {
-                terminal.draw(|frame| ui::draw(&app, frame))?;
+                terminal.draw(|frame| {
+                    ui::draw(&app, frame);
+                    ui::link_lustration(frame.buffer_mut());
+                })?;
                 let event = tokio::task::block_in_place(event::read)?;
                 effects.extend(app.handle(event, Instant::now()));
             }

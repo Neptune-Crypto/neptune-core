@@ -40,6 +40,7 @@ use crate::chain::BlockId;
 use crate::cookie::Cookie;
 use crate::plugin::read_line;
 use crate::plugin::send;
+use crate::wallet::build::Recipient;
 use crate::wallet::methods::to_the_minute;
 
 /// The height of the made-up tip.
@@ -118,6 +119,8 @@ impl Mock {
         };
         let transaction = |id, amount, status| api::Transaction {
             id: digest(id),
+            paid: api::paid(&[payment(amount)]),
+            to: api::recipients(&[payment(amount)]),
             payments: vec![payment(amount)],
             dapp: None,
             fee: cents(1),
@@ -223,7 +226,13 @@ impl Mock {
                 let NoParams {} = parse(params)?;
                 let tip_time = now - Timestamp::minutes(4);
                 json!(api::Status {
-                    ready: api::is_ready(true, Some(&state.peers), Some(tip_time), now),
+                    ready: api::readiness(
+                        true,
+                        Some(HEIGHT),
+                        Some(&state.peers),
+                        Some(tip_time),
+                        now
+                    ),
                     network,
                     block: Some(block(HEIGHT)),
                     node_height: Some(HEIGHT),
@@ -271,9 +280,23 @@ impl Mock {
                 state.label(account)?;
                 json!(api::Balance {
                     available,
-                    time_locked: npt(12),
                     unconfirmed: npt(5),
-                    with_other_coins: npt(3),
+                    constrained: vec![
+                        api::Constrained {
+                            amount: npt(12),
+                            what: "NPT time-locked; the first is released 2029-03-01 12:00"
+                                .to_owned(),
+                        },
+                        api::Constrained {
+                            amount: npt(3),
+                            what: "NPT beside other coins; only their dapp spends it".to_owned(),
+                        },
+                        api::Constrained {
+                            amount: npt(3),
+                            what: "sofun: vNPT offered by bid 1; cancel the bid to get it back"
+                                .to_owned(),
+                        },
+                    ],
                     other_coins: vec![
                         vnpt(3, Some("3 vNPT in a vault")),
                         vnpt(1, None),
@@ -305,6 +328,13 @@ impl Mock {
                 state.label(request.account)?;
                 if request.payments.is_empty() {
                     return Err(refused("there is nothing to send"));
+                }
+                // The wallet refuses an address that does not parse, so the
+                // mock does too.
+                for payment in &request.payments {
+                    if let Err(error) = Recipient::parse(&payment.address, network) {
+                        return Err(refused(format!("invalid address: {error}")));
+                    }
                 }
                 if request.preview {
                     let paid = request.payments.iter();
@@ -345,6 +375,16 @@ impl Mock {
                     ));
                 }
                 json!({})
+            }
+            "defi_transaction" => {
+                let api::TransactionRequest { account, id } = parse(params)?;
+                state.label(account)?;
+                let found = state
+                    .transactions
+                    .iter()
+                    .find(|(of, transaction)| *of == account && transaction.id == id);
+                let found = found.ok_or_else(|| refused("there is no such transaction"))?;
+                json!(found.1)
             }
             "defi_history" => {
                 let api::HistoryRequest { account, .. } = parse(params)?;
@@ -548,6 +588,8 @@ impl State {
         let now = Timestamp::now();
         let transaction = api::Transaction {
             id,
+            paid: api::paid(&payments),
+            to: api::recipients(&payments),
             payments,
             dapp,
             fee: fee.unwrap_or(cents(1)),
@@ -585,13 +627,22 @@ fn sofun(account: u32) -> api::ConnectedDapp {
 fn dapp_reads(method: &str, now: Timestamp) -> Value {
     match method {
         "bid_list" => json!([
-            {"bid": 0, "offersVnpt": npt(3), "demandsNpt": npt(2), "status": "open",
+            {"bid": 0, "offersVnpt": npt(2), "demandsNpt": npt(3), "markup": "50.00%",
+             "exchange": "2 vNPT now for 3 NPT time-locked for three years", "status": "open",
              "fillableUntil": to_the_minute(now + Timestamp::days(3)), "releaseDate": ""},
-            {"bid": 1, "offersVnpt": npt(10), "demandsNpt": npt(7), "status": "filled",
+            {"bid": 1, "offersVnpt": npt(10), "demandsNpt": npt(12), "markup": "20.00%",
+             "exchange": "10 vNPT now for 12 NPT time-locked for three years", "status": "filled",
              "fillableUntil": "", "releaseDate": to_the_minute(now + Timestamp::years(3))},
-            {"bid": 2, "offersVnpt": npt(1), "demandsNpt": cents(50), "status": "claimed",
+            {"bid": 2, "offersVnpt": npt(1), "demandsNpt": cents(150), "markup": "50.00%",
+             "exchange": "1 vNPT now for 1.5 NPT time-locked for three years", "status": "claimed",
              "fillableUntil": "", "releaseDate": to_the_minute(now - Timestamp::days(1))},
         ]),
+        // ponytail: the same answer whatever the amount typed.
+        "bid_preview" => json!({
+            "exchange": "3 vNPT now for 3.75 NPT time-locked for three years",
+            "markup": "25.00%",
+            "depositNpt": npt(0),
+        }),
         "vault_balance" => json!([{"availableVnpt": npt(4), "largestWithdrawalNpt": npt(3)}]),
         _ => json!([]),
     }

@@ -6,7 +6,8 @@
 //! in a session under the token the user gave it by connecting it. The user
 //! approves them there. It answers `neptune-defi-wallet`, which opens sessions
 //! too: the methods `vault_*` and [`bid_*`](sofun::service), which the user's
-//! client calls with `defi_askDapp`, and `dapp_describe` and `dapp_connected`.
+//! client calls with `defi_askDapp`, and `dapp_describe`, `dapp_constrained` and
+//! `dapp_connected`.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -129,6 +130,7 @@ pub(crate) fn methods() -> Vec<Method> {
         params,
         result: MethodResult::Transaction,
         only_reads: false,
+        preview: None,
     };
     vec![
         Method {
@@ -140,6 +142,7 @@ pub(crate) fn methods() -> Vec<Method> {
                 Field::new("largestWithdrawalNpt", FieldType::Amount),
             ]),
             only_reads: true,
+            preview: None,
         },
         asks(
             "vault_deposit",
@@ -595,6 +598,37 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
         }])
     }
 
+    /// What the account holds under a condition, for the wallet: its vNPT,
+    /// which the NPT in vaults backs, and what its bids offer or won.
+    async fn constrained(&self, account: u32) -> Result<Vec<api::Constrained>, Failure> {
+        let [balance] = self.balance(account).await?;
+        let vnpt = NativeCurrencyAmount::from(balance.available_vnpt);
+        let vaulted = (!vnpt.is_zero()).then(|| api::Constrained {
+            amount: vnpt.into(),
+            what: "vNPT, backed by NPT in vaults; withdraw it to spend it as NPT".to_owned(),
+        });
+        let bids = self.list_bids(account).await?.into_iter();
+        let held = bids.filter_map(|bid| match bid.status.as_str() {
+            "open" => Some(api::Constrained {
+                amount: bid.offers_vnpt,
+                what: format!(
+                    "vNPT offered by bid {}; cancel the bid to get it back",
+                    bid.bid
+                ),
+            }),
+            "filled" => Some(api::Constrained {
+                amount: bid.demands_npt,
+                what: format!(
+                    "NPT won by bid {}; claim it from {}",
+                    bid.bid,
+                    bid.release_date.unwrap_or_default()
+                ),
+            }),
+            _ => None,
+        });
+        Ok(vaulted.into_iter().chain(held).collect())
+    }
+
     /// What each of `coins` is, for the wallet.
     fn describe(&self, coins: &[api::OtherCoins]) -> Vec<Option<String>> {
         coins
@@ -668,6 +702,10 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Answerer for VaultService<C> {
                 let NoParams {} = parse(params)?;
                 self.wallet(account).await.map_err(failed)?;
                 json!({})
+            }
+            "dapp_constrained" => {
+                let NoParams {} = parse(params)?;
+                json!(self.constrained(account).await.map_err(failed)?)
             }
             "dapp_describe" => {
                 let api::DescribeRequest { coins } = parse(params)?;

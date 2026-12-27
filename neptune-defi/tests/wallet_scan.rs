@@ -449,7 +449,7 @@ async fn sends_are_proven_submitted_and_confirmed() {
         for _ in 0..blocks_while_proving {
             mine_block(&mut state).await;
         }
-        let transaction = prove(witness, &client, NETWORK).await.unwrap();
+        let transaction = prove(witness, &client, NETWORK).await.unwrap().transaction;
         let tip = state.lock_guard().await.chain.tip().clone();
         assert_eq!(
             tip.mutator_set_accumulator_after().unwrap().hash(),
@@ -497,7 +497,7 @@ async fn sends_are_proven_submitted_and_confirmed() {
     )
     .await
     .unwrap();
-    let transaction = prove(witness, &client, NETWORK).await.unwrap();
+    let transaction = prove(witness, &client, NETWORK).await.unwrap().transaction;
     for _ in 0..4 {
         mine_block(&mut state).await;
     }
@@ -543,7 +543,10 @@ async fn proven_send(
     )
     .await
     .unwrap();
-    let transaction = prove(witness.clone(), client, NETWORK).await.unwrap();
+    let transaction = prove(witness.clone(), client, NETWORK)
+        .await
+        .unwrap()
+        .transaction;
     (witness, transaction)
 }
 

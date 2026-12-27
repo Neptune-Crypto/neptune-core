@@ -395,17 +395,14 @@ fn start_sofun(setup: &Setup) -> Child {
 }
 
 /// The value in the column `name` of the first row of the table in `output`,
-/// whose values have no spaces.
+/// whose values have no spaces. A column's values start where its name does.
 fn cell(output: &str, name: &str) -> String {
     let mut lines = output.lines();
-    let header = lines.find(|line| line.split_whitespace().any(|column| column == name));
+    let header = lines.find(|line| line.contains(name));
     let header = header.unwrap_or_else(|| panic!("no {name} in {output}"));
-    let column = header.split_whitespace().position(|column| column == name);
+    let column = header.find(name).unwrap();
     let row = lines.next().unwrap_or_else(|| panic!("no row in {output}"));
-    row.split_whitespace()
-        .nth(column.unwrap())
-        .unwrap()
-        .to_owned()
+    row[column..].split_whitespace().next().unwrap().to_owned()
 }
 
 fn field(output: &str, name: &str) -> String {
@@ -430,7 +427,7 @@ async fn every_method_works_through_the_command_line() {
 
     let balance = user.ok(&["balance"]).await;
     assert_ne!("0 NPT", field(&balance, "available"));
-    assert_ne!("0 NPT", field(&balance, "time-locked"));
+    assert!(balance.contains("NPT time-locked"), "{balance}");
     assert_eq!("0 NPT", field(&balance, "unconfirmed"));
 
     let address = user.ok(&["receive"]).await.trim().to_owned();
@@ -443,6 +440,7 @@ async fn every_method_works_through_the_command_line() {
         (vec![&address, "42000000"], "at most"),
         (vec![&address, "42000001"], "too large"),
         (vec![&address, "."], "not an amount"),
+        (vec![&address, "1", &address], "needs an amount after it"),
         (vec!["--", &address, "-1"], "more than 0"),
     ] {
         let error = user.refused(&[&["send"], &arguments[..]].concat()).await;
@@ -456,14 +454,17 @@ async fn every_method_works_through_the_command_line() {
     assert!(!success && output.contains("not sent"), "{output}");
     // The address is the account's own, so only the fee is a cost.
     assert!(output.contains("costs:    0.25 NPT"), "{output}");
-    assert!(output.contains("1.5 NPT, to this account"), "{output}");
+    assert!(output.contains("1.5 NPT, back to this account"), "{output}");
     assert_eq!(balance, user.ok(&["balance"]).await);
     let (success, sent) = user.cli_typing(&send, "y\n").await;
     assert!(success, "{sent}");
     let sent_id = field(&sent, "id");
     assert_eq!("0.25 NPT", field(&sent, "fee"));
     user.wait_for_history("status: submitted").await;
-    assert_ne!("0 NPT", field(&user.ok(&["balance"]).await, "unconfirmed"));
+    // What comes back is change, which is available, and not unconfirmed.
+    let pending = user.ok(&["balance"]).await;
+    assert_eq!("0 NPT", field(&pending, "unconfirmed"));
+    assert_ne!(field(&balance, "available"), field(&pending, "available"));
     let error = user.refused(&["cancel", &sent_id]).await;
     assert!(error.contains("was submitted"), "{error}");
     let unknown = Digest::default().to_hex();
@@ -592,7 +593,7 @@ async fn an_imported_phrase_is_opened_by_its_password() {
     let (success, output) = user.cli_typing(&always_allow, "secret\n").await;
     assert!(success, "{output}");
     assert_eq!(
-        "vaults in account 0, always allowed\n",
+        "vaults in account 0, always allowed: its transactions are sent without approval\n",
         user.ok(&["connections"]).await
     );
     user.ok(&["always-allow", DAPP, "--off"]).await;
@@ -831,10 +832,13 @@ async fn a_transaction_can_be_cancelled_until_it_is_submitted() {
         .await;
     setup.wait_for_mempool(1).await;
 
+    // Only the transaction kept spends: 1 NPT and its fee.
     let after = wallet.balance().await;
-    let sum = |balance: &api::Balance| balance.available.0 + balance.unconfirmed.0;
-    assert_eq!(sum(&balance), sum(&after));
-    assert!(after.available.0 > NativeCurrencyAmount::coins(0));
+    let history: api::History = wallet.ok("defi_history", json!([])).await;
+    let kept = history.transactions.iter().find(|t| t.id == kept).unwrap();
+    let spent = NativeCurrencyAmount::coins(1) + kept.fee.0;
+    assert_eq!(balance.available.0, after.available.0 + spent);
+    assert_eq!(NativeCurrencyAmount::coins(0), after.unconfirmed.0);
 }
 
 /// A wallet that has not caught up builds no transaction. One whose state
@@ -942,7 +946,7 @@ async fn requests_without_the_cookie_and_malformed_ones_are_refused() {
 
     // This node does not list its peers, so the wallet is not ready.
     assert_eq!(None, status.peers);
-    assert!(!status.ready);
+    assert_eq!(api::Readiness::PeersUnknown, status.ready);
 
     // The node dials what is a multiaddress, and refuses what is not.
     let _: Value = wallet
@@ -973,11 +977,13 @@ async fn the_screens_are_the_wallets_and_those_of_the_dapps_connected() {
         params: vec![],
         result: MethodResult::Rows(vec![]),
         only_reads: true,
+        preview: None,
     };
     let act = Method {
         name: "act".to_owned(),
         result: MethodResult::Transaction,
         only_reads: false,
+        preview: None,
         ..list.clone()
     };
     let registration = api::RegisterRequest {
@@ -2625,8 +2631,8 @@ async fn neptune_sofun_works_through_the_command_line() {
         eventually("the balance changes", || async {
             let (success, balance) = sofun(&["vault_balance"], "").await;
             assert!(success, "{balance}");
-            (cell(&balance, "availableVnpt") == available
-                && cell(&balance, "largestWithdrawalNpt") == largest)
+            (cell(&balance, "available vnpt") == available
+                && cell(&balance, "largest withdrawal npt") == largest)
                 .then_some(())
         })
         .await;

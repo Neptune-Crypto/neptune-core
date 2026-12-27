@@ -6,11 +6,19 @@
 //!
 //! A node admits a transaction only if its mutator set is that of one of the
 //! last few blocks. If more blocks arrive while the wallet proves, it brings the
-//! transaction up to the tip with `Advance` before it fixes it. Once the
-//! transaction is in the node's mempool, the node keeps it up to date.
+//! transaction up to the tip with `Advance` before it fixes it.
+//!
+//! A node updates a transaction in its mempool to a new tip only if it upgrades
+//! proofs, and a block includes only a transaction that is up to date. So the
+//! wallet keeps each transaction it submitted, as [`Kept`], and after a block
+//! that does not decide it, [`advance`] brings it to the new tip, and the
+//! wallet submits it again.
 
 use std::fmt;
 use std::io;
+
+use serde::Deserialize;
+use serde::Serialize;
 
 use neptune_consensus::block::mutator_set_update::MutatorSetCatchUp;
 use neptune_consensus::chaintx::forge::forge;
@@ -26,6 +34,7 @@ use neptune_consensus::proof_abstractions::triton_vm_job_queue::vm_job_queue;
 use neptune_consensus::proof_abstractions::triton_vm_job_queue::TritonVmJobPriority;
 use neptune_consensus::proof_abstractions::tx_proving_capability::TxProvingCapability;
 use neptune_consensus::transaction::primitive_witness::PrimitiveWitness;
+use neptune_consensus::transaction::transaction_proof::TransactionProof;
 use neptune_consensus::transaction::transaction_proof::TransactionProofType;
 use neptune_consensus::transaction::validity::single_proof::fix_link_tx;
 use neptune_consensus::transaction::validity::single_proof::SingleProof;
@@ -211,7 +220,7 @@ pub async fn prove<C: RpcApi + Clone + Sync>(
     witness: PrimitiveWitness,
     client: &C,
     network: Network,
-) -> Result<Transaction, ProveError> {
+) -> Result<Kept, ProveError> {
     let options = proof_job_options(network);
     let height: BlockHeight = client.height().await?.height;
     let rules = ConsensusRuleSet::infer_from(network, height.next());
@@ -256,7 +265,54 @@ pub async fn prove<C: RpcApi + Clone + Sync>(
         mutator_set = catch_up.new_mutator_set;
     }
 
-    Ok(fix_link_tx(link_tx, rules, vm_job_queue(), options).await?)
+    Ok(Kept {
+        transaction: fix_link_tx(link_tx, rules, vm_job_queue(), options).await?,
+        mutator_set,
+        inputs,
+    })
+}
+
+/// A proven transaction, with what it takes to bring it to a later tip: the
+/// mutator set it is up to date with, and its inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kept {
+    pub transaction: Transaction,
+    mutator_set: MutatorSetAccumulator,
+    inputs: Inputs,
+}
+
+/// `kept` brought up to the tip of the node that `client` reads, or `None` if
+/// it is up to date. This takes one proof.
+pub async fn advance<C: RpcApi + Clone + Sync>(
+    kept: &Kept,
+    client: &C,
+    network: Network,
+) -> Result<Option<Kept>, ProveError> {
+    let (lag, catch_up) = kept.inputs.catch_up(&kept.mutator_set, client).await?;
+    if lag == 0 {
+        return Ok(None);
+    }
+    let TransactionProof::SingleProof(proof) = &kept.transaction.proof else {
+        return Err(ProveError::Advance("it has no single proof".to_owned()));
+    };
+    let height: BlockHeight = client.height().await?.height;
+    let transaction = Transaction::new_with_updated_mutator_set_records_given_proof(
+        kept.transaction.kernel.clone(),
+        &kept.mutator_set,
+        &catch_up,
+        proof.clone(),
+        vm_job_queue(),
+        proof_job_options(network),
+        None,
+        ConsensusRuleSet::infer_from(network, height.next()),
+    )
+    .await
+    .map_err(|error| ProveError::Advance(format!("{error:#}")))?;
+    Ok(Some(Kept {
+        transaction,
+        mutator_set: catch_up.new_mutator_set,
+        inputs: kept.inputs.clone(),
+    }))
 }
 
 /// Submit `transaction`, which the wallet of `driver` built, to the node, which
@@ -334,6 +390,7 @@ pub(crate) fn link_primitive_witness(witness: PrimitiveWitness) -> LinkPrimitive
 /// What bringing a transaction's inputs up to the tip takes: for each input,
 /// in order, its item, sender randomness, receiver preimage and AOCL leaf
 /// index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Inputs(Vec<(Digest, Digest, Digest, u64)>);
 
 impl Inputs {

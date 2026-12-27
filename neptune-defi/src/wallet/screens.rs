@@ -80,6 +80,7 @@ pub fn wallet_screens() -> Vec<Screen> {
         params,
         result,
         only_reads,
+        preview: None,
     };
     let screen = |name: &str, help: &str, view, actions| Screen {
         name: name.to_owned(),
@@ -123,7 +124,7 @@ pub fn wallet_screens() -> Vec<Screen> {
                 "Show the wallet's status",
                 vec![],
                 MethodResult::Record(vec![
-                    field("ready", Boolean),
+                    field("ready", Text),
                     field("network", Text),
                     field("block.height", Integer),
                     field("nodeHeight", Integer),
@@ -194,9 +195,11 @@ pub fn wallet_screens() -> Vec<Screen> {
                 vec![account()],
                 MethodResult::Record(vec![
                     field("available", Amount),
-                    field("timeLocked", Amount),
                     field("unconfirmed", Amount),
-                    field("withOtherCoins", Amount),
+                    field(
+                        "constrained",
+                        Rows(vec![field("amount", Amount), field("what", Text)]),
+                    ),
                     other_coins("otherCoins"),
                 ]),
                 true,
@@ -263,6 +266,8 @@ pub fn wallet_screens() -> Vec<Screen> {
                             // first, and the id, which is long, last.
                             field("timestamp", Date),
                             field("status.state", Text),
+                            field("paid", Amount),
+                            field("to", Text),
                             field("fee", Amount),
                             field("dapp", Text),
                             field("status.block.height", Integer),
@@ -274,7 +279,26 @@ pub fn wallet_screens() -> Vec<Screen> {
                 ]),
                 true,
             )),
-            vec![cancel()],
+            vec![
+                method(
+                    "defi_transaction",
+                    "Show how far a transaction is",
+                    vec![field("id", Hash), account()],
+                    MethodResult::Record(vec![
+                        field("status.state", Text),
+                        field("status.block.height", Integer),
+                        field("status.reason", Text),
+                        field("retirement", Date),
+                        field("fee", Amount),
+                        field(
+                            "payments",
+                            Rows(vec![field("amount", Amount), field("address", Address)]),
+                        ),
+                    ]),
+                    true,
+                ),
+                cancel(),
+            ],
         ),
         screen(
             "Approvals",
@@ -298,7 +322,8 @@ pub fn wallet_screens() -> Vec<Screen> {
         ),
         screen(
             "Dapps",
-            "The dapps connected, and what each may do",
+            "The dapps connected, and what each may do. An always allowed dapp's \
+             transactions are sent without asking you to approve them",
             Some(method(
                 "defi_connections",
                 "Show the dapps connected",
@@ -402,6 +427,7 @@ mod tests {
         assert_eq!("bid_list", screen.view.unwrap().name);
         let actions = [
             "bid_place",
+            "bid_preview",
             "bid_cancel",
             "bid_claim",
             "vault_balance",
@@ -467,9 +493,12 @@ mod tests {
                 "defi_balance",
                 json!(api::Balance {
                     available: amount(),
-                    time_locked: amount(),
+
                     unconfirmed: amount(),
-                    with_other_coins: amount(),
+                    constrained: vec![api::Constrained {
+                        amount: amount(),
+                        what: "NPT time-locked".to_owned(),
+                    }],
                     other_coins: vec![api::OtherCoins {
                         type_script_hash: hash,
                         states: vec![],
@@ -498,6 +527,8 @@ mod tests {
                     }],
                     transactions: vec![api::Transaction {
                         id: hash,
+                        paid: amount(),
+                        to: "nolgar1abcd...wxyz".to_owned(),
                         payments: vec![],
                         dapp: Some("sofun".to_owned()),
                         fee: amount(),
@@ -543,7 +574,7 @@ mod tests {
             (
                 "defi_status",
                 json!(api::Status {
-                    ready: true,
+                    ready: api::Readiness::Ready,
                     network: NETWORK,
                     block: Some(block),
                     node_height: Some(4),
@@ -573,12 +604,15 @@ mod tests {
         }
         for (name, expected) in [
             ("defi_balance", "12.5 vNPT    0000"),
-            ("defi_history", "confirmed     2.5  sofun  3"),
-            ("defi_history", "2.5     3                             true"),
-            ("defi_pending", "sofun  2.5             2.5"),
-            ("defi_status", "block.height:  3"),
+            (
+                "defi_history",
+                "confirmed     2.5   nolgar1abcd...wxyz  2.5  sofun  3",
+            ),
+            ("defi_history", "spent in height  is change"),
+            ("defi_pending", "sofun  2.5              2.5"),
+            ("defi_status", "block height:   3"),
             ("defi_status", "0.21.0   /ip4/1.2.3.4/tcp/9798"),
-            ("defi_connect", "tokenFile: /token"),
+            ("defi_connect", "token file: /token"),
             ("defi_send", &format!("id:         {}", hash.to_hex())),
         ] {
             assert!(shown[name].contains(expected), "{name}:\n{}", shown[name]);
@@ -621,6 +655,7 @@ mod tests {
                 "defi_send" => takes::<api::SendRequest>(params),
                 "defi_history" => takes::<api::HistoryRequest>(params),
                 "defi_cancel" => takes::<api::IdRequest>(params),
+                "defi_transaction" => takes::<api::TransactionRequest>(params),
                 "defi_connect" | "defi_disconnect" => takes::<api::ConnectionRequest>(params),
                 "defi_alwaysAllow" => takes::<api::AlwaysAllowRequest>(params),
                 "defi_dial" => takes::<api::DialRequest>(params),

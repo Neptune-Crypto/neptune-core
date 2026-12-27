@@ -135,6 +135,12 @@ pub struct Method {
     /// allowed, `defi_askDapp` takes the password for all other methods.
     #[serde(default)]
     pub only_reads: bool,
+
+    /// The method of the same dapp that says what this one would do, which a
+    /// client shows for the user to confirm before calling this one. It only
+    /// reads, takes the same parameters, and answers a [`MethodResult::Record`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 /// What the user typed for one parameter: text, or, for a parameter of type
@@ -259,6 +265,24 @@ pub fn checked(mut methods: Vec<Method>) -> Result<Vec<Method>, String> {
         method.check()?;
     }
     check_names(methods.iter().map(|method| &method.name), false)?;
+    for method in &methods {
+        let Some(name) = &method.preview else {
+            continue;
+        };
+        let previews = methods.iter().any(|preview| {
+            preview.name == *name
+                && preview.only_reads
+                && preview.params == method.params
+                && matches!(preview.result, MethodResult::Record(_))
+        });
+        if !previews {
+            return Err(format!(
+                "the preview of {} is not a method that only reads, takes the same \
+                 parameters, and answers a record",
+                method.name
+            ));
+        }
+    }
     Ok(methods)
 }
 
@@ -315,6 +339,11 @@ fn read_fields(
         if is_blank && field.optional {
             continue;
         }
+        // A parameter that is not optional needs something typed, so that an
+        // empty field is no empty address, say.
+        if is_blank && typed.is_some() {
+            return Err(format!("{}: nothing typed", words(&field.name)));
+        }
         let value = match (&field.field_type, typed) {
             (_, None) => Err("missing".to_owned()),
             (FieldType::Rows(fields), Some(Typed::Rows(rows))) => rows
@@ -366,7 +395,7 @@ fn shown(field_type: &FieldType, value: &Value) -> Option<String> {
     match field_type {
         FieldType::Amount => serde_json::from_value::<RpcNativeCurrencyAmount>(value.clone())
             .ok()
-            .map(|amount| api::exact(NativeCurrencyAmount::from(amount))),
+            .map(|amount| api::rounded(NativeCurrencyAmount::from(amount))),
         FieldType::Address => value.as_str().map(printable),
         FieldType::Integer => value.as_u64().map(|integer| integer.to_string()),
         FieldType::Text => value.as_str().map(plain),
@@ -440,6 +469,26 @@ impl Entry {
     }
 }
 
+/// `name`, of a method or a field, as words for the user: without the
+/// wallet's prefix `defi_`, with a space for each underscore and dot, and with
+/// each capital letter lowered after a space, so that `defi_receivingAddress`
+/// is "receiving address".
+pub fn words(name: &str) -> String {
+    let name = name.strip_prefix("defi_").unwrap_or(name);
+    let mut words = String::new();
+    for character in name.chars() {
+        match character {
+            '_' | '.' => words.push(' '),
+            capital if capital.is_uppercase() => {
+                words.push(' ');
+                words.extend(capital.to_lowercase());
+            }
+            other => words.push(other),
+        }
+    }
+    words
+}
+
 /// The lines of `result`, which a method whose result is `result_type`
 /// returned. A transaction has none.
 pub fn entries(result_type: &MethodResult, result: &Value) -> Result<Vec<Entry>, String> {
@@ -509,7 +558,14 @@ fn rows_entries(fields: &[Field], rows: &Value, depth: usize) -> Result<Vec<Entr
 fn table_entries(fields: &[Field], rows: &Value, depth: usize) -> Result<Vec<Entry>, String> {
     let rows = rows.as_array().ok_or_else(malformed)?;
     if rows.is_empty() {
-        return Ok(vec![]);
+        return Ok(vec![Entry {
+            depth,
+            name: "none".to_owned(),
+            width: 0,
+            value: None,
+            row: Map::new(),
+            table: true,
+        }]);
     }
     let mut cells = vec![];
     for row in rows {
@@ -524,7 +580,10 @@ fn table_entries(fields: &[Field], rows: &Value, depth: usize) -> Result<Vec<Ent
     let widths: Vec<usize> = (0..fields.len())
         .map(|column| {
             let values = cells.iter().map(|(_, row)| row[column].chars().count());
-            values.chain([fields[column].name.len()]).max().unwrap_or(0)
+            values
+                .chain([words(&fields[column].name).chars().count()])
+                .max()
+                .unwrap_or(0)
         })
         .collect();
     // All columns but the last, padded and each followed by two spaces.
@@ -534,7 +593,7 @@ fn table_entries(fields: &[Field], rows: &Value, depth: usize) -> Result<Vec<Ent
             .map(|(cell, width)| format!("{cell:width$}  "))
             .collect()
     };
-    let names: Vec<String> = fields.iter().map(|field| field.name.clone()).collect();
+    let names: Vec<String> = fields.iter().map(|field| words(&field.name)).collect();
     let mut entries = vec![Entry {
         depth,
         name: padded(&names) + &names[fields.len() - 1],
@@ -561,7 +620,10 @@ fn table_entries(fields: &[Field], rows: &Value, depth: usize) -> Result<Vec<Ent
 /// its name, indented further.
 fn object_entries(fields: &[Field], object: &Value, depth: usize) -> Result<Vec<Entry>, String> {
     let object = object.as_object().ok_or_else(malformed)?;
-    let width = fields.iter().map(|field| field.name.len()).max();
+    let width = fields
+        .iter()
+        .map(|field| words(&field.name).chars().count())
+        .max();
     let width = width.unwrap_or(0) + 1;
     let mut entries = vec![];
     for field in fields {
@@ -575,7 +637,7 @@ fn object_entries(fields: &[Field], object: &Value, depth: usize) -> Result<Vec<
         };
         entries.push(Entry {
             depth,
-            name: field.name.clone(),
+            name: words(&field.name),
             width,
             value: shown,
             row: object.clone(),
@@ -639,6 +701,7 @@ mod tests {
             params: params.collect(),
             result,
             only_reads: false,
+            preview: None,
         }
     }
 
@@ -724,6 +787,25 @@ mod tests {
         assert!(many(MAX_METHODS));
         assert!(!many(MAX_METHODS + 1));
 
+        // A preview only reads, takes the same parameters, and answers a record.
+        let previewed = |change: &dyn Fn(&mut Method)| {
+            let mut acting = good.clone();
+            acting.preview = Some("do_it_preview".to_owned());
+            let mut preview = good.clone();
+            preview.name = "do_it_preview".to_owned();
+            preview.only_reads = true;
+            preview.result = MethodResult::Record(vec![]);
+            change(&mut preview);
+            checked(vec![acting, preview]).is_ok()
+        };
+        assert!(previewed(&|_| {}));
+        assert!(!previewed(&|preview| preview.only_reads = false));
+        assert!(!previewed(&|preview| preview.params = vec![]));
+        assert!(!previewed(
+            &|preview| preview.result = MethodResult::Rows(vec![])
+        ));
+        assert!(!previewed(&|preview| preview.name = "other".to_owned()));
+
         let mut noisy = good;
         noisy.help = format!("\u{1b}[2Ja\n\u{202e}{}", "b".repeat(MAX_TEXT));
         let [shown] = checked(vec![noisy]).unwrap().try_into().unwrap();
@@ -768,7 +850,7 @@ mod tests {
         let expected =
             format!("amount  to{gap}  at  note\n2.5     {long}  7   [2Jx\n{blank}8   \n");
         assert_eq!(Ok(expected), show(&fields, &rows));
-        assert_eq!(Ok(String::new()), show(&fields, &json!([])));
+        assert_eq!(Ok("none\n".to_owned()), show(&fields, &json!([])));
 
         for wrong in [
             json!({}),
@@ -805,7 +887,7 @@ mod tests {
         });
         let gap = " ".repeat(id.len() - 2);
         let expected = format!(
-            "at:       {}\nisSynced: true\nitems:\n  id{gap}  status.state\n  \
+            "at:        {}\nis synced: true\nitems:\n  id{gap}  status state\n  \
              {id}  queued\n  {id}  \n",
             to_the_minute(at)
         );

@@ -86,6 +86,18 @@ pub fn parse_fraction(typed: &str) -> Result<f64, String> {
         .ok_or_else(|| "not a number from 0 to 1".to_owned())
 }
 
+/// `amount` in coins, to 8 decimals as neptune-core shows it, without trailing
+/// zeros. It is exact if and only if no nau is in a later decimal; a coinbase
+/// reward and the default fee are not round in decimals, and a person reads 8
+/// decimals more easily than 30.
+pub fn rounded(amount: NativeCurrencyAmount) -> String {
+    amount
+        .to_string()
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
+}
+
 /// `amount` in coins, exact to the last nau, without trailing zeros.
 pub fn exact(amount: NativeCurrencyAmount) -> String {
     let digits = amount.display_lossless();
@@ -129,28 +141,58 @@ pub struct WithPasswordRequest {
 /// time between blocks.
 pub const READY_TIP_AGE: Timestamp = Timestamp::hours(2);
 
-/// Whether a wallet is ready, as [`Status::ready`] says: it has caught up
-/// (`is_synced`), the node has a peer, and the node's tip, made at `tip_time`,
-/// is younger than [`READY_TIP_AGE`] at `now`.
-pub fn is_ready(
+/// Whether a wallet is ready, as [`Status::ready`] says, or the first reason why
+/// it is not. In JSON each is the words that a client shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum Readiness {
+    #[serde(rename = "yes")]
+    Ready,
+    #[serde(rename = "no: catching up with the node")]
+    CatchingUp,
+    #[serde(rename = "no: the node does not answer")]
+    NodeSilent,
+    #[serde(rename = "no: the node does not list peers")]
+    PeersUnknown,
+    #[serde(rename = "no: the node has no peers")]
+    NoPeers,
+    #[serde(rename = "no: a peer has a higher tip")]
+    PeerAhead,
+    #[serde(rename = "no: the tip is over two hours old")]
+    OldTip,
+}
+
+/// Whether a wallet is ready: it has caught up (`is_synced`), the node, whose tip
+/// is at `node_height` and was made at `tip_time`, has a peer, no peer claims a
+/// higher tip, and the tip is younger than [`READY_TIP_AGE`] at `now`.
+pub fn readiness(
     is_synced: bool,
+    node_height: Option<u64>,
     peers: Option<&[Peer]>,
     tip_time: Option<Timestamp>,
     now: Timestamp,
-) -> bool {
-    let has_peer = peers.is_some_and(|peers| !peers.is_empty());
-    let tip_is_recent = tip_time.is_some_and(|tip_time| now < tip_time + READY_TIP_AGE);
-    is_synced && has_peer && tip_is_recent
+) -> Readiness {
+    let (Some(node_height), Some(tip_time)) = (node_height, tip_time) else {
+        return Readiness::NodeSilent;
+    };
+    match peers {
+        _ if !is_synced => Readiness::CatchingUp,
+        None => Readiness::PeersUnknown,
+        Some([]) => Readiness::NoPeers,
+        Some(peers) if peers.iter().any(|peer| peer.height > node_height) => Readiness::PeerAhead,
+        Some(_) if now >= tip_time + READY_TIP_AGE => Readiness::OldTip,
+        Some(_) => Readiness::Ready,
+    }
 }
 
 /// The result of `defi_status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
-    /// Whether the wallet has caught up, the node has a peer, and the node's
-    /// tip is younger than [`READY_TIP_AGE`]: if so, what the wallet shows is
-    /// likely what the network agrees on.
-    pub ready: bool,
+    /// Whether the wallet has caught up, the node has a peer, no peer is
+    /// ahead, and the node's tip is younger than [`READY_TIP_AGE`]: if so,
+    /// what the wallet shows is likely what the network agrees on.
+    pub ready: Readiness,
 
     pub network: Network,
 
@@ -249,24 +291,25 @@ pub struct AccountRequest {
     pub account: u32,
 }
 
-/// The result of `defi_balance`: what the unspent UTXOs hold. The NPT of each is
-/// counted in exactly one field.
+/// The result of `defi_balance`: what the account holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Balance {
-    /// What transactions can spend now.
+    /// The smaller of what the account could spend before its transactions
+    /// that no block decided, and what it can spend once they are confirmed,
+    /// their change included. Until then, the change cannot be spent.
     pub available: RpcNativeCurrencyAmount,
 
-    /// What is locked until a release date.
-    pub time_locked: RpcNativeCurrencyAmount,
-
-    /// The inputs of transactions without an outcome. What they pay back to the
-    /// wallet becomes available when they are confirmed.
+    /// What the account's transactions that no block decided pay it beyond
+    /// what they spend of it, as a withdrawal does. The wallet knows only its
+    /// own transactions: a payment from someone else counts once a block
+    /// confirms it.
     pub unconfirmed: RpcNativeCurrencyAmount,
 
-    /// The NPT in UTXOs that carry other coins too, which the wallet does not
-    /// spend.
-    pub with_other_coins: RpcNativeCurrencyAmount,
+    /// What is the account's but can be spent only under a condition: NPT
+    /// until its release date, NPT beside other coins only by their dapp, and
+    /// what the connected dapps say they hold for the account.
+    pub constrained: Vec<Constrained>,
 
     /// The coins of type scripts that `neptune-core` does not know, by type
     /// script.
@@ -374,6 +417,15 @@ pub struct IdRequest {
     pub id: Digest,
 }
 
+/// The parameters of `defi_transaction`, whose result is a [`Transaction`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TransactionRequest {
+    pub id: Digest,
+    #[serde(default)]
+    pub account: u32,
+}
+
 /// The parameters of `defi_history`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -427,12 +479,43 @@ pub struct Transaction {
     /// The payments asked for; none for a consolidation.
     pub payments: Vec<Paid>,
 
+    /// The NPT of all payments, as [`paid`] gives it.
+    pub paid: RpcNativeCurrencyAmount,
+
+    /// The payments' addresses, as [`recipients`] gives them.
+    pub to: String,
+
     /// The name of the dapp that asked for the transaction, if one did.
     pub dapp: Option<String>,
     pub fee: RpcNativeCurrencyAmount,
     pub timestamp: Timestamp,
     pub retirement: Option<Timestamp>,
     pub status: TransactionStatus,
+}
+
+/// The NPT of all of `payments`.
+pub fn paid(payments: &[Paid]) -> RpcNativeCurrencyAmount {
+    let amounts = payments
+        .iter()
+        .map(|payment| NativeCurrencyAmount::from(payment.amount));
+    amounts.sum::<NativeCurrencyAmount>().into()
+}
+
+/// The addresses of `payments`, each by its two ends, for a line of a table.
+pub fn recipients(payments: &[Paid]) -> String {
+    let addresses = payments.iter().map(|payment| shortened(&payment.address));
+    addresses.collect::<Vec<_>>().join(", ")
+}
+
+/// `address` by its first 12 and last 6 characters.
+fn shortened(address: &str) -> String {
+    let characters: Vec<char> = address.chars().collect();
+    if characters.len() <= 21 {
+        return address.to_owned();
+    }
+    let head: String = characters[..12].iter().collect();
+    let tail: String = characters[characters.len() - 6..].iter().collect();
+    format!("{head}...{tail}")
 }
 
 /// A payment that the wallet made.
@@ -532,6 +615,17 @@ pub struct AskDappRequest {
 #[serde(rename_all = "camelCase")]
 pub struct Asked {
     pub id: Digest,
+}
+
+/// An amount that the account holds under a condition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Constrained {
+    pub amount: RpcNativeCurrencyAmount,
+
+    /// The coin and the condition, such as "NPT time-locked; the first is
+    /// released 2030-01-01 00:00", in the words of `neptune-defi-wallet` or
+    /// of a dapp.
+    pub what: String,
 }
 
 /// The parameters of `dapp_describe`, a method that `neptune-defi-wallet` calls on
@@ -853,28 +947,39 @@ impl fmt::Debug for HashLockSecret {
 mod tests {
     use super::*;
 
-    /// A wallet is ready if and only if it has caught up, the node has a peer,
-    /// and the node's tip is younger than two hours.
+    /// A wallet is ready if and only if it has caught up, the node answers and
+    /// has a peer, no peer is ahead, and the node's tip is younger than two
+    /// hours; otherwise the first condition that fails is named.
     #[test]
     fn a_wallet_is_ready_only_if_caught_up_connected_and_recent() {
+        use Readiness::*;
         let now = Timestamp::now();
-        let peer = Peer {
+        let peer = |height| Peer {
             address: "/ip4/1.2.3.4/tcp/9798".to_owned(),
-            height: 1,
+            height,
             inbound: false,
             version: "0.21.0".to_owned(),
         };
-        let peers = [peer];
+        let peers = [peer(5)];
         let recent = Some(now - Timestamp::minutes(4));
-        assert!(is_ready(true, Some(&peers), recent, now));
+        let at = Some(5);
+        assert_eq!(Ready, readiness(true, at, Some(&peers), recent, now));
 
-        assert!(!is_ready(false, Some(&peers), recent, now));
-        assert!(!is_ready(true, Some(&[]), recent, now));
-        assert!(!is_ready(true, None, recent, now));
-        assert!(!is_ready(true, Some(&peers), None, now));
+        assert_eq!(CatchingUp, readiness(false, at, Some(&peers), recent, now));
+        assert_eq!(NodeSilent, readiness(true, None, Some(&peers), recent, now));
+        assert_eq!(NodeSilent, readiness(true, at, Some(&peers), None, now));
+        assert_eq!(NoPeers, readiness(true, at, Some(&[]), recent, now));
+        assert_eq!(PeersUnknown, readiness(true, at, None, recent, now));
+        let ahead = [peer(5), peer(6)];
+        assert_eq!(PeerAhead, readiness(true, at, Some(&ahead), recent, now));
+        let behind = [peer(4)];
+        assert_eq!(Ready, readiness(true, at, Some(&behind), recent, now));
         let edge = Some(now - READY_TIP_AGE);
-        assert!(!is_ready(true, Some(&peers), edge, now));
+        assert_eq!(OldTip, readiness(true, at, Some(&peers), edge, now));
         let inside = Some(now - READY_TIP_AGE + Timestamp::millis(1));
-        assert!(is_ready(true, Some(&peers), inside, now));
+        assert_eq!(Ready, readiness(true, at, Some(&peers), inside, now));
+
+        let shown = serde_json::to_value(PeerAhead).unwrap();
+        assert_eq!("no: a peer has a higher tip", shown);
     }
 }

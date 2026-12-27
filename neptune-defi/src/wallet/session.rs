@@ -365,7 +365,14 @@ pub enum CallError {
 impl fmt::Display for CallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Refused(failure) => write!(f, "neptune-defi-wallet refuses: {failure}"),
+            // A dapp's refusal may be one of neptune-defi-wallet's that the dapp
+            // passes on, which says so already.
+            Self::Refused(failure) => {
+                const REFUSES: &str = "neptune-defi-wallet refuses: ";
+                let failure = failure.to_string();
+                let failure = failure.strip_prefix(REFUSES).unwrap_or(&failure);
+                write!(f, "{REFUSES}{failure}")
+            }
             Self::Unanswered(reason) => {
                 write!(f, "no answer from neptune-defi-wallet: {reason}")
             }

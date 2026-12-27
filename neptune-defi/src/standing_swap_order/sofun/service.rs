@@ -12,9 +12,11 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
+use neptune_consensus::block::Block;
 use neptune_consensus::block::MINING_REWARD_TIME_LOCK_PERIOD;
 use neptune_consensus::transaction::lock_script::LockScriptAndWitness;
 use neptune_consensus::transaction::utxo::Utxo;
+use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
 use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::timestamp::Timestamp;
 use neptune_rpc_api::api::rpc::RpcApi;
@@ -60,6 +62,37 @@ pub struct BidRequest {
     pub bid: u64,
 }
 
+/// The result of `bid_preview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BidPreview {
+    /// The two amounts together, in words.
+    pub exchange: String,
+
+    /// As in [`BidRow::markup`].
+    pub markup: String,
+
+    /// The NPT deposited for the vNPT that the account lacks.
+    pub deposit_npt: RpcNativeCurrencyAmount,
+}
+
+/// `offered` vNPT for `demanded` NPT, in words.
+fn exchange(offered: NativeCurrencyAmount, demanded: NativeCurrencyAmount) -> String {
+    format!(
+        "{} vNPT now for {} NPT time-locked for three years",
+        api::rounded(offered),
+        api::rounded(demanded)
+    )
+}
+
+/// How much more `demanded` is than `offered`, in percent of `offered`, to two
+/// decimals.
+// ponytail: f64 is exact enough for two decimals of a percentage.
+fn markup(offered: NativeCurrencyAmount, demanded: NativeCurrencyAmount) -> String {
+    let ratio = demanded.to_nau() as f64 / offered.to_nau() as f64;
+    format!("{:.2}%", (ratio - 1.0) * 100.0)
+}
+
 /// One row of the result of `bid_list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -69,6 +102,13 @@ pub struct BidRow {
 
     /// The reward, which is time-locked.
     pub demands_npt: RpcNativeCurrencyAmount,
+
+    /// The two amounts together, in words.
+    pub exchange: String,
+
+    /// How much more NPT the bid demands than it offers vNPT, in percent of
+    /// what it offers, over the three years that the NPT are time-locked.
+    pub markup: String,
 
     /// `open`, `cancelled`, `filled` or `claimed`.
     pub status: String,
@@ -88,6 +128,7 @@ pub(crate) fn methods() -> Vec<Method> {
         params: vec![param],
         result: MethodResult::Transaction,
         only_reads: false,
+        preview: None,
     };
     let bid = Field::new("bid", FieldType::Integer);
     vec![
@@ -97,20 +138,36 @@ pub(crate) fn methods() -> Vec<Method> {
             params: vec![],
             result: MethodResult::Rows(vec![
                 bid.clone(),
-                Field::new("offersVnpt", FieldType::Amount),
-                Field::new("demandsNpt", FieldType::Amount),
+                Field::new("exchange", FieldType::Text),
+                Field::new("markup", FieldType::Text),
                 Field::new("status", FieldType::Text),
                 Field::new("fillableUntil", FieldType::Text),
                 Field::new("releaseDate", FieldType::Text),
             ]),
             only_reads: true,
+            preview: None,
         },
-        asks(
-            "bid_place",
-            "Offer vNPT for half of a block subsidy, time-locked for three years. \
-             NPT is deposited for the vNPT that the account lacks",
-            Field::new("amount", FieldType::Amount),
-        ),
+        Method {
+            preview: Some("bid_preview".to_owned()),
+            ..asks(
+                "bid_place",
+                "Offer vNPT for half of a block subsidy, time-locked for three years. \
+                 NPT is deposited for the vNPT that the account lacks",
+                Field::new("amount", FieldType::Amount),
+            )
+        },
+        Method {
+            name: "bid_preview".to_owned(),
+            help: "Show what bid place would offer and get".to_owned(),
+            params: vec![Field::new("amount", FieldType::Amount)],
+            result: MethodResult::Record(vec![
+                Field::new("exchange", FieldType::Text),
+                Field::new("markup", FieldType::Text),
+                Field::new("depositNpt", FieldType::Amount),
+            ]),
+            only_reads: true,
+            preview: None,
+        },
         asks(
             "bid_cancel",
             "Take back the vNPT of an open bid",
@@ -137,6 +194,10 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
             "bid_list" => {
                 let NoParams {} = parse(params)?;
                 json!(self.list_bids(account).await.map_err(failed)?)
+            }
+            "bid_preview" => {
+                let request = parse(params)?;
+                json!(self.preview_bid(account, request).await.map_err(failed)?)
             }
             "bid_place" => {
                 let request = parse(params)?;
@@ -207,7 +268,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
     }
 
     /// The bids of the account, those placed last at the end.
-    async fn list_bids(&self, account: u32) -> Result<Vec<BidRow>, Failure> {
+    pub(crate) async fn list_bids(&self, account: u32) -> Result<Vec<BidRow>, Failure> {
         let wallet = self.wallet(account).await?;
         let mut all_keys = self.bid_keys.lock().await;
         let keys = all_keys.entry(account).or_default();
@@ -232,8 +293,11 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
                 .ok()
                 .filter(|_| bid.closed.is_none())
                 .map(|last| to_the_minute(last - MINING_REWARD_TIME_LOCK_PERIOD));
+            let (offered, demanded) = (bid.order.offered_amount(), bid.order.demanded_amount());
             rows.push(BidRow {
                 bid: bid.id.0,
+                exchange: exchange(offered, demanded),
+                markup: markup(offered, demanded),
                 offers_vnpt: bid.order.offered_amount().into(),
                 demands_npt: bid.order.demanded_amount().into(),
                 status: status.to_owned(),
@@ -267,6 +331,27 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
     // ponytail: the bid is for the current generation even shortly before it ends,
     // after which nobody can fill it. Let the user name the generation when the next
     // one, years away, comes near.
+    /// What `bid_place` would offer and get for `request`, and the NPT it would
+    /// deposit for the vNPT that the account lacks.
+    async fn preview_bid(
+        &self,
+        account: u32,
+        request: AmountRequest,
+    ) -> Result<BidPreview, Failure> {
+        let offered = positive(request.amount)?;
+        let wallet = self.wallet(account).await?;
+        let tip = self.inner.lock().await.driver.tip();
+        let tip = tip.ok_or("no block was read yet")?;
+        let demanded = Block::generation_subsidy(tip.height.next().get_generation()).half();
+        let mut scratch = with_note(String::new());
+        let deposit = self.spend_up_to(&wallet, offered, &mut scratch).await?;
+        Ok(BidPreview {
+            exchange: exchange(offered, demanded),
+            markup: markup(offered, demanded),
+            deposit_npt: deposit.into(),
+        })
+    }
+
     async fn place_bid(&self, account: u32, request: AmountRequest) -> Result<api::Asked, Failure> {
         let offered = positive(request.amount)?;
         let wallet = self.wallet(account).await?;

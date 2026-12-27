@@ -41,6 +41,7 @@ use super::keys::CoinTypeNode;
 use super::keys::SeedManager;
 use super::keys::StateKey;
 use super::methods::Method;
+use super::prove::Kept;
 use super::scan::FoundUtxo;
 use super::scan::Scanner;
 use crate::chain::BlockId;
@@ -152,6 +153,20 @@ pub struct SentTransaction {
     /// What became of the transaction, and the block that decided it. A
     /// reorganization that removes the block removes the outcome.
     pub outcome: Option<(Outcome, BlockId)>,
+
+    /// The NPT that the transaction pays to the account and that the account
+    /// can spend at once when it is confirmed: neither time-locked nor beside
+    /// other coins. State files from before it was recorded give 0.
+    #[serde(default)]
+    pub returned: NativeCurrencyAmount,
+
+    /// The transaction as proven and last submitted, kept so that the wallet
+    /// can bring it to each new tip until a block decides it. It is dropped
+    /// then, to keep the state small.
+    // ponytail: a reorganization that undoes the deciding block leaves the
+    // transaction to a node that upgrades proofs, or to its retirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proven: Option<Box<Kept>>,
 }
 
 impl SentTransaction {
@@ -234,15 +249,17 @@ impl WalletState {
     }
 
     /// Record the transaction with kernel `kernel`, which the wallet built to
-    /// make `payments`, for `dapp` if a dapp asked for it, and so
-    /// reserve its inputs.
+    /// make `payments`, for `dapp` if a dapp asked for it, and which pays
+    /// `returned` NPT back to the account, and so reserve its inputs.
     pub fn record(
         &mut self,
         kernel: &TransactionKernel,
         payments: Vec<Payment>,
         dapp: Option<String>,
+        returned: NativeCurrencyAmount,
     ) {
         self.transactions.push(SentTransaction {
+            returned,
             payments,
             dapp,
             fee: kernel.fee,
@@ -252,6 +269,7 @@ impl WalletState {
             retirement: kernel.earliest_retirement(),
             submitted: false,
             outcome: None,
+            proven: None,
         });
     }
 
@@ -476,6 +494,12 @@ impl Accounts {
         self.accounts
             .iter_mut()
             .find_map(|account| account.state.transaction_mut(kernel))
+    }
+
+    /// The records of the transactions of all accounts.
+    pub fn transactions_mut(&mut self) -> impl Iterator<Item = &mut SentTransaction> {
+        let accounts = self.accounts.iter_mut();
+        accounts.flat_map(|account| account.state.transactions.iter_mut())
     }
 
     /// Forget the transaction that `id` identifies, as [`WalletState::release`]
@@ -902,6 +926,8 @@ mod tests {
             retirement: Some(RETIREMENT),
             submitted: true,
             outcome: None,
+            returned: NativeCurrencyAmount::default(),
+            proven: None,
         }
     }
 

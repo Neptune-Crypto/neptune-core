@@ -15,12 +15,15 @@ pub mod clipboard;
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::num::NonZeroU16;
 use std::time::Duration;
 use std::time::Instant;
 
 use neptune_primitives::network::Network;
 use neptune_primitives::timestamp::Timestamp;
 use neptune_rpc_api::model::common::RpcNativeCurrencyAmount;
+use ratatui::buffer::Buffer;
+use ratatui::buffer::CellDiffOption;
 use ratatui::crossterm::event::Event;
 use ratatui::crossterm::event::KeyCode;
 use ratatui::crossterm::event::KeyEvent;
@@ -38,6 +41,7 @@ use ratatui::symbols::border;
 use ratatui::text::Line;
 use ratatui::text::Span;
 use ratatui::widgets::Block;
+use ratatui::widgets::Clear;
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use serde_json::json;
@@ -49,6 +53,8 @@ use super::api;
 use super::daemon::Failure;
 use super::methods::entries;
 use super::methods::plain;
+use super::methods::show_record;
+use super::methods::words;
 use super::methods::Entry;
 use super::methods::Field;
 use super::methods::FieldType;
@@ -60,6 +66,11 @@ use super::session::CallError;
 
 /// The longest time between the two clicks of a double-click.
 pub const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// How many characters of an address an overview shows: its start and its end,
+/// with `...` between them. An address has thousands, and both ends are what a
+/// user compares.
+const SHOWN_ADDRESS: usize = 50;
 
 /// The actions that send a transaction of the wallet's own, which the user sees
 /// an overview of, and confirms, first. A dapp's transaction waits for approval
@@ -89,7 +100,7 @@ const ASCII: border::Set = border::Set {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     /// Call `neptune-defi-wallet`, and hand the answer to [`App::answered`].
-    Call(Request),
+    Call(Box<Request>),
 
     /// Put the text on the clipboard.
     Copy(String),
@@ -169,8 +180,13 @@ impl FormField {
     fn label(&self) -> String {
         let optional = if self.optional { " (optional)" } else { "" };
         match &self.row {
-            None => format!("{}{optional}", self.param),
-            Some((row, name)) => format!("{} #{} {name}{optional}", self.param, row + 1),
+            None => format!("{}{optional}", words(&self.param)),
+            Some((row, name)) => format!(
+                "{} #{} {}{optional}",
+                words(&self.param),
+                row + 1,
+                words(name)
+            ),
         }
     }
 }
@@ -225,7 +241,7 @@ pub struct App {
 
     /// The transaction that the user is asked to confirm: the action, its
     /// parameters, and what it would do.
-    preview: Option<(Method, Value, api::Summary)>,
+    preview: Option<(Method, Value, Vec<String>)>,
     status: String,
 
     /// The time of the last click on an entry, and the entry.
@@ -233,6 +249,17 @@ pub struct App {
 
     /// The dapps' screens, the one opened most recently first.
     recent: Vec<usize>,
+
+    /// Whether the user was asked to confirm quitting with Enter.
+    quitting: bool,
+
+    /// The first row of the body shown, and the first column.
+    top: usize,
+    left: usize,
+
+    /// Whether the user paged away from the line with the focus, which is
+    /// then no longer kept in sight.
+    paged: bool,
 }
 
 impl App {
@@ -268,6 +295,10 @@ impl App {
             preview: None,
             status: String::new(),
             click: None,
+            quitting: false,
+            top: 0,
+            left: 0,
+            paged: false,
         }
     }
 
@@ -317,7 +348,7 @@ impl App {
     /// Open the screen of index `index`, or quit after the last.
     fn open(&mut self, index: usize) -> Vec<Effect> {
         if index >= self.screens.len() {
-            return vec![Effect::Quit];
+            return self.quit();
         }
         if self.screens[index].dapp.is_some() {
             self.recent.retain(|recent| *recent != index);
@@ -341,6 +372,7 @@ impl App {
         self.action = 0;
         self.form = None;
         self.approval = None;
+        (self.top, self.left, self.paged) = (0, 0, false);
         self.refresh()
     }
 
@@ -374,12 +406,12 @@ impl App {
                 ("defi_askDapp".to_owned(), json!(request))
             }
         };
-        Effect::Call(Request {
+        Effect::Call(Box::new(Request {
             method: name,
             params,
             password: None,
             purpose,
-        })
+        }))
     }
 
     /// Start the action of index `index`: open its form, or call it if it takes
@@ -390,10 +422,11 @@ impl App {
         };
         let method = method.clone();
         self.action = index;
-        let entries = self.entries();
+        // A form is filled from the screen's own rows, never from the result of
+        // the last action, whose fee, say, is no choice for the next one.
         let row = self
             .highlighted
-            .and_then(|index| entries.get(index))
+            .and_then(|index| self.view.get(index))
             .map(|entry| &entry.row);
         let filled = method.filled(self.account, row);
         let mut fields = vec![];
@@ -452,15 +485,23 @@ impl App {
         }
         match form.method.read(&typed, self.network) {
             Ok(mut params) if PREVIEWED.contains(&form.method.name.as_str()) => {
-                self.status = format!("Working out what {} does...", form.method.name);
+                self.status = format!("Working out what {} does...", words(&form.method.name));
                 let purpose = Purpose::Preview(form.method.clone(), params.clone());
                 params["preview"] = json!(true);
                 let call = self.call(&form.method, params, purpose);
                 self.form = Some(form);
                 vec![call]
             }
+            Ok(params) if self.preview_of(&form.method).is_some() => {
+                self.status = format!("Working out what {} does...", words(&form.method.name));
+                let purpose = Purpose::Preview(form.method.clone(), params.clone());
+                let preview = self.preview_of(&form.method).unwrap().clone();
+                let call = self.call(&preview, params, purpose);
+                self.form = Some(form);
+                vec![call]
+            }
             Ok(params) => {
-                self.status = format!("Calling {}...", form.method.name);
+                self.status = format!("Calling {}...", words(&form.method.name));
                 let call = self.call(&form.method, params, Purpose::Action(form.method.clone()));
                 self.form = Some(form);
                 vec![call]
@@ -472,6 +513,19 @@ impl App {
                 vec![]
             }
         }
+    }
+
+    /// Whether `method` shows what it would do before it is called.
+    fn is_previewed(&self, method: &Method) -> bool {
+        PREVIEWED.contains(&method.name.as_str()) || self.preview_of(method).is_some()
+    }
+
+    /// The action of the open screen that says what the dapp's method `method`
+    /// would do, if `method` names one.
+    fn preview_of(&self, method: &Method) -> Option<&Method> {
+        let name = method.preview.as_ref()?;
+        let actions = &self.screen()?.actions;
+        actions.iter().find(|action| action.name == *name)
     }
 
     /// Hand the app the answer to `request`.
@@ -502,6 +556,18 @@ impl App {
                             self.view = entries;
                             let count = self.entries().len();
                             self.highlighted = self.highlighted.filter(|index| *index < count);
+                            // A screen opened with the focus on its values
+                            // shows where the focus is: on the first value, or
+                            // on the actions if it has none.
+                            let values = self.value_indices();
+                            let actions = self.screen().map_or(0, |screen| screen.actions.len());
+                            if self.focus == Focus::Values && self.highlighted.is_none() {
+                                match values.first() {
+                                    Some(first) => self.highlighted = Some(*first),
+                                    None if actions > 0 => self.focus = Focus::Actions,
+                                    None => {}
+                                }
+                            }
                         }
                         Err(error) => self.status = error,
                     }
@@ -511,13 +577,16 @@ impl App {
                 self.form = None;
                 self.focus = Focus::Values;
                 if method.result == MethodResult::Transaction {
+                    // The result of an earlier action is not this one's.
+                    self.outcome = None;
+                    self.highlighted = None;
                     return match serde_json::from_value::<api::Asked>(result) {
-                        Ok(api::Asked { id }) => vec![Effect::Call(Request {
+                        Ok(api::Asked { id }) => vec![Effect::Call(Box::new(Request {
                             method: "defi_pending".to_owned(),
                             params: json!([]),
                             password: None,
                             purpose: Purpose::FindPending(id),
-                        })],
+                        }))],
                         Err(error) => {
                             self.status = error.to_string();
                             vec![]
@@ -535,19 +604,28 @@ impl App {
                         self.focus = Focus::Approval;
                     }
                     None => {
-                        self.status =
-                            "It needs no approval; History shows how far it is.".to_owned();
+                        self.status = format!("No approval needed. {SENT}");
                     }
                 }
             }
             Purpose::Preview(method, params) => {
-                match serde_json::from_value::<api::Summary>(result) {
-                    Ok(summary) => {
-                        self.preview = Some((method, params, summary));
+                let lines = match self.preview_of(&method) {
+                    Some(Method {
+                        result: MethodResult::Record(fields),
+                        ..
+                    }) => show_record(fields, &result)
+                        .map(|text| text.lines().map(|line| format!("  {line}")).collect()),
+                    _ => serde_json::from_value::<api::Summary>(result)
+                        .map(|summary| summary_lines(&summary))
+                        .map_err(|error| error.to_string()),
+                };
+                match lines {
+                    Ok(lines) => {
+                        self.preview = Some((method, params, lines));
                         self.focus = Focus::Confirm;
                         self.status = String::new();
                     }
-                    Err(error) => self.status = error.to_string(),
+                    Err(error) => self.status = error,
                 }
             }
             Purpose::Approve => {
@@ -574,8 +652,12 @@ impl App {
                 self.highlighted = first.map(|first| self.view.len() + first);
                 self.outcome = Some((name.to_owned(), outcome));
                 self.status = match self.highlighted {
-                    Some(_) => format!("{name} is done. Ctrl+C copies the highlighted value."),
-                    None => format!("{name} is done."),
+                    _ if SENDS.contains(&name) => SENT.to_owned(),
+                    Some(_) => format!(
+                        "{} is done. Ctrl+C copies the highlighted value.",
+                        words(name)
+                    ),
+                    None => format!("{} is done.", words(name)),
                 };
             }
             Err(error) => self.status = error,
@@ -587,7 +669,12 @@ impl App {
         match event {
             Event::Key(key) if key.kind == KeyEventKind::Press => {
                 self.status.clear();
-                self.key(key)
+                if !matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+                    self.paged = false;
+                }
+                let effects = self.key(key);
+                self.settle();
+                effects
             }
             Event::Paste(text) => {
                 self.status.clear();
@@ -598,7 +685,11 @@ impl App {
                 self.type_text(&text);
                 vec![]
             }
-            Event::Mouse(mouse) => self.mouse(mouse, now),
+            Event::Mouse(mouse) => {
+                let effects = self.mouse(mouse, now);
+                self.settle();
+                effects
+            }
             Event::Resize(width, height) => {
                 self.area = Rect::new(0, 0, width, height);
                 vec![]
@@ -624,7 +715,20 @@ impl App {
         }
     }
 
+    /// Ask the user to confirm quitting.
+    fn quit(&mut self) -> Vec<Effect> {
+        self.quitting = true;
+        self.status = "Quit? Enter quits; any other key stays.".to_owned();
+        vec![]
+    }
+
     fn key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if std::mem::take(&mut self.quitting) {
+            return match key.code {
+                KeyCode::Enter => vec![Effect::Quit],
+                _ => vec![],
+            };
+        }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if control && key.code == KeyCode::Char('c') {
             return self.copy();
@@ -632,7 +736,7 @@ impl App {
         if key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('g')) {
             // On Quit there is nothing to go back to, so it quits.
             if self.screen().is_none() {
-                return vec![Effect::Quit];
+                return self.quit();
             }
             self.back();
             return vec![];
@@ -689,8 +793,17 @@ impl App {
         let values = self.value_indices();
         let actions = self.screen().map_or(0, |screen| screen.actions.len());
         match (self.focus, key.code) {
-            (_, KeyCode::Char('q')) if !control => return vec![Effect::Quit],
+            (_, KeyCode::Char('q')) if !control => return self.quit(),
             (_, KeyCode::Char('r')) if control => return self.refresh(),
+            (_, KeyCode::PageUp | KeyCode::PageDown) => self.page(key.code == KeyCode::PageDown),
+            (Focus::Values, KeyCode::Right) => {
+                let (width, _) = self.body_size();
+                let room = self.widest().saturating_sub(width);
+                self.left = (self.left + SIDE_STEP).min(room);
+            }
+            (Focus::Values, KeyCode::Left) if self.left > 0 => {
+                self.left = self.left.saturating_sub(SIDE_STEP);
+            }
             (Focus::Menu, KeyCode::Up | KeyCode::Down) => {
                 let items = self.menu_items();
                 let at = items.iter().position(|item| *item == self.menu);
@@ -703,6 +816,9 @@ impl App {
                     return self.show(items[to]);
                 }
             }
+            // Tab and Right move into a screen; on Quit there is none, and
+            // only Enter, or Esc, quits.
+            (Focus::Menu, KeyCode::Right | KeyCode::Tab) if self.screen().is_none() => {}
             (Focus::Menu, KeyCode::Enter | KeyCode::Right | KeyCode::Tab) => {
                 return self.open(self.menu)
             }
@@ -823,6 +939,8 @@ impl App {
                 return self.submit(form);
             }
             KeyCode::Char('n') if control => add_row(form),
+            // A pasted address is too long to take back with Backspace.
+            KeyCode::Char('u') if control => form.fields[form.cursor].text.clear(),
             KeyCode::Char(character) if !control => form.fields[form.cursor].text.push(character),
             _ => {}
         }
@@ -838,10 +956,10 @@ impl App {
                 };
                 self.focus = Focus::Values;
                 self.status = format!("Calling {}...", request.method);
-                return vec![Effect::Call(Request {
+                return vec![Effect::Call(Box::new(Request {
                     password: Some(typed),
                     ..request
-                })];
+                }))];
             }
             KeyCode::Backspace => {
                 if let Some((_, typed)) = &mut self.password {
@@ -879,12 +997,12 @@ impl App {
             mast_hash: pending.mast_hash,
         };
         self.status = "Approving...".to_owned();
-        vec![Effect::Call(Request {
+        vec![Effect::Call(Box::new(Request {
             method: "defi_approve".to_owned(),
             params: json!(request),
             password: None,
             purpose: Purpose::Approve,
-        })]
+        }))]
     }
 
     fn mouse(&mut self, mouse: MouseEvent, now: Instant) -> Vec<Effect> {
@@ -908,7 +1026,7 @@ impl App {
         if !layout.body.contains(at) {
             return vec![];
         }
-        let lines = self.body();
+        let lines = self.rows(usize::from(layout.body.width));
         let offset = self.offset(&lines, layout.body.height);
         let line = lines.get(offset + usize::from(mouse.row - layout.body.y));
         match line {
@@ -937,6 +1055,38 @@ impl App {
     }
 
     /// The lines of the screen's body.
+    /// The lines of the body as drawn in `width` columns: a text wider than
+    /// that is broken into rows of it.
+    fn rows(&self, width: usize) -> Vec<BodyLine> {
+        let mut rows = vec![];
+        let actions = self.screen().map_or(&[][..], |screen| &screen.actions[..]);
+        for line in self.body() {
+            match line {
+                BodyLine::Text(text) => {
+                    rows.extend(wrap(&text, width).into_iter().map(BodyLine::Text))
+                }
+                // An action's help that does not fit beside its button goes on
+                // in rows below it, indented.
+                BodyLine::Action(index) => {
+                    rows.push(line);
+                    let help = &actions[index].help;
+                    let beside = wrap(help, help_room(&actions[index], width));
+                    let rest = beside[1..].join(" ");
+                    if !rest.is_empty() {
+                        let indented = wrap(&rest, width.saturating_sub(4));
+                        rows.extend(
+                            indented
+                                .into_iter()
+                                .map(|row| BodyLine::Text(format!("    {row}"))),
+                        );
+                    }
+                }
+                line => rows.push(line),
+            }
+        }
+        rows
+    }
+
     fn body(&self) -> Vec<BodyLine> {
         let text = |text: String| BodyLine::Text(text);
         let mut lines = vec![];
@@ -955,13 +1105,9 @@ impl App {
             ));
             return lines;
         }
-        if let (Focus::Confirm, Some((method, _, summary))) = (self.focus, &self.preview) {
-            lines.push(text(format!("What {} does:", method.name)));
-            lines.extend(
-                summary_lines(summary)
-                    .into_iter()
-                    .map(|line| text(plain(&line))),
-            );
+        if let (Focus::Confirm, Some((method, _, preview))) = (self.focus, &self.preview) {
+            lines.push(text(format!("What {} does:", words(&method.name))));
+            lines.extend(preview.iter().map(|line| text(plain(line))));
             lines.push(text(String::new()));
             lines.push(text(
                 "Enter sends it. Esc goes back to the form.".to_owned(),
@@ -969,7 +1115,10 @@ impl App {
             return lines;
         }
         if let (Focus::Password, Some((request, typed))) = (self.focus, &self.password) {
-            lines.push(text(format!("{} takes the password.", request.method)));
+            lines.push(text(format!(
+                "{} takes the password.",
+                words(&request.method)
+            )));
             lines.push(text(format!(
                 "password: {}",
                 "*".repeat(typed.chars().count())
@@ -977,13 +1126,17 @@ impl App {
             return lines;
         }
         if let (Focus::Form, Some(form)) = (self.focus, &self.form) {
-            lines.push(text(format!("{}: {}", form.method.name, form.method.help)));
+            lines.push(text(format!(
+                "{}: {}",
+                words(&form.method.name),
+                form.method.help
+            )));
             lines.push(text(String::new()));
             lines.extend((0..form.fields.len()).map(BodyLine::Field));
             lines.push(text(String::new()));
             let rows = form.fields.iter().any(|field| field.row.is_some());
             let more = if rows { "  Ctrl-N another row" } else { "" };
-            let enter = match PREVIEWED.contains(&form.method.name.as_str()) {
+            let enter = match self.is_previewed(&form.method) {
                 true => "Enter shows what it does",
                 false => "Enter sends it",
             };
@@ -998,7 +1151,7 @@ impl App {
         lines.extend((0..self.view.len()).map(BodyLine::Entry));
         if let Some((name, outcome)) = &self.outcome {
             lines.push(text(String::new()));
-            lines.push(BodyLine::Heading(format!("Result of {name}")));
+            lines.push(BodyLine::Heading(format!("Result of {}", words(name))));
             let first = self.view.len();
             lines.extend((first..first + outcome.len()).map(BodyLine::Entry));
         }
@@ -1010,9 +1163,12 @@ impl App {
         lines
     }
 
-    /// The first of `lines` shown in a body of the height `height`, so that the
-    /// line with the focus is shown.
+    /// The first of `lines` shown in a body of the height `height`: the first
+    /// row shown before, moved as little as it takes to show the line with the
+    /// focus, unless the user paged away from it.
     fn offset(&self, lines: &[BodyLine], height: u16) -> usize {
+        let height = usize::from(height).max(1);
+        let top = self.top.min(lines.len().saturating_sub(height));
         let focused = match self.focus {
             Focus::Values => self.highlighted.map(BodyLine::Entry),
             Focus::Actions => Some(BodyLine::Action(self.action)),
@@ -1020,18 +1176,91 @@ impl App {
             _ => None,
         };
         let line = focused.and_then(|focused| lines.iter().position(|line| *line == focused));
-        (line.unwrap_or(0) + 1).saturating_sub(usize::from(height))
+        match line {
+            _ if self.paged => top,
+            Some(line) if line < top => line,
+            Some(line) if line >= top + height => line + 1 - height,
+            _ => top,
+        }
+    }
+
+    /// The width and the height of the body.
+    fn body_size(&self) -> (usize, u16) {
+        let body = Layout::of(self.area).body;
+        (usize::from(body.width), body.height)
+    }
+
+    /// Remember the first row shown, so that the body moves only as it must.
+    fn settle(&mut self) {
+        let (width, height) = self.body_size();
+        self.top = self.offset(&self.rows(width), height);
+    }
+
+    /// Move the body by half its height, down if `down`.
+    fn page(&mut self, down: bool) {
+        let (width, height) = self.body_size();
+        let rows = self.rows(width);
+        let top = self.offset(&rows, height);
+        let half = usize::from(height / 2).max(1);
+        let last = rows.len().saturating_sub(usize::from(height));
+        self.top = match down {
+            true => (top + half).min(last),
+            false => top.saturating_sub(half),
+        };
+        self.paged = true;
+    }
+
+    /// The width of the widest row of the body, as drawn in its width.
+    fn widest(&self) -> usize {
+        let (width, _) = self.body_size();
+        let entries = self.entries();
+        let entry_width = |index: usize| {
+            let (label, value) = entry_text(entries[index], width);
+            label.chars().count() + value.chars().count()
+        };
+        let rows = self.rows(width);
+        let widths = rows.iter().map(|row| match row {
+            BodyLine::Entry(index) => entry_width(*index),
+            _ => width,
+        });
+        widths.max().unwrap_or(0)
     }
 
     /// The keys that work where the focus is.
-    fn hints(&self) -> &'static str {
+    fn hints(&self) -> String {
+        let (width, height) = self.body_size();
+        let mut hints = match self.focus {
+            Focus::Values if self.widest() > width => {
+                "Up/Down highlight  Left/Right scroll  Ctrl+C copy  Tab actions  Ctrl-R refresh  \
+                 Esc menu"
+            }
+            Focus::Form
+                if self
+                    .form
+                    .as_ref()
+                    .is_some_and(|form| self.is_previewed(&form.method)) =>
+            {
+                "Tab next  Shift-Tab back  Ctrl-U clear  Enter preview  Esc cancel"
+            }
+            _ => self.focus_hints(),
+        }
+        .to_owned();
+        let browsing = matches!(self.focus, Focus::Menu | Focus::Values | Focus::Actions);
+        if browsing && self.rows(width).len() > usize::from(height) {
+            hints += "  PgUp/PgDn page";
+        }
+        hints
+    }
+
+    /// The keys that work where the focus is, besides those that scroll.
+    fn focus_hints(&self) -> &'static str {
         match self.focus {
             Focus::Menu => "Up/Down choose  Enter open  q quit",
             Focus::Values => {
                 "Up/Down highlight  Ctrl+C copy  Tab actions  Ctrl-R refresh  Esc menu"
             }
             Focus::Actions => "Up/Down choose  Enter start  Shift-Tab values  Esc menu",
-            Focus::Form => "Tab next field  Shift-Tab back  Enter send  Esc or Ctrl-G cancel",
+            Focus::Form => "Tab next  Shift-Tab back  Ctrl-U clear  Enter send  Esc cancel",
             Focus::Password => "Enter send  Esc or Ctrl-G cancel",
             Focus::Approval => "Enter approve  Esc or Ctrl-G back",
             Focus::Confirm => "Enter send  Esc or Ctrl-G back to the form",
@@ -1130,6 +1359,16 @@ pub fn fit(text: &str, width: usize) -> String {
     format!("{head}...{tail}")
 }
 
+/// The label and the value of `entry`, as drawn in a body `width` wide. A value
+/// beside a label too wide for the body is fitted into [`WIDE_VALUE`]
+/// characters, and the user scrolls to it.
+fn entry_text(entry: &Entry, width: usize) -> (String, String) {
+    let label = entry.label();
+    let room = width.saturating_sub(label.chars().count()).max(WIDE_VALUE);
+    let value = fit(entry.value.as_deref().unwrap_or(""), room);
+    (label, value)
+}
+
 /// The first `width` characters of `text`, for text that is read from its start
 /// rather than copied, such as help.
 fn cut(text: &str, width: usize) -> String {
@@ -1172,7 +1411,7 @@ pub fn draw(app: &App, frame: &mut Frame) {
     let menu_block = Block::bordered().border_set(ASCII).title("Menu");
     frame.render_widget(Paragraph::new(menu).block(menu_block), layout.menu_box);
 
-    let lines = app.body();
+    let lines = app.rows(usize::from(layout.body.width));
     let offset = app.offset(&lines, layout.body.height);
     let width = usize::from(layout.body.width);
     let entries = app.entries();
@@ -1180,16 +1419,13 @@ pub fn draw(app: &App, frame: &mut Frame) {
         .screen()
         .map(|screen| &screen.actions[..])
         .unwrap_or(&[]);
-    let mut shown = vec![];
+    let mut shown: Vec<Line> = vec![];
     for line in lines.iter().skip(offset) {
         shown.push(match line {
-            BodyLine::Text(text) => Line::raw(cut(text, width)),
+            BodyLine::Text(text) => Line::raw(text.clone()),
             BodyLine::Heading(heading) => Line::styled(cut(&format!("## {heading}"), width), bold),
             BodyLine::Entry(index) => {
-                let entry = entries[*index];
-                let label = entry.label();
-                let room = width.saturating_sub(label.chars().count());
-                let value = fit(entry.value.as_deref().unwrap_or(""), room);
+                let (label, value) = entry_text(entries[*index], width);
                 let style = match app.highlighted == Some(*index) {
                     true => reversed,
                     false => Style::new(),
@@ -1201,8 +1437,11 @@ pub fn draw(app: &App, frame: &mut Frame) {
                 // background, so that it stands apart from the values.
                 let action = &actions[*index];
                 // Each action is an item of a list, as in Markdown.
-                let button = cut(&format!("[ {} ]", action.name), width.saturating_sub(2));
-                let room = width.saturating_sub(button.chars().count() + 4);
+                let button = cut(
+                    &format!("[ {} ]", words(&action.name)),
+                    width.saturating_sub(2),
+                );
+                let room = help_room(action, width);
                 let style = match (app.focus == Focus::Actions, *index == app.action) {
                     (true, true) => Style::new().fg(Color::Black).bg(Color::Yellow).bold(),
                     _ => Style::new().fg(Color::Black).bg(Color::Gray),
@@ -1210,7 +1449,7 @@ pub fn draw(app: &App, frame: &mut Frame) {
                 Line::from(vec![
                     Span::raw("- "),
                     Span::styled(button, style),
-                    Span::raw(format!("  {}", cut(&action.help, room))),
+                    Span::raw(format!("  {}", wrap(&action.help, room)[0])),
                 ])
             }
             BodyLine::Field(index) => {
@@ -1242,20 +1481,93 @@ pub fn draw(app: &App, frame: &mut Frame) {
             false => plain(&screen.name),
         }
     });
-    let body_block = Block::bordered().border_set(ASCII).title(title);
-    frame.render_widget(Paragraph::new(shown).block(body_block), layout.body_box);
+    let mut body_block = Block::bordered().border_set(ASCII).title(title);
+    // The top border says which way there is more to see. The bottom one may
+    // be under a long status.
+    let more_left = app.left > 0;
+    let more_right = app.left + width < app.widest();
+    let more_below = lines.len() > offset + usize::from(layout.body.height);
+    let mut more = vec![];
+    if more_left {
+        more.push("<- more");
+    }
+    if more_below {
+        more.push("more below");
+    }
+    if more_right {
+        more.push("more ->");
+    }
+    if !more.is_empty() {
+        let more = Line::from(format!(" {} ", more.join(" | "))).right_aligned();
+        body_block = body_block.title_top(more);
+    }
+    let scroll = u16::try_from(app.left).unwrap_or(u16::MAX);
+    let body = Paragraph::new(shown).block(body_block).scroll((0, scroll));
+    frame.render_widget(body, layout.body_box);
 
     let status = match app.status.is_empty() {
-        true => app.hints().to_owned(),
+        true => app.hints(),
         false => app.status.clone(),
     };
-    let status = cut(&status, usize::from(layout.status.width));
-    frame.render_widget(Paragraph::new(status), layout.status);
+    // A long message, such as a refusal, takes the rows it needs above the
+    // last one, over the bottom of the boxes, so that all of it is read.
+    let rows = wrap(&status, usize::from(layout.status.width));
+    let height = u16::try_from(rows.len())
+        .unwrap_or(u16::MAX)
+        .clamp(1, frame.area().height.max(1));
+    let area = Rect::new(
+        0,
+        frame.area().height.saturating_sub(height),
+        layout.status.width,
+        height,
+    );
+    let rows: Vec<Line> = rows.into_iter().map(Line::raw).collect();
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(rows), area);
+}
+
+/// The width beside the button of `action`, in a body `width` wide, for the
+/// start of its help.
+fn help_room(action: &Method, width: usize) -> usize {
+    let button = format!("[ {} ]", words(&action.name)).chars().count();
+    width.saturating_sub(button.min(width.saturating_sub(2)) + 4)
+}
+
+/// `text` in lines of `width` characters at most, broken between words where
+/// it can be and else inside a word; at least one line.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = vec![String::new()];
+    for (index, word) in text.split(' ').enumerate() {
+        let last = lines.last_mut().expect("there is a line");
+        let length = last.chars().count();
+        // A space between two words stays, unless the line breaks there.
+        if index > 0 && length + 1 + word.chars().count() > width && length > 0 {
+            lines.push(String::new());
+        } else if index > 0 {
+            if length == width {
+                lines.push(String::new());
+            }
+            lines.last_mut().expect("there is a line").push(' ');
+        }
+        let mut word: Vec<char> = word.chars().collect();
+        loop {
+            let last = lines.last_mut().expect("there is a line");
+            let room = width - last.chars().count();
+            if word.len() <= room {
+                last.extend(word);
+                break;
+            }
+            last.extend(word.drain(..room));
+            lines.push(String::new());
+        }
+    }
+    lines
 }
 
 /// An amount of NPT, as the user reads it.
 pub fn npt(amount: RpcNativeCurrencyAmount) -> String {
-    format!("{} NPT", api::exact(amount.0))
+    format!("{} NPT", api::rounded(amount.0))
 }
 
 /// A time, or "never".
@@ -1292,20 +1604,96 @@ pub fn pending_lines(pending: &api::Pending) -> Vec<String> {
     lines
 }
 
+/// Where lustration is explained.
+pub const LUSTRATION_DOCS: &str =
+    "https://docs.neptune.cash/consensus/transaction.html#nomenclature";
+
+/// Make each word in `buffer` that starts with "lustrat" a link to
+/// [`LUSTRATION_DOCS`]. Terminals that show links (OSC 8) show it as one, and
+/// others show the word alone.
+pub fn link_lustration(buffer: &mut Buffer) {
+    let area = buffer.area;
+    for y in area.top()..area.bottom() {
+        let symbols: Vec<String> = (area.left()..area.right())
+            .map(|x| buffer[(x, y)].symbol().to_owned())
+            .collect();
+        let is_letter = |at: usize| {
+            symbols.get(at).is_some_and(|symbol| {
+                symbol.chars().count() == 1 && symbol.chars().all(char::is_alphabetic)
+            })
+        };
+        let mut at = 0;
+        while at < symbols.len() {
+            let starts = "lustrat".chars().enumerate().all(|(k, letter)| {
+                symbols
+                    .get(at + k)
+                    .is_some_and(|s| *s == letter.to_string())
+            });
+            if !starts || (at > 0 && is_letter(at - 1)) {
+                at += 1;
+                continue;
+            }
+            let mut end = at;
+            while is_letter(end) {
+                end += 1;
+            }
+            let word = symbols[at..end].concat();
+            let x = area.left() + u16::try_from(at).unwrap_or(u16::MAX);
+            let width =
+                NonZeroU16::new(u16::try_from(end - at).unwrap_or(1)).unwrap_or(NonZeroU16::MIN);
+            // The escape sequences take no columns, which the cell's width
+            // says, and the cells after it are drawn by this one.
+            buffer[(x, y)]
+                .set_symbol(&format!("\x1b]8;;{LUSTRATION_DOCS}\x07{word}\x1b]8;;\x07"))
+                .set_diff_option(CellDiffOption::ForcedWidth(width));
+            for skipped in x + 1..x + width.get() {
+                buffer[(skipped, y)].set_diff_option(CellDiffOption::Skip);
+            }
+            at = end;
+        }
+    }
+}
+
+/// `text` with each word that starts with "lustrat" a link to
+/// [`LUSTRATION_DOCS`], for printing to a terminal.
+pub fn link_lustration_text(text: &str) -> String {
+    let mut linked = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("lustrat") {
+        let (before, word) = rest.split_at(start);
+        let end = word
+            .find(|c: char| !c.is_alphabetic())
+            .unwrap_or(word.len());
+        linked += before;
+        linked += &format!("\x1b]8;;{LUSTRATION_DOCS}\x07{}\x1b]8;;\x07", &word[..end]);
+        rest = &word[end..];
+    }
+    linked + rest
+}
+
+/// How many columns Left and Right scroll the body by.
+const SIDE_STEP: usize = 8;
+
+/// How many characters a value beside a label too wide for the body is fitted
+/// into.
+const WIDE_VALUE: usize = 24;
+
+/// The methods whose result is a transaction queued for proving.
+const SENDS: [&str; 3] = ["defi_send", "defi_consolidate", "defi_approve"];
+
+/// What the status line says once a transaction is queued for proving.
+const SENT: &str = "Queued for proving; History tracks it. If no block includes it \
+                    by its retirement, it is dropped and its inputs are free again.";
+
 /// The lines that say what a transaction does, as `summary` gives it.
 pub fn summary_lines(summary: &api::Summary) -> Vec<String> {
-    let lustrates = match &summary.lustrated[..] {
-        [] => "none".to_owned(),
-        amounts => {
-            let amounts: Vec<_> = amounts.iter().map(|amount| npt(*amount)).collect();
-            format!("{}, which become public", amounts.join(", "))
-        }
-    };
     let mut lines = vec![
         format!("  costs:    {}", npt(summary.net_npt)),
         format!("  fee:      {}", npt(summary.fee)),
-        format!("  lustrates: {lustrates}"),
     ];
+    if !summary.lustrated.is_empty() {
+        lines.push("  lustrates some of its inputs".to_owned());
+    }
     if !summary.spent.is_empty() {
         let spent = others(&summary.spent);
         lines.push(format!("  spends:   {}", spent.trim_start_matches(", ")));
@@ -1323,8 +1711,8 @@ pub fn summary_lines(summary: &api::Summary) -> Vec<String> {
     }
     for output in &summary.outputs {
         let whither = match (&output.address, output.returns) {
-            (_, true) => "to this account".to_owned(),
-            (Some(address), false) => format!("to {address}"),
+            (_, true) => "back to this account".to_owned(),
+            (Some(address), false) => format!("to {}", fit(address, SHOWN_ADDRESS)),
             (None, false) => "leaves this account".to_owned(),
         };
         let lock = output
@@ -1395,7 +1783,7 @@ mod tests {
     /// The call among `effects`, which must be the only effect.
     fn the_call(effects: Vec<Effect>) -> Request {
         match <[Effect; 1]>::try_from(effects) {
-            Ok([Effect::Call(request)]) => request,
+            Ok([Effect::Call(request)]) => *request,
             other => panic!("not one call: {other:?}"),
         }
     }
@@ -1415,9 +1803,8 @@ mod tests {
         };
         json!({
             "available": amount(12),
-            "timeLocked": amount(0),
             "unconfirmed": amount(1),
-            "withOtherCoins": amount(0),
+            "constrained": [],
             "otherCoins": [{
                 "typeScriptHash": Digest::default(),
                 "states": [],
@@ -1439,7 +1826,7 @@ mod tests {
     /// The terminal's position of the entry `index`.
     fn position(app: &App, index: usize) -> (u16, u16) {
         let layout = Layout::of(app.area);
-        let lines = app.body();
+        let lines = app.rows(usize::from(layout.body.width));
         let offset = app.offset(&lines, layout.body.height);
         let line = lines
             .iter()
@@ -1500,23 +1887,24 @@ mod tests {
             "+Menu--------------++Balance - account 0---------------------------------------+",
             "| Overview         ||What the account holds                                    |",
             "| Accounts         ||                                                          |",
-            "|>Balance          ||available:      12                                        |",
-            "| Send             ||timeLocked:     0                                         |",
-            "| History          ||unconfirmed:    1                                         |",
-            "| Approvals        ||withOtherCoins: 0                                         |",
-            "| Dapps            ||otherCoins:                                               |",
-            "|   sofun          ||  description  typeScriptHash                             |",
+            "|>Balance          ||available:   12                                           |",
+            "| Send             ||unconfirmed: 1                                            |",
+            "| History          ||constrained:                                              |",
+            "| Approvals        ||  none                                                    |",
+            "| Dapps            ||other coins:                                              |",
+            "|   sofun          ||  description  type script hash                           |",
             "| Quit             ||  12.5 vNPT    00000000000000000000...00000000000000000000|",
             "|                  ||                                                          |",
             "|                  ||## Actions                                                |",
-            "|                  ||- [ defi_receivingAddress ]  Show an address to receive a |",
-            "|                  ||- [ defi_consolidate ]  Join the account's UTXOs into one |",
+            "|                  ||- [ receiving address ]  Show an address to receive a     |",
+            "|                  ||    payment                                               |",
+            "|                  ||- [ consolidate ]  Join the account's UTXOs into one      |",
         ];
         let blank =
             "|                  ||                                                          |";
         let expected: Vec<String> = expected
             .into_iter()
-            .chain([blank; 7])
+            .chain([blank; 6])
             .chain([
                 "+------------------++----------------------------------------------------------+",
                 "Up/Down highlight  Ctrl+C copy  Tab actions  Ctrl-R refresh  Esc menu           ",
@@ -1615,6 +2003,12 @@ mod tests {
         let mut app = app();
         let index = screen(&app, "Balance");
         open(&mut app, index, balance());
+        // The first value is highlighted when the screen opens.
+        assert_eq!(
+            vec![Effect::Copy("12".to_owned())],
+            app.handle(control('c'), Instant::now())
+        );
+        app.highlighted = None;
         assert!(app.handle(control('c'), Instant::now()).is_empty());
         assert!(app.status().starts_with("Nothing is highlighted"));
 
@@ -1630,7 +2024,8 @@ mod tests {
             app.handle(key(arrow), now);
             copied.extend(app.handle(control('c'), now));
         }
-        let expected = ["12", "0", "1", "0", "12"].map(|value| Effect::Copy(value.to_owned()));
+        let hash = "0".repeat(80);
+        let expected = ["12", "1", &hash, "1", "12"].map(|value| Effect::Copy(value.to_owned()));
         assert_eq!(expected.to_vec(), copied);
     }
 
@@ -1671,7 +2066,7 @@ mod tests {
             "payments #2 amount",
             "fee (optional)",
             "account",
-            "allowLustration (optional)",
+            "allow lustration (optional)",
         ];
         assert_eq!(expected.to_vec(), labels);
         assert_eq!(2, form.cursor);
@@ -1730,8 +2125,9 @@ mod tests {
         let now = Instant::now();
         let sofun = app.screens.len() - 1;
         open(&mut app, sofun, json!([{ "bid": 7 }]));
-        app.handle(key(KeyCode::Down), now);
+        // The bid is highlighted when the screen opens.
         app.handle(key(KeyCode::Tab), now);
+        app.handle(key(KeyCode::Down), now);
         app.handle(key(KeyCode::Down), now);
         assert!(app.handle(key(KeyCode::Enter), now).is_empty());
         let form = app.form.as_ref().unwrap();
@@ -1886,16 +2282,17 @@ mod tests {
         form.cursor = tick;
         assert!(drawn(&app)
             .iter()
-            .any(|line| line.contains("allowLustration (optional): [x]")));
+            .any(|line| line.contains("allow lustration (optional): [x]")));
         for typed in [key(KeyCode::Char('a')), key(KeyCode::Char(' '))] {
             app.handle(typed, Instant::now());
         }
         assert!(drawn(&app)
             .iter()
-            .any(|line| line.contains("allowLustration (optional): [ ]")));
+            .any(|line| line.contains("allow lustration (optional): [ ]")));
     }
 
-    /// The overview says whether the transaction lustrates inputs.
+    /// The overview says whether the transaction lustrates inputs, and shows an
+    /// address by its two ends.
     #[test]
     fn the_overview_says_what_is_lustrated() {
         let summary = |lustrated| api::Summary {
@@ -1908,10 +2305,26 @@ mod tests {
             foreign_inputs: vec![],
         };
         let none = summary_lines(&summary(vec![]));
-        assert!(none.contains(&"  lustrates: none".to_owned()), "{none:?}");
+        assert!(
+            !none.iter().any(|line| line.contains("lustrat")),
+            "{none:?}"
+        );
+        let address = "a".repeat(100) + "z";
+        let mut paying = summary(vec![]);
+        paying.outputs.push(api::SummaryOutput {
+            amount: NativeCurrencyAmount::coins(1).into(),
+            other_coins: vec![],
+            address: Some(address),
+            release_date: None,
+            returns: false,
+        });
+        let output = summary_lines(&paying).pop().unwrap();
+        let shown = output.split("to ").nth(1).unwrap();
+        assert_eq!(SHOWN_ADDRESS, shown.chars().count(), "{output}");
+        assert!(shown.starts_with("aaa") && shown.contains("...") && shown.ends_with('z'));
         let some = summary_lines(&summary(vec![NativeCurrencyAmount::coins(3).into()]));
         assert!(
-            some.contains(&"  lustrates: 3 NPT, which become public".to_owned()),
+            some.contains(&"  lustrates some of its inputs".to_owned()),
             "{some:?}"
         );
     }
@@ -1944,15 +2357,27 @@ mod tests {
         assert_eq!(Focus::Menu, app.focus);
     }
 
-    /// Esc, and Ctrl-G beside it, quit when Quit is selected, and only then.
+    /// Esc, Ctrl-G beside it, and `q` ask to quit when Quit is selected, and
+    /// Esc and Ctrl-G only then; Enter then quits, and any other key stays.
     #[test]
-    fn esc_on_quit_quits() {
-        for escape in [key(KeyCode::Esc), control('g')] {
+    fn esc_on_quit_asks_to_quit() {
+        let escapes = [(key(KeyCode::Esc), false), (control('g'), false)];
+        for (escape, anywhere) in escapes.into_iter().chain([(key(KeyCode::Char('q')), true)]) {
+            let mut elsewhere = app();
+            elsewhere.focus = Focus::Menu;
+            elsewhere.handle(escape.clone(), Instant::now());
+            let quits = elsewhere.handle(key(KeyCode::Enter), Instant::now());
+            assert_eq!(anywhere, quits == [Effect::Quit]);
             let mut app = app();
+            app.menu = app.screens.len();
             app.focus = Focus::Menu;
             assert!(app.handle(escape.clone(), Instant::now()).is_empty());
-            app.menu = app.screens.len();
-            assert_eq!(vec![Effect::Quit], app.handle(escape, Instant::now()));
+            assert!(app.status.starts_with("Quit?"), "{}", app.status);
+            assert!(app.handle(key(KeyCode::Down), Instant::now()).is_empty());
+            assert_eq!(app.screens.len(), app.menu);
+            assert!(app.handle(escape, Instant::now()).is_empty());
+            let quits = app.handle(key(KeyCode::Enter), Instant::now());
+            assert_eq!(vec![Effect::Quit], quits);
         }
     }
 
@@ -2017,5 +2442,216 @@ mod tests {
         assert_eq!(json!("dapp-11"), request.params["dapp"]);
         assert_eq!(json!("bid_list"), request.params["method"]);
         assert_eq!("dapp-11", app.screens[app.menu].name);
+    }
+
+    /// A text is broken between words into rows of the width, and a word
+    /// wider than a row is broken inside.
+    #[test]
+    fn a_long_text_is_wrapped() {
+        assert_eq!(vec!["ab cd", "ef"], wrap("ab cd ef", 5));
+        assert_eq!(vec!["abcde", "fg"], wrap("abcdefg", 5));
+        assert_eq!(vec![""], wrap("", 5));
+        assert_eq!(vec!["  by:  sofun"], wrap("  by:  sofun", 20));
+        let refusal =
+            "neptune-defi-wallet refuses: one transaction can pay at most 3.48 after the fee";
+        assert!(wrap(refusal, 20)
+            .iter()
+            .all(|row| row.chars().count() <= 20));
+        assert_eq!(refusal, wrap(refusal, 20).join(" "));
+    }
+
+    /// A dapp's method with a preview first calls the preview, with the same
+    /// parameters, shows its record, and calls the method only on Enter.
+    #[test]
+    fn a_dapps_preview_is_shown_before_the_method_is_called() {
+        let mut app = app();
+        let index = screen(&app, "sofun");
+        open(&mut app, index, json!([]));
+        let actions = &app.screens[index].actions;
+        let place = actions.iter().position(|a| a.name == "bid_place").unwrap();
+        assert!(app.start_action(place).is_empty());
+        assert!(app.hints().contains("Enter preview"), "{}", app.hints());
+        let mut form = app.form.clone().unwrap();
+        form.fields[0].text = "10".to_owned();
+        let preview = the_call(app.submit(form));
+        assert_eq!("defi_askDapp", preview.method);
+        assert_eq!("bid_preview", preview.params["method"]);
+        let answer = json!({
+            "exchange": "10 vNPT now for 12.5 NPT time-locked for three years",
+            "markup": "25.00%",
+            "depositNpt": RpcNativeCurrencyAmount::from(NativeCurrencyAmount::coins(0)),
+        });
+        let typed = preview.params["params"].clone();
+        assert!(app.answered(preview, Ok(answer)).is_empty());
+        assert_eq!(Focus::Confirm, app.focus);
+        let drawn = drawn(&app).join("\n");
+        assert!(drawn.contains("markup:      25.00%"), "{drawn}");
+        assert!(drawn.contains("10 vNPT now for 12.5 NPT"), "{drawn}");
+        let placed = the_call(app.handle(key(KeyCode::Enter), Instant::now()));
+        assert_eq!("bid_place", placed.params["method"]);
+        assert_eq!(typed, placed.params["params"]);
+    }
+
+    /// A table wider than the body scrolls sideways with Left and Right, and a
+    /// body taller than its box by half its height with PgUp and PgDn; the
+    /// hints say so only then.
+    #[test]
+    fn wide_and_tall_bodies_scroll() {
+        let mut narrow = app();
+        let mut app = app();
+        let index = screen(&app, "sofun");
+        let row = |bid| {
+            json!({
+                "bid": bid,
+                "exchange": "1000.5 vNPT now for 1250.75 NPT time-locked for three years",
+                "markup": "25.01%",
+                "status": "open",
+                "fillableUntil": "2027-01-01 00:00",
+                "releaseDate": "",
+            })
+        };
+        open(&mut app, index, json!((0..40).map(row).collect::<Vec<_>>()));
+        assert_eq!(Focus::Values, app.focus);
+        let hints = app.hints();
+        assert!(hints.contains("Left/Right scroll"), "{hints}");
+        assert!(hints.contains("PgUp/PgDn page"), "{hints}");
+        let top = drawn(&app)[1].clone();
+        assert!(top.contains("more below | more ->"), "{top}");
+
+        app.handle(key(KeyCode::Right), Instant::now());
+        let top = drawn(&app)[1].clone();
+        assert!(top.contains("<- more | more below"), "{top}");
+        assert_eq!(SIDE_STEP, app.left);
+        app.handle(key(KeyCode::Left), Instant::now());
+        assert_eq!((0, Focus::Values), (app.left, app.focus));
+        app.handle(key(KeyCode::Left), Instant::now());
+        assert_eq!(Focus::Menu, app.focus);
+
+        let (_, height) = app.body_size();
+        app.handle(key(KeyCode::PageDown), Instant::now());
+        assert_eq!(usize::from(height / 2), app.top);
+        app.handle(key(KeyCode::PageDown), Instant::now());
+        assert_eq!(usize::from(height / 2) * 2, app.top);
+        app.handle(key(KeyCode::PageUp), Instant::now());
+        assert_eq!(usize::from(height / 2), app.top);
+
+        let index = screen(&narrow, "Accounts");
+        open(&mut narrow, index, json!([]));
+        let hints = narrow.hints();
+        assert!(
+            !hints.contains("scroll") && !hints.contains("PgUp"),
+            "{hints}"
+        );
+    }
+
+    /// Each word for lustration is a link to its documentation, in the drawn
+    /// frame and in printed text, and other words are not.
+    #[test]
+    fn lustration_links_to_its_documentation() {
+        let link = |word: &str| format!("\x1b]8;;{LUSTRATION_DOCS}\x07{word}\x1b]8;;\x07");
+        assert_eq!(
+            format!("  {} some of its inputs", link("lustrates")),
+            link_lustration_text("  lustrates some of its inputs")
+        );
+        assert_eq!("no lustre", link_lustration_text("no lustre"));
+
+        let mut buffer = Buffer::with_lines(["allow lustration: [x]", "unlustrated"]);
+        link_lustration(&mut buffer);
+        assert_eq!(link("lustration"), buffer[(6, 0)].symbol());
+        assert_eq!(CellDiffOption::Skip, buffer[(7, 0)].diff_option);
+        assert_eq!("l", buffer[(2, 1)].symbol());
+    }
+
+    /// A refusal longer than the status line is drawn whole.
+    #[test]
+    fn a_long_status_is_drawn_whole() {
+        let mut app = app();
+        let refusal =
+            "neptune-defi-wallet refuses: one transaction can pay at most 3.48333333 after \
+                       the fee; consolidate to pay more; unconfirmed transactions hold 49.96666667 \
+                       more until they are confirmed";
+        app.set_status(refusal.to_owned());
+        let drawn = drawn(&app).join(" ");
+        assert!(drawn.contains("until they are confirmed"), "{drawn}");
+    }
+
+    /// Names are shown as words, and amounts to 8 decimals.
+    #[test]
+    fn names_are_words_and_amounts_are_rounded() {
+        assert_eq!("receiving address", words("defi_receivingAddress"));
+        assert_eq!("bid place", words("bid_place"));
+        assert_eq!("status block height", words("status.block.height"));
+        let fee = NativeCurrencyAmount::from_nau(NativeCurrencyAmount::coin_as_nau() / 60);
+        assert_eq!("0.01666667 NPT", npt(fee.into()));
+        assert_eq!("60 NPT", npt(NativeCurrencyAmount::coins(60).into()));
+    }
+
+    /// A form is not filled from the result of the last action: a send's fee
+    /// is not the next send's.
+    #[test]
+    fn a_form_is_not_filled_from_the_last_result() {
+        let mut app = app();
+        let index = screen(&app, "Send");
+        app.open(index);
+        let mut row = serde_json::Map::new();
+        row.insert("fee".to_owned(), json!("1"));
+        let fee = Entry {
+            depth: 0,
+            name: "fee".to_owned(),
+            width: 4,
+            value: Some("1".to_owned()),
+            row,
+            table: false,
+        };
+        app.outcome = Some(("defi_send".to_owned(), vec![fee]));
+        app.highlighted = Some(app.view.len());
+        assert!(app.start_action(0).is_empty());
+        let form = app.form.as_ref().unwrap();
+        let fee = form
+            .fields
+            .iter()
+            .find(|field| field.param == "fee")
+            .unwrap();
+        assert_eq!("", fee.text);
+    }
+
+    /// Tab and Right on Quit do not quit; Enter twice does.
+    #[test]
+    fn only_enter_and_esc_quit_from_the_menu() {
+        let mut app = app();
+        app.menu = app.screens.len();
+        app.focus = Focus::Menu;
+        assert!(app.handle(key(KeyCode::Tab), Instant::now()).is_empty());
+        assert!(app.handle(key(KeyCode::Right), Instant::now()).is_empty());
+        assert!(app.handle(key(KeyCode::Enter), Instant::now()).is_empty());
+        assert_eq!(
+            vec![Effect::Quit],
+            app.handle(key(KeyCode::Enter), Instant::now())
+        );
+    }
+
+    /// Ctrl-U clears the field with the cursor.
+    #[test]
+    fn ctrl_u_clears_a_field() {
+        let mut app = app();
+        let index = screen(&app, "Send");
+        app.open(index);
+        assert!(app.start_action(0).is_empty());
+        app.handle(Event::Paste(address()), Instant::now());
+        app.handle(control('u'), Instant::now());
+        assert_eq!("", app.form.as_ref().unwrap().fields[0].text);
+    }
+
+    /// A field that is not optional, left empty, is refused rather than sent
+    /// as nothing: dial does not dial an empty address.
+    #[test]
+    fn an_empty_field_that_is_needed_is_refused() {
+        let mut app = app();
+        let index = screen(&app, "Overview");
+        app.open(index);
+        assert!(app.start_action(0).is_empty());
+        assert_eq!("defi_dial", app.form.as_ref().unwrap().method.name);
+        assert!(app.handle(key(KeyCode::Enter), Instant::now()).is_empty());
+        assert!(app.status().contains("nothing typed"), "{}", app.status());
     }
 }
