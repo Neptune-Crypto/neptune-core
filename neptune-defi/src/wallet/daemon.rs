@@ -19,6 +19,7 @@ use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::mast_hash::MastHash;
 use neptune_primitives::network::Network;
 use neptune_primitives::timestamp::Timestamp;
+use neptune_rpc_api::api::client::transport::Transport;
 use neptune_rpc_api::api::rpc::RpcApi;
 use neptune_wallet::address::KeyType;
 use num_traits::Zero;
@@ -246,7 +247,7 @@ impl fmt::Display for Failure {
     }
 }
 
-impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
+impl<C: Transport + Clone + Send + Sync + 'static> Wallet<C> {
     /// The wallet with the state of `driver`, for the node that `client` reads,
     /// and the queue for [`Wallet::prove_and_submit`].
     pub fn new(
@@ -421,11 +422,22 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
 
     async fn status(&self) -> api::Status {
         let node_height = self.client.height().await.ok();
+        let tip_time = self.client.tip_header().await.ok();
+        let tip_time = tip_time.map(|response| response.header.timestamp);
+        let peers = node_peers(&self.client).await;
         let inner = self.inner.lock().await;
         api::Status {
+            ready: api::is_ready(
+                inner.is_synced,
+                peers.as_deref(),
+                tip_time,
+                Timestamp::now(),
+            ),
             network: self.settings.network,
             block: inner.driver.tip(),
             node_height: node_height.map(|response| response.height.value()),
+            tip_time,
+            peers,
             is_synced: inner.is_synced,
             needs_password: self.approver.is_some(),
         }
@@ -562,8 +574,14 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
         })
     }
 
-    async fn send(&self, request: api::SendRequest) -> Result<api::Sent, Failure> {
+    /// Send the payments of `request`, or with `preview` say what that does.
+    async fn send(&self, request: api::SendRequest) -> Result<Value, Failure> {
         let network = self.settings.network;
+        let addresses: Vec<String> = request
+            .payments
+            .iter()
+            .map(|payment| payment.address.clone())
+            .collect();
         let payments = request
             .payments
             .into_iter()
@@ -582,14 +600,23 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
             &self.client,
             payments,
             request.fee.map(NativeCurrencyAmount::from),
+            request.allow_lustration,
             network,
         )
         .await
-        .map_err(Failure::wallet)?;
-        self.enqueue(&mut inner, witness)
+        .map_err(|error| refusal(error, request.allow_lustration))?;
+        self.finish(
+            &mut inner,
+            request.account,
+            witness,
+            request.preview,
+            &addresses,
+        )
     }
 
-    async fn consolidate(&self, request: api::ConsolidateRequest) -> Result<api::Sent, Failure> {
+    /// Join the UTXOs of the account of `request`, or with `preview` say what
+    /// that does.
+    async fn consolidate(&self, request: api::ConsolidateRequest) -> Result<Value, Failure> {
         let mut inner = self.inner.lock().await;
         inner.check_synced()?;
         let witness = build::consolidate(
@@ -597,11 +624,35 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
             self.signer(request.account),
             &self.client,
             request.fee.map(NativeCurrencyAmount::from),
+            request.allow_lustration,
             self.settings.network,
         )
         .await
-        .map_err(Failure::wallet)?;
-        self.enqueue(&mut inner, witness)
+        .map_err(|error| refusal(error, request.allow_lustration))?;
+        self.finish(&mut inner, request.account, witness, request.preview, &[])
+    }
+
+    /// Queue the transaction of `witness`, which the account `account` has just
+    /// recorded, and give its [`api::Sent`]. With `preview`, give its
+    /// [`api::Summary`] instead, and forget it, so that its inputs are free
+    /// again. Its first outputs pay `addresses`.
+    fn finish(
+        &self,
+        inner: &mut Inner,
+        account: u32,
+        witness: PrimitiveWitness,
+        preview: bool,
+        addresses: &[String],
+    ) -> Result<Value, Failure> {
+        if !preview {
+            return Ok(json!(self.enqueue(inner, witness)?));
+        }
+        let summary = build::summarize(inner.account(account)?, &witness, addresses);
+        inner
+            .driver
+            .state_mut()
+            .release(transaction_id(&witness.kernel));
+        Ok(json!(summary))
     }
 
     /// Connect a dapp to an account: write a token for it, which only the
@@ -1071,21 +1122,33 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
             }
             "defi_balance" => json!(self.balance(parse(params)?).await?),
             "defi_receivingAddress" => json!(self.receive(parse(params)?).await?),
+            // A preview spends nothing, so it takes no password.
             "defi_send" => {
-                let request = parse(params)?;
-                check_password()?;
-                json!(self.send(request).await?)
+                let request: api::SendRequest = parse(params)?;
+                if !request.preview {
+                    check_password()?;
+                }
+                self.send(request).await?
             }
             "defi_consolidate" => {
-                let request = parse(params)?;
-                check_password()?;
-                json!(self.consolidate(request).await?)
+                let request: api::ConsolidateRequest = parse(params)?;
+                if !request.preview {
+                    check_password()?;
+                }
+                self.consolidate(request).await?
             }
             "defi_cancel" => {
                 self.cancel(parse(params)?).await?;
                 json!({})
             }
             "defi_history" => json!(self.history(parse(params)?).await?),
+            "defi_dial" => {
+                let api::DialRequest { address } = parse(params)?;
+                let dialled = self.client.call("network_dial", json!([address])).await;
+                dialled
+                    .map_err(|error| Failure::wallet(format!("the node cannot dial: {error}")))?;
+                json!({})
+            }
             "defi_rescan" => {
                 let NoParams {} = parse(params)?;
                 self.rescan().await;
@@ -1259,7 +1322,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> Wallet<C> {
     }
 }
 
-impl<C: RpcApi + Clone + Send + Sync + 'static> Answerer for Wallet<C> {
+impl<C: Transport + Clone + Send + Sync + 'static> Answerer for Wallet<C> {
     const ASKER: Asker = Asker::Dapp;
 
     fn sessions(&self) -> &std::sync::Mutex<Sessions> {
@@ -1477,6 +1540,50 @@ impl Inner {
             },
         }
     }
+}
+
+/// The refusal of a transaction that could not be built for `error`. Without
+/// `allow_lustration` the wallet counted fewer UTXOs, so it says so.
+fn refusal(error: build::BuildError, allow_lustration: bool) -> Failure {
+    match allow_lustration {
+        true => Failure::wallet(error),
+        false => Failure::wallet(format!(
+            "{error}, counting only the UTXOs that need no lustration"
+        )),
+    }
+}
+
+/// The node's peers, from its method `network_peers`, or `None` if it does not
+/// list them.
+// ponytail: `network_peers` is called by name, since this branch's `RpcApi`
+// predates it. Call `RpcApi::peers` once it has it.
+async fn node_peers(client: &impl Transport) -> Option<Vec<api::Peer>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct NodePeer {
+        address: String,
+        listen_address: Option<String>,
+        inbound: bool,
+        version: String,
+        tip: NodeTip,
+    }
+    #[derive(Deserialize)]
+    struct NodeTip {
+        height: BlockHeight,
+    }
+    #[derive(Deserialize)]
+    struct Peers {
+        peers: Vec<NodePeer>,
+    }
+    let answer = client.call("network_peers", json!([])).await.ok()?;
+    let Peers { peers } = serde_json::from_value(answer).ok()?;
+    let peers = peers.into_iter().map(|peer| api::Peer {
+        address: peer.listen_address.unwrap_or(peer.address),
+        height: peer.tip.height.value(),
+        inbound: peer.inbound,
+        version: peer.version,
+    });
+    Some(peers.collect())
 }
 
 fn no_method(name: &str) -> Failure {

@@ -71,6 +71,8 @@ pub fn wallet_screens() -> Vec<Screen> {
     let field = Field::new;
     let account = || field("account", Integer);
     let fee = || Field::optional("fee", Amount);
+    // Unticked, the wallet spends no input that consensus makes it lustrate.
+    let allow_lustration = || Field::optional("allowLustration", Boolean);
     let none = || MethodResult::Record(vec![]);
     let method = |name: &str, help: &str, params, result, only_reads| Method {
         name: name.to_owned(),
@@ -113,6 +115,45 @@ pub fn wallet_screens() -> Vec<Screen> {
     };
 
     vec![
+        screen(
+            "Overview",
+            "Whether the wallet and the node are up to date with the network",
+            Some(method(
+                "defi_status",
+                "Show the wallet's status",
+                vec![],
+                MethodResult::Record(vec![
+                    field("ready", Boolean),
+                    field("network", Text),
+                    field("block.height", Integer),
+                    field("nodeHeight", Integer),
+                    field("tipTime", Date),
+                    field(
+                        "peers",
+                        Rows(vec![
+                            // The address comes last, so that the table copies it.
+                            field("height", Integer),
+                            field("inbound", Boolean),
+                            field("version", Text),
+                            field("address", Text),
+                        ]),
+                    ),
+                    field("isSynced", Boolean),
+                    field("needsPassword", Boolean),
+                ]),
+                true,
+            )),
+            vec![
+                method(
+                    "defi_dial",
+                    "Connect the node to a peer, at an address such as /ip4/1.2.3.4/tcp/9798",
+                    vec![field("address", Text)],
+                    none(),
+                    false,
+                ),
+                method("defi_rescan", "Scan the chain again", vec![], none(), false),
+            ],
+        ),
         screen(
             "Accounts",
             "The accounts, and the NPT that each can spend now",
@@ -171,7 +212,7 @@ pub fn wallet_screens() -> Vec<Screen> {
                 method(
                     "defi_consolidate",
                     "Join the account's UTXOs into one",
-                    vec![fee(), account()],
+                    vec![fee(), account(), allow_lustration()],
                     sent(),
                     false,
                 ),
@@ -191,6 +232,7 @@ pub fn wallet_screens() -> Vec<Screen> {
                     ),
                     fee(),
                     account(),
+                    allow_lustration(),
                 ],
                 sent(),
                 false,
@@ -210,21 +252,23 @@ pub fn wallet_screens() -> Vec<Screen> {
                             field("amount", Amount),
                             field("block.height", Integer),
                             field("spentIn.height", Integer),
-                            field("releaseDate", Date),
                             field("isChange", Boolean),
+                            field("releaseDate", Date),
                         ]),
                     ),
                     field(
                         "transactions",
                         Rows(vec![
-                            field("id", Hash),
-                            field("dapp", Text),
-                            field("fee", Amount),
+                            // The columns of a table that matter most come
+                            // first, and the id, which is long, last.
                             field("timestamp", Date),
-                            field("retirement", Date),
                             field("status.state", Text),
+                            field("fee", Amount),
+                            field("dapp", Text),
                             field("status.block.height", Integer),
+                            field("retirement", Date),
                             field("status.reason", Text),
+                            field("id", Hash),
                         ]),
                     ),
                 ]),
@@ -240,13 +284,13 @@ pub fn wallet_screens() -> Vec<Screen> {
                 "Show the transactions that wait for approval",
                 vec![],
                 MethodResult::Rows(vec![
-                    field("id", Hash),
                     field("dapp", Text),
-                    field("account", Integer),
                     field("summary.netNpt", Amount),
                     field("summary.fee", Amount),
                     field("expires", Date),
+                    field("account", Integer),
                     field("note", Text),
+                    field("id", Hash),
                 ]),
                 true,
             )),
@@ -289,30 +333,6 @@ pub fn wallet_screens() -> Vec<Screen> {
                     false,
                 ),
             ],
-        ),
-        screen(
-            "Status",
-            "How far the wallet has caught up with the node",
-            Some(method(
-                "defi_status",
-                "Show the wallet's status",
-                vec![],
-                MethodResult::Record(vec![
-                    field("network", Text),
-                    field("block.height", Integer),
-                    field("nodeHeight", Integer),
-                    field("isSynced", Boolean),
-                    field("needsPassword", Boolean),
-                ]),
-                true,
-            )),
-            vec![method(
-                "defi_rescan",
-                "Scan the chain again",
-                vec![],
-                none(),
-                false,
-            )],
         ),
     ]
 }
@@ -498,6 +518,7 @@ mod tests {
                     summary: api::Summary {
                         net_npt: amount(),
                         fee: amount(),
+                        lustrated: vec![],
                         spent: vec![],
                         returned: vec![],
                         outputs: vec![],
@@ -522,9 +543,17 @@ mod tests {
             (
                 "defi_status",
                 json!(api::Status {
+                    ready: true,
                     network: NETWORK,
                     block: Some(block),
                     node_height: Some(4),
+                    tip_time: Some(Timestamp::now()),
+                    peers: Some(vec![api::Peer {
+                        address: "/ip4/1.2.3.4/tcp/9798".to_owned(),
+                        height: 4,
+                        inbound: false,
+                        version: "0.21.0".to_owned(),
+                    }]),
                     is_synced: true,
                     needs_password: false,
                 }),
@@ -543,12 +572,12 @@ mod tests {
             shown.insert(method.name, text);
         }
         for (name, expected) in [
-            ("defi_balance", "description:    12.5 vNPT"),
-            ("defi_history", "status.state:        confirmed"),
-            ("defi_history", "status.block.height: 3"),
-            ("defi_history", "isChange:       true"),
-            ("defi_pending", "summary.netNpt: 2.5"),
+            ("defi_balance", "12.5 vNPT    0000"),
+            ("defi_history", "confirmed     2.5  sofun  3"),
+            ("defi_history", "2.5     3                             true"),
+            ("defi_pending", "sofun  2.5             2.5"),
             ("defi_status", "block.height:  3"),
+            ("defi_status", "0.21.0   /ip4/1.2.3.4/tcp/9798"),
             ("defi_connect", "tokenFile: /token"),
             ("defi_send", &format!("id:         {}", hash.to_hex())),
         ] {
@@ -594,6 +623,7 @@ mod tests {
                 "defi_cancel" => takes::<api::IdRequest>(params),
                 "defi_connect" | "defi_disconnect" => takes::<api::ConnectionRequest>(params),
                 "defi_alwaysAllow" => takes::<api::AlwaysAllowRequest>(params),
+                "defi_dial" => takes::<api::DialRequest>(params),
                 "defi_accounts" | "defi_pending" | "defi_connections" | "defi_status"
                 | "defi_rescan" => takes::<NoParams>(params),
                 name => panic!("no request type for {name}"),

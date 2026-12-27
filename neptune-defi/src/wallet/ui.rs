@@ -31,6 +31,7 @@ use ratatui::crossterm::event::MouseEvent;
 use ratatui::crossterm::event::MouseEventKind;
 use ratatui::layout::Margin;
 use ratatui::layout::Rect;
+use ratatui::style::Color;
 use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::symbols::border;
@@ -59,6 +60,15 @@ use super::session::CallError;
 
 /// The longest time between the two clicks of a double-click.
 pub const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// The actions that send a transaction of the wallet's own, which the user sees
+/// an overview of, and confirms, first. A dapp's transaction waits for approval
+/// instead.
+const PREVIEWED: [&str; 2] = ["defi_send", "defi_consolidate"];
+
+/// How many dapps the menu lists at most: those opened most recently. The
+/// others are opened from the Dapps screen.
+const MENU_DAPPS: usize = 10;
 
 /// The width of the menu, its border included.
 const MENU_WIDTH: u16 = 20;
@@ -113,6 +123,10 @@ pub enum Purpose {
 
     /// Approving a transaction.
     Approve,
+
+    /// What the action, which sends a transaction, would do. The action is
+    /// called with the same parameters once the user confirms.
+    Preview(Method, Value),
 }
 
 /// The part of the screen that takes the keys.
@@ -124,6 +138,9 @@ enum Focus {
     Form,
     Password,
     Approval,
+
+    /// The user reads what a transaction would do, and confirms it.
+    Confirm,
 }
 
 /// A form for an action's parameters.
@@ -142,6 +159,10 @@ struct FormField {
     row: Option<(usize, String)>,
     optional: bool,
     text: String,
+
+    /// Whether the field is a box to tick, for a parameter that is a boolean.
+    /// Its text is then `true` or `false`, and Space changes it.
+    checkbox: bool,
 }
 
 impl FormField {
@@ -158,6 +179,9 @@ impl FormField {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BodyLine {
     Text(String),
+
+    /// The heading of a part of the screen, drawn as in Markdown.
+    Heading(String),
 
     /// The entry of this index among the screen's entries.
     Entry(usize),
@@ -198,10 +222,17 @@ pub struct App {
     /// A call refused for the password, and what the user typed so far.
     password: Option<(Request, Zeroizing<String>)>,
     approval: Option<api::Pending>,
+
+    /// The transaction that the user is asked to confirm: the action, its
+    /// parameters, and what it would do.
+    preview: Option<(Method, Value, api::Summary)>,
     status: String,
 
     /// The time of the last click on an entry, and the entry.
     click: Option<(Instant, usize)>,
+
+    /// The dapps' screens, the one opened most recently first.
+    recent: Vec<usize>,
 }
 
 impl App {
@@ -215,11 +246,15 @@ impl App {
         screens: Vec<Screen>,
         area: Rect,
     ) -> Self {
+        let recent = (0..screens.len())
+            .filter(|index| screens[*index].dapp.is_some())
+            .collect();
         Self {
             title,
             network,
             account,
             screens,
+            recent,
             area,
             menu: 0,
             focus: Focus::Menu,
@@ -230,9 +265,29 @@ impl App {
             form: None,
             password: None,
             approval: None,
+            preview: None,
             status: String::new(),
             click: None,
         }
+    }
+
+    /// The screens that the menu lists, in its order, then Quit: the wallet's,
+    /// with the dapps opened most recently, at most [`MENU_DAPPS`], under Dapps.
+    /// The dapps keep the order of the screens, so that opening one moves
+    /// none.
+    fn menu_items(&self) -> Vec<usize> {
+        let shown = &self.recent[..self.recent.len().min(MENU_DAPPS)];
+        let dapps = (0..self.screens.len()).filter(|index| shown.contains(index));
+        let mut items: Vec<usize> = (0..self.screens.len())
+            .filter(|index| self.screens[*index].dapp.is_none())
+            .collect();
+        let after_dapps = items
+            .iter()
+            .position(|index| is_dapps(&self.screens[*index]))
+            .map_or(items.len(), |at| at + 1);
+        items.splice(after_dapps..after_dapps, dapps);
+        items.push(self.screens.len());
+        items
     }
 
     /// What to do first: open the first screen.
@@ -264,6 +319,21 @@ impl App {
         if index >= self.screens.len() {
             return vec![Effect::Quit];
         }
+        if self.screens[index].dapp.is_some() {
+            self.recent.retain(|recent| *recent != index);
+            self.recent.insert(0, index);
+        }
+        let effects = self.show(index);
+        self.focus = match self.screens[index].view {
+            Some(_) => Focus::Values,
+            None => Focus::Actions,
+        };
+        effects
+    }
+
+    /// Show the screen of index `index`, or nothing for Quit, and leave the
+    /// focus where it is.
+    fn show(&mut self, index: usize) -> Vec<Effect> {
         self.menu = index;
         self.view.clear();
         self.outcome = None;
@@ -271,10 +341,6 @@ impl App {
         self.action = 0;
         self.form = None;
         self.approval = None;
-        self.focus = match self.screens[index].view {
-            Some(_) => Focus::Values,
-            None => Focus::Actions,
-        };
         self.refresh()
     }
 
@@ -334,14 +400,17 @@ impl App {
         for param in &method.params {
             match &param.field_type {
                 FieldType::Rows(row_fields) => fields.extend(row_of(&param.name, row_fields, 0)),
-                _ => fields.push(FormField {
+                // A box to tick starts ticked.
+                field_type => fields.push(FormField {
                     param: param.name.clone(),
                     row: None,
                     optional: param.optional,
-                    text: match filled.get(&param.name) {
-                        Some(Typed::Text(text)) => text.clone(),
+                    text: match (filled.get(&param.name), field_type) {
+                        (Some(Typed::Text(text)), _) => text.clone(),
+                        (_, FieldType::Boolean) => "true".to_owned(),
                         _ => String::new(),
                     },
+                    checkbox: *field_type == FieldType::Boolean,
                 }),
             }
         }
@@ -382,6 +451,14 @@ impl App {
             typed.insert(param, Typed::Rows(rows.collect()));
         }
         match form.method.read(&typed, self.network) {
+            Ok(mut params) if PREVIEWED.contains(&form.method.name.as_str()) => {
+                self.status = format!("Working out what {} does...", form.method.name);
+                let purpose = Purpose::Preview(form.method.clone(), params.clone());
+                params["preview"] = json!(true);
+                let call = self.call(&form.method, params, purpose);
+                self.form = Some(form);
+                vec![call]
+            }
             Ok(params) => {
                 self.status = format!("Calling {}...", form.method.name);
                 let call = self.call(&form.method, params, Purpose::Action(form.method.clone()));
@@ -461,6 +538,16 @@ impl App {
                         self.status =
                             "It needs no approval; History shows how far it is.".to_owned();
                     }
+                }
+            }
+            Purpose::Preview(method, params) => {
+                match serde_json::from_value::<api::Summary>(result) {
+                    Ok(summary) => {
+                        self.preview = Some((method, params, summary));
+                        self.focus = Focus::Confirm;
+                        self.status = String::new();
+                    }
+                    Err(error) => self.status = error.to_string(),
                 }
             }
             Purpose::Approve => {
@@ -543,6 +630,10 @@ impl App {
             return self.copy();
         }
         if key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('g')) {
+            // On Quit there is nothing to go back to, so it quits.
+            if self.screen().is_none() {
+                return vec![Effect::Quit];
+            }
             self.back();
             return vec![];
         }
@@ -550,6 +641,7 @@ impl App {
             Focus::Form => self.form_key(key, control),
             Focus::Password => self.password_key(key),
             Focus::Approval => self.approval_key(key),
+            Focus::Confirm => self.confirm_key(key),
             Focus::Menu | Focus::Values | Focus::Actions => self.browse_key(key, control),
         }
     }
@@ -577,6 +669,11 @@ impl App {
     fn back(&mut self) {
         self.focus = match self.focus {
             Focus::Password if self.form.is_some() => Focus::Form,
+            // Back from the overview is the form, to change what it sends.
+            Focus::Confirm => {
+                self.preview = None;
+                Focus::Form
+            }
             Focus::Form | Focus::Password | Focus::Approval => {
                 self.form = None;
                 self.approval = None;
@@ -594,8 +691,18 @@ impl App {
         match (self.focus, key.code) {
             (_, KeyCode::Char('q')) if !control => return vec![Effect::Quit],
             (_, KeyCode::Char('r')) if control => return self.refresh(),
-            (Focus::Menu, KeyCode::Up) => self.menu = self.menu.saturating_sub(1),
-            (Focus::Menu, KeyCode::Down) => self.menu = (self.menu + 1).min(self.screens.len()),
+            (Focus::Menu, KeyCode::Up | KeyCode::Down) => {
+                let items = self.menu_items();
+                let at = items.iter().position(|item| *item == self.menu);
+                let at = at.unwrap_or(0);
+                let to = match key.code {
+                    KeyCode::Up => at.saturating_sub(1),
+                    _ => (at + 1).min(items.len() - 1),
+                };
+                if items[to] != self.menu {
+                    return self.show(items[to]);
+                }
+            }
             (Focus::Menu, KeyCode::Enter | KeyCode::Right | KeyCode::Tab) => {
                 return self.open(self.menu)
             }
@@ -603,9 +710,17 @@ impl App {
                 let position = self
                     .highlighted
                     .and_then(|highlighted| values.iter().position(|index| *index == highlighted));
+                // Down from the last value goes on to the first action.
                 let position = match (key.code, position) {
+                    (KeyCode::Down, Some(position)) if position + 1 == values.len() => {
+                        if actions > 0 {
+                            self.focus = Focus::Actions;
+                            self.action = 0;
+                        }
+                        position
+                    }
                     (KeyCode::Up, Some(position)) => position.saturating_sub(1),
-                    (KeyCode::Down, Some(position)) => (position + 1).min(values.len() - 1),
+                    (KeyCode::Down, Some(position)) => position + 1,
                     _ => 0,
                 };
                 self.highlighted = values.get(position).copied();
@@ -613,6 +728,11 @@ impl App {
             (Focus::Values, KeyCode::Enter) => return self.enter_value(),
             (Focus::Values, KeyCode::Tab) if actions > 0 => self.focus = Focus::Actions,
             (Focus::Values, KeyCode::BackTab | KeyCode::Left) => self.focus = Focus::Menu,
+            // Up from the first action goes back to the last value.
+            (Focus::Actions, KeyCode::Up) if self.action == 0 && !values.is_empty() => {
+                self.focus = Focus::Values;
+                self.highlighted = values.last().copied();
+            }
             (Focus::Actions, KeyCode::Up) => self.action = self.action.saturating_sub(1),
             (Focus::Actions, KeyCode::Down) => {
                 self.action = (self.action + 1).min(actions.saturating_sub(1));
@@ -636,6 +756,9 @@ impl App {
     /// Enter on a highlighted value: on the screen of the transactions that wait
     /// for approval, show the one of its row.
     fn enter_value(&mut self) -> Vec<Effect> {
+        if self.screen().is_some_and(is_dapps) {
+            return self.open_dapp();
+        }
         let is_approvals = self.screen().is_some_and(|screen| {
             let view = screen.view.as_ref().map(|view| view.name.as_str());
             screen.dapp.is_none() && view == Some("defi_pending")
@@ -650,6 +773,33 @@ impl App {
         vec![]
     }
 
+    /// Open the screen of the dapp of the highlighted connection, on the Dapps
+    /// screen.
+    fn open_dapp(&mut self) -> Vec<Effect> {
+        let entries = self.entries();
+        let row = self.highlighted.and_then(|index| entries.get(index));
+        let Some(row) = row.map(|entry| &entry.row) else {
+            return vec![];
+        };
+        let dapp = row.get("dapp").and_then(Value::as_str).unwrap_or_default();
+        let account = row.get("account").and_then(Value::as_u64);
+        let screen = self
+            .screens
+            .iter()
+            .position(|screen| screen.dapp.as_deref() == Some(dapp));
+        match (screen, account) {
+            (Some(index), _) => self.open(index),
+            (None, Some(account)) => {
+                self.status = format!(
+                    "{} is connected to account {account}; open it with --account {account}.",
+                    plain(dapp)
+                );
+                vec![]
+            }
+            (None, None) => vec![],
+        }
+    }
+
     fn form_key(&mut self, key: KeyEvent, control: bool) -> Vec<Effect> {
         let Some(form) = &mut self.form else {
             return vec![];
@@ -658,6 +808,13 @@ impl App {
         match key.code {
             KeyCode::Tab | KeyCode::Down => form.cursor = (form.cursor + 1).min(last),
             KeyCode::BackTab | KeyCode::Up => form.cursor = form.cursor.saturating_sub(1),
+            KeyCode::Char(' ') if form.fields[form.cursor].checkbox => {
+                let field = &mut form.fields[form.cursor];
+                let ticked = field.text == "true";
+                field.text = (!ticked).to_string();
+            }
+            KeyCode::Char(_) | KeyCode::Backspace
+                if !control && form.fields[form.cursor].checkbox => {}
             KeyCode::Backspace => {
                 form.fields[form.cursor].text.pop();
             }
@@ -697,6 +854,19 @@ impl App {
         vec![]
     }
 
+    /// Enter sends the transaction that the user read about.
+    fn confirm_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if key.code != KeyCode::Enter {
+            return vec![];
+        }
+        let Some((method, params, _)) = self.preview.take() else {
+            return vec![];
+        };
+        self.status = format!("Calling {}...", method.name);
+        let purpose = Purpose::Action(method.clone());
+        vec![self.call(&method, params, purpose)]
+    }
+
     fn approval_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let Some(pending) = &self.approval else {
             return vec![];
@@ -729,11 +899,11 @@ impl App {
         }
         let at = (mouse.column, mouse.row).into();
         if layout.menu.contains(at) {
-            let index = usize::from(mouse.row - layout.menu.y);
-            if index <= self.screens.len() {
-                return self.open(index);
-            }
-            return vec![];
+            let row = usize::from(mouse.row - layout.menu.y);
+            return match self.menu_items().get(row) {
+                Some(index) => self.open(*index),
+                None => vec![],
+            };
         }
         if !layout.body.contains(at) {
             return vec![];
@@ -785,6 +955,19 @@ impl App {
             ));
             return lines;
         }
+        if let (Focus::Confirm, Some((method, _, summary))) = (self.focus, &self.preview) {
+            lines.push(text(format!("What {} does:", method.name)));
+            lines.extend(
+                summary_lines(summary)
+                    .into_iter()
+                    .map(|line| text(plain(&line))),
+            );
+            lines.push(text(String::new()));
+            lines.push(text(
+                "Enter sends it. Esc goes back to the form.".to_owned(),
+            ));
+            return lines;
+        }
         if let (Focus::Password, Some((request, typed))) = (self.focus, &self.password) {
             lines.push(text(format!("{} takes the password.", request.method)));
             lines.push(text(format!(
@@ -800,7 +983,11 @@ impl App {
             lines.push(text(String::new()));
             let rows = form.fields.iter().any(|field| field.row.is_some());
             let more = if rows { "  Ctrl-N another row" } else { "" };
-            lines.push(text(format!("Enter sends it{more}")));
+            let enter = match PREVIEWED.contains(&form.method.name.as_str()) {
+                true => "Enter shows what it does",
+                false => "Enter sends it",
+            };
+            lines.push(text(format!("{enter}{more}")));
             return lines;
         }
         let Some(screen) = self.screen() else {
@@ -811,13 +998,13 @@ impl App {
         lines.extend((0..self.view.len()).map(BodyLine::Entry));
         if let Some((name, outcome)) = &self.outcome {
             lines.push(text(String::new()));
-            lines.push(text(format!("Result of {name}:")));
+            lines.push(BodyLine::Heading(format!("Result of {name}")));
             let first = self.view.len();
             lines.extend((first..first + outcome.len()).map(BodyLine::Entry));
         }
         if !screen.actions.is_empty() {
             lines.push(text(String::new()));
-            lines.push(text("Actions:".to_owned()));
+            lines.push(BodyLine::Heading("Actions".to_owned()));
             lines.extend((0..screen.actions.len()).map(BodyLine::Action));
         }
         lines
@@ -847,6 +1034,7 @@ impl App {
             Focus::Form => "Tab next field  Shift-Tab back  Enter send  Esc or Ctrl-G cancel",
             Focus::Password => "Enter send  Esc or Ctrl-G cancel",
             Focus::Approval => "Enter approve  Esc or Ctrl-G back",
+            Focus::Confirm => "Enter send  Esc or Ctrl-G back to the form",
         }
     }
 }
@@ -858,6 +1046,7 @@ fn row_of(param: &str, fields: &[Field], row: usize) -> Vec<FormField> {
         row: Some((row, field.name.clone())),
         optional: field.optional,
         text: String::new(),
+        checkbox: false,
     };
     fields.iter().map(field).collect()
 }
@@ -947,6 +1136,12 @@ fn cut(text: &str, width: usize) -> String {
     text.chars().take(width).collect()
 }
 
+/// Whether `screen` is the wallet's Dapps screen, which lists the connections.
+fn is_dapps(screen: &Screen) -> bool {
+    let view = screen.view.as_ref().map(|view| view.name.as_str());
+    screen.dapp.is_none() && view == Some("defi_connections")
+}
+
 /// Draw `app` on `frame`.
 pub fn draw(app: &App, frame: &mut Frame) {
     let layout = Layout::of(frame.area());
@@ -956,8 +1151,16 @@ pub fn draw(app: &App, frame: &mut Frame) {
     frame.render_widget(Paragraph::new(app.title.as_str()).style(bold), layout.title);
 
     let mut menu: Vec<Line> = vec![];
-    let names = app.screens.iter().map(|screen| plain(&screen.name));
-    for (index, name) in names.chain(["Quit".to_owned()]).enumerate() {
+    for index in app.menu_items() {
+        let name = match app.screens.get(index) {
+            Some(Screen {
+                dapp: Some(_),
+                name,
+                ..
+            }) => format!("  {}", plain(name)),
+            Some(screen) => plain(&screen.name),
+            None => "Quit".to_owned(),
+        };
         let marker = if index == app.menu { ">" } else { " " };
         let style = match (index == app.menu, app.focus == Focus::Menu) {
             (true, true) => reversed,
@@ -981,6 +1184,7 @@ pub fn draw(app: &App, frame: &mut Frame) {
     for line in lines.iter().skip(offset) {
         shown.push(match line {
             BodyLine::Text(text) => Line::raw(cut(text, width)),
+            BodyLine::Heading(heading) => Line::styled(cut(&format!("## {heading}"), width), bold),
             BodyLine::Entry(index) => {
                 let entry = entries[*index];
                 let label = entry.label();
@@ -993,13 +1197,21 @@ pub fn draw(app: &App, frame: &mut Frame) {
                 Line::from(vec![Span::raw(label), Span::styled(value, style)])
             }
             BodyLine::Action(index) => {
+                // An action is drawn as a button, its name in brackets on a
+                // background, so that it stands apart from the values.
                 let action = &actions[*index];
-                let text = cut(&format!("{}  {}", action.name, action.help), width);
+                // Each action is an item of a list, as in Markdown.
+                let button = cut(&format!("[ {} ]", action.name), width.saturating_sub(2));
+                let room = width.saturating_sub(button.chars().count() + 4);
                 let style = match (app.focus == Focus::Actions, *index == app.action) {
-                    (true, true) => reversed,
-                    _ => Style::new(),
+                    (true, true) => Style::new().fg(Color::Black).bg(Color::Yellow).bold(),
+                    _ => Style::new().fg(Color::Black).bg(Color::Gray),
                 };
-                Line::styled(text, style)
+                Line::from(vec![
+                    Span::raw("- "),
+                    Span::styled(button, style),
+                    Span::raw(format!("  {}", cut(&action.help, room))),
+                ])
             }
             BodyLine::Field(index) => {
                 let Some(form) = &app.form else {
@@ -1012,14 +1224,24 @@ pub fn draw(app: &App, frame: &mut Frame) {
                     true => reversed,
                     false => Style::new(),
                 };
-                let text = format!("[{}]", fit(&field.text, room));
+                let text = match (field.checkbox, field.text.as_str()) {
+                    (true, "true") => "[x]".to_owned(),
+                    (true, _) => "[ ]".to_owned(),
+                    (false, text) => format!("[{}]", fit(text, room)),
+                };
                 Line::from(vec![Span::raw(label), Span::styled(text, style)])
             }
         });
     }
-    let title = app
-        .screen()
-        .map_or("Quit".to_owned(), |screen| plain(&screen.name));
+    let title = app.screen().map_or("Quit".to_owned(), |screen| {
+        // A screen about one account names it.
+        let methods = screen.view.iter().chain(&screen.actions);
+        let mut params = methods.flat_map(|method| &method.params);
+        match screen.dapp.is_some() || params.any(|param| param.name == "account") {
+            true => format!("{} - account {}", plain(&screen.name), app.account),
+            false => plain(&screen.name),
+        }
+    });
     let body_block = Block::bordered().border_set(ASCII).title(title);
     frame.render_widget(Paragraph::new(shown).block(body_block), layout.body_box);
 
@@ -1057,14 +1279,32 @@ pub fn others(coins: &[api::OtherCoins]) -> String {
 /// shown without control and reordering characters, even if
 /// `neptune-defi-wallet` left some in.
 pub fn pending_lines(pending: &api::Pending) -> Vec<String> {
-    let summary = &pending.summary;
     let mut lines = vec![
         pending.id.to_hex(),
         format!("  by:       {}", pending.dapp),
         format!("  account:  {}", pending.account),
         format!("  expires:  {}", date(Some(pending.expires))),
+    ];
+    lines.extend(summary_lines(&pending.summary));
+    if let Some(note) = &pending.note {
+        lines.push(format!("  the dapp says: {}", plain(note)));
+    }
+    lines
+}
+
+/// The lines that say what a transaction does, as `summary` gives it.
+pub fn summary_lines(summary: &api::Summary) -> Vec<String> {
+    let lustrates = match &summary.lustrated[..] {
+        [] => "none".to_owned(),
+        amounts => {
+            let amounts: Vec<_> = amounts.iter().map(|amount| npt(*amount)).collect();
+            format!("{}, which become public", amounts.join(", "))
+        }
+    };
+    let mut lines = vec![
         format!("  costs:    {}", npt(summary.net_npt)),
         format!("  fee:      {}", npt(summary.fee)),
+        format!("  lustrates: {lustrates}"),
     ];
     if !summary.spent.is_empty() {
         let spent = others(&summary.spent);
@@ -1097,9 +1337,6 @@ pub fn pending_lines(pending: &api::Pending) -> Vec<String> {
             npt(output.amount),
             others(&output.other_coins)
         ));
-    }
-    if let Some(note) = &pending.note {
-        lines.push(format!("  the dapp says: {}", plain(note)));
     }
     lines
 }
@@ -1145,6 +1382,14 @@ mod tests {
         let screens = [wallet_screens(), vec![dapp_screen(&sofun)]].concat();
         let title = " neptune-defi-wallet - RegTest - account 0".to_owned();
         App::new(title, NETWORK, 0, screens, Rect::new(0, 0, 80, 24))
+    }
+
+    /// The index of the screen named `name`.
+    fn screen(app: &App, name: &str) -> usize {
+        app.screens
+            .iter()
+            .position(|screen| screen.name == name)
+            .unwrap()
     }
 
     /// The call among `effects`, which must be the only effect.
@@ -1248,23 +1493,24 @@ mod tests {
     #[test]
     fn the_balance_draws_a_fixed_screen() {
         let mut app = app();
-        open(&mut app, 1, balance());
+        let index = screen(&app, "Balance");
+        open(&mut app, index, balance());
         let expected = [
             " neptune-defi-wallet - RegTest - account 0                                      ",
-            "+Menu--------------++Balance---------------------------------------------------+",
-            "| Accounts         ||What the account holds                                    |",
-            "|>Balance          ||                                                          |",
-            "| Send             ||available:      12                                        |",
-            "| History          ||timeLocked:     0                                         |",
-            "| Approvals        ||unconfirmed:    1                                         |",
-            "| Dapps            ||withOtherCoins: 0                                         |",
-            "| Status           ||otherCoins:                                               |",
-            "| sofun            ||  description:    12.5 vNPT                               |",
-            "| Quit             ||  typeScriptHash: 0000000000000000000...000000000000000000|",
+            "+Menu--------------++Balance - account 0---------------------------------------+",
+            "| Overview         ||What the account holds                                    |",
+            "| Accounts         ||                                                          |",
+            "|>Balance          ||available:      12                                        |",
+            "| Send             ||timeLocked:     0                                         |",
+            "| History          ||unconfirmed:    1                                         |",
+            "| Approvals        ||withOtherCoins: 0                                         |",
+            "| Dapps            ||otherCoins:                                               |",
+            "|   sofun          ||  description  typeScriptHash                             |",
+            "| Quit             ||  12.5 vNPT    00000000000000000000...00000000000000000000|",
             "|                  ||                                                          |",
-            "|                  ||Actions:                                                  |",
-            "|                  ||defi_receivingAddress  Show an address to receive a paymen|",
-            "|                  ||defi_consolidate  Join the account's UTXOs into one       |",
+            "|                  ||## Actions                                                |",
+            "|                  ||- [ defi_receivingAddress ]  Show an address to receive a |",
+            "|                  ||- [ defi_consolidate ]  Join the account's UTXOs into one |",
         ];
         let blank =
             "|                  ||                                                          |";
@@ -1312,6 +1558,7 @@ mod tests {
             summary: api::Summary {
                 net_npt: NativeCurrencyAmount::coins(1).into(),
                 fee: NativeCurrencyAmount::coins(1).into(),
+                lustrated: vec![],
                 spent: vec![coins],
                 returned: vec![],
                 outputs: vec![],
@@ -1330,7 +1577,8 @@ mod tests {
     #[test]
     fn a_double_click_and_ctrl_c_copy_a_whole_value() {
         let mut app = app();
-        open(&mut app, 1, balance());
+        let index = screen(&app, "Balance");
+        open(&mut app, index, balance());
         let address = address();
         receive(&mut app, &address);
         let at_address = app.view.len();
@@ -1365,7 +1613,8 @@ mod tests {
     #[test]
     fn the_arrow_keys_and_ctrl_c_copy_a_value() {
         let mut app = app();
-        open(&mut app, 1, balance());
+        let index = screen(&app, "Balance");
+        open(&mut app, index, balance());
         assert!(app.handle(control('c'), Instant::now()).is_empty());
         assert!(app.status().starts_with("Nothing is highlighted"));
 
@@ -1392,7 +1641,8 @@ mod tests {
     fn a_form_reads_what_was_typed_and_pasted() {
         let mut app = app();
         let now = Instant::now();
-        assert!(app.open(2).is_empty());
+        let index = screen(&app, "Send");
+        assert!(app.open(index).is_empty());
         assert_eq!(Focus::Actions, app.focus);
         assert!(app.handle(key(KeyCode::Enter), now).is_empty());
         assert_eq!(Focus::Form, app.focus);
@@ -1421,6 +1671,7 @@ mod tests {
             "payments #2 amount",
             "fee (optional)",
             "account",
+            "allowLustration (optional)",
         ];
         assert_eq!(expected.to_vec(), labels);
         assert_eq!(2, form.cursor);
@@ -1433,6 +1684,8 @@ mod tests {
         let expected = json!({
             "payments": [{ "address": address, "amount": amount }],
             "account": 0,
+            "allowLustration": true,
+            "preview": true,
         });
         assert_eq!(expected, request.params);
     }
@@ -1443,7 +1696,8 @@ mod tests {
     fn a_call_that_takes_the_password_is_made_again_with_it() {
         let mut app = app();
         let now = Instant::now();
-        app.open(2);
+        let index = screen(&app, "Send");
+        app.open(index);
         app.handle(key(KeyCode::Enter), now);
         app.handle(Event::Paste(address()), now);
         app.handle(key(KeyCode::Tab), now);
@@ -1500,6 +1754,7 @@ mod tests {
             summary: api::Summary {
                 net_npt: NativeCurrencyAmount::coins(1).into(),
                 fee: NativeCurrencyAmount::coins(1).into(),
+                lustrated: vec![],
                 spent: vec![],
                 returned: vec![],
                 outputs: vec![],
@@ -1526,7 +1781,8 @@ mod tests {
     #[test]
     fn keys_that_screen_and_tmux_take_do_nothing() {
         let mut app = app();
-        open(&mut app, 1, balance());
+        let index = screen(&app, "Balance");
+        open(&mut app, index, balance());
         let now = Instant::now();
         app.handle(key(KeyCode::Down), now);
         for focus in [Focus::Menu, Focus::Values, Focus::Actions] {
@@ -1543,5 +1799,223 @@ mod tests {
                 assert_eq!(before, (app.menu, app.highlighted, app.action, app.focus));
             }
         }
+    }
+
+    /// The app with the wallet's screens and those of `count` dapps, named
+    /// dapp-0 and on.
+    fn app_with_dapps(count: usize) -> App {
+        let dapps = (0..count).map(|number| {
+            dapp_screen(&api::ConnectedDapp {
+                dapp: format!("dapp-{number}"),
+                account: 0,
+                type_scripts: vec![],
+                methods: sofun::service::methods(),
+                always_allowed: false,
+            })
+        });
+        let screens = [wallet_screens(), dapps.collect()].concat();
+        let title = " neptune-defi-wallet - RegTest - account 0".to_owned();
+        App::new(title, NETWORK, 0, screens, Rect::new(0, 0, 80, 24))
+    }
+
+    /// The names that the menu lists, in its order.
+    fn menu_names(app: &App) -> Vec<String> {
+        let names = app.menu_items().into_iter();
+        let names = names.map(|index| app.screens.get(index).map_or("Quit", |s| &s.name));
+        names.map(str::to_owned).collect()
+    }
+
+    /// `defi_send` first asks what the transaction would do, shows it, and
+    /// sends it, with the same parameters, only on Enter. Esc goes back to the
+    /// form.
+    #[test]
+    fn a_send_is_shown_before_it_is_sent() {
+        let mut app = app();
+        let index = screen(&app, "Send");
+        app.open(index);
+        let mut form = app.form.clone().unwrap_or_else(|| {
+            assert!(app.start_action(0).is_empty());
+            app.form.clone().unwrap()
+        });
+        let address = GenerationSpendingKey::derive_from_seed(Digest::default())
+            .to_address()
+            .to_bech32m(NETWORK)
+            .unwrap();
+        form.fields[0].text = address;
+        form.fields[1].text = "12".to_owned();
+        let preview = the_call(app.submit(form));
+        assert_eq!(json!(true), preview.params["preview"]);
+        let summary = api::Summary {
+            net_npt: NativeCurrencyAmount::coins(12).into(),
+            fee: NativeCurrencyAmount::coins(0).into(),
+            lustrated: vec![],
+            spent: vec![],
+            returned: vec![],
+            outputs: vec![],
+            foreign_inputs: vec![],
+        };
+        assert!(app.answered(preview.clone(), Ok(json!(summary))).is_empty());
+        assert_eq!(Focus::Confirm, app.focus);
+        assert!(drawn(&app)
+            .iter()
+            .any(|line| line.contains("costs:    12 NPT")));
+
+        app.handle(key(KeyCode::Esc), Instant::now());
+        assert_eq!(Focus::Form, app.focus);
+        assert!(app.answered(preview.clone(), Ok(json!(summary))).is_empty());
+        let sent = the_call(app.handle(key(KeyCode::Enter), Instant::now()));
+        assert_eq!("defi_send", sent.method);
+        assert_eq!(None, sent.params.get("preview"));
+        assert_eq!(
+            Purpose::Action(app.screens[index].actions[0].clone()),
+            sent.purpose
+        );
+    }
+
+    /// A boolean parameter is a box to tick, ticked at first; Space unticks
+    /// it, and typing does not change it.
+    #[test]
+    fn a_boolean_is_a_box_ticked_at_first() {
+        let mut app = app();
+        let index = screen(&app, "Send");
+        app.open(index);
+        assert!(app.start_action(0).is_empty());
+        let form = app.form.as_mut().unwrap();
+        let tick = form.fields.iter().position(|field| field.checkbox).unwrap();
+        assert_eq!("allowLustration", form.fields[tick].param);
+        form.cursor = tick;
+        assert!(drawn(&app)
+            .iter()
+            .any(|line| line.contains("allowLustration (optional): [x]")));
+        for typed in [key(KeyCode::Char('a')), key(KeyCode::Char(' '))] {
+            app.handle(typed, Instant::now());
+        }
+        assert!(drawn(&app)
+            .iter()
+            .any(|line| line.contains("allowLustration (optional): [ ]")));
+    }
+
+    /// The overview says whether the transaction lustrates inputs.
+    #[test]
+    fn the_overview_says_what_is_lustrated() {
+        let summary = |lustrated| api::Summary {
+            net_npt: NativeCurrencyAmount::coins(1).into(),
+            fee: NativeCurrencyAmount::coins(0).into(),
+            lustrated,
+            spent: vec![],
+            returned: vec![],
+            outputs: vec![],
+            foreign_inputs: vec![],
+        };
+        let none = summary_lines(&summary(vec![]));
+        assert!(none.contains(&"  lustrates: none".to_owned()), "{none:?}");
+        let some = summary_lines(&summary(vec![NativeCurrencyAmount::coins(3).into()]));
+        assert!(
+            some.contains(&"  lustrates: 3 NPT, which become public".to_owned()),
+            "{some:?}"
+        );
+    }
+
+    /// The arrows go from the last value on to the first action, and back.
+    #[test]
+    fn the_arrows_go_from_the_values_to_the_actions_and_back() {
+        let mut app = app();
+        let index = screen(&app, "Balance");
+        open(&mut app, index, balance());
+        let last = *app.value_indices().last().unwrap();
+        app.highlighted = Some(last);
+        app.handle(key(KeyCode::Down), Instant::now());
+        assert_eq!((Focus::Actions, 0), (app.focus, app.action));
+        app.handle(key(KeyCode::Up), Instant::now());
+        assert_eq!((Focus::Values, Some(last)), (app.focus, app.highlighted));
+    }
+
+    /// Moving in the menu shows the screen moved to, and keeps the focus in
+    /// the menu.
+    #[test]
+    fn moving_in_the_menu_shows_the_screen() {
+        let mut app = app();
+        let index = screen(&app, "Overview");
+        open(&mut app, index, json!({}));
+        app.focus = Focus::Menu;
+        let request = the_call(app.handle(key(KeyCode::Down), Instant::now()));
+        assert_eq!("defi_accounts", request.method);
+        assert_eq!("Accounts", app.screens[app.menu].name);
+        assert_eq!(Focus::Menu, app.focus);
+    }
+
+    /// Esc, and Ctrl-G beside it, quit when Quit is selected, and only then.
+    #[test]
+    fn esc_on_quit_quits() {
+        for escape in [key(KeyCode::Esc), control('g')] {
+            let mut app = app();
+            app.focus = Focus::Menu;
+            assert!(app.handle(escape.clone(), Instant::now()).is_empty());
+            app.menu = app.screens.len();
+            assert_eq!(vec![Effect::Quit], app.handle(escape, Instant::now()));
+        }
+    }
+
+    /// The `ui` opens on the Overview, which calls `defi_status`.
+    #[test]
+    fn the_ui_opens_on_the_overview() {
+        let mut app = app();
+        let request = the_call(app.start());
+        assert_eq!("defi_status", request.method);
+        assert_eq!("Overview", app.screens[app.menu].name);
+    }
+
+    /// The menu lists the dapps under Dapps: at most ten, the ones opened most
+    /// recently, in the order of the screens, so that opening one moves none.
+    #[test]
+    fn the_menu_lists_the_ten_dapps_opened_last_under_dapps() {
+        let mut app = app_with_dapps(12);
+        let names = menu_names(&app);
+        let dapps = names.iter().position(|name| name == "Dapps").unwrap();
+        let listed: Vec<String> = (0..10).map(|number| format!("dapp-{number}")).collect();
+        assert_eq!(listed[..], names[dapps + 1..dapps + 11]);
+        assert_eq!("Quit", names[dapps + 11]);
+
+        // Opening dapp-11 lists it, in its place, and drops dapp-9, which was
+        // opened longest ago.
+        let index = screen(&app, "dapp-11");
+        app.open(index);
+        let names = menu_names(&app);
+        assert!(names.contains(&"dapp-11".to_owned()));
+        assert!(!names.contains(&"dapp-9".to_owned()));
+        assert_eq!("dapp-11", names[dapps + 10]);
+
+        // Down from the last dapp listed goes to Quit, past none unlisted.
+        app.menu = screen(&app, "dapp-11");
+        app.focus = Focus::Menu;
+        app.handle(key(KeyCode::Down), Instant::now());
+        assert_eq!(app.screens.len(), app.menu);
+    }
+
+    /// Enter on a connection on the Dapps screen opens the dapp's screen, also
+    /// one that the menu does not list.
+    #[test]
+    fn enter_on_a_connection_opens_its_dapp() {
+        let mut app = app_with_dapps(12);
+        let connections: Vec<Value> = (0..12)
+            .map(|number| {
+                json!({"dapp": format!("dapp-{number}"), "account": 0, "typeScripts": [],
+                       "methods": [], "alwaysAllowed": false})
+            })
+            .collect();
+        let index = screen(&app, "Dapps");
+        open(&mut app, index, json!(connections));
+        let dapp_11 = app
+            .entries()
+            .iter()
+            .position(|entry| entry.row.get("dapp") == Some(&json!("dapp-11")))
+            .unwrap();
+        app.highlighted = Some(dapp_11);
+        app.focus = Focus::Values;
+        let request = the_call(app.handle(key(KeyCode::Enter), Instant::now()));
+        assert_eq!("defi_askDapp", request.method);
+        assert_eq!(json!("dapp-11"), request.params["dapp"]);
+        assert_eq!(json!("bid_list"), request.params["method"]);
+        assert_eq!("dapp-11", app.screens[app.menu].name);
     }
 }

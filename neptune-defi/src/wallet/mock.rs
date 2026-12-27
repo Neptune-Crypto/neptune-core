@@ -15,6 +15,8 @@ use neptune_primitives::network::Network;
 use neptune_primitives::timestamp::Timestamp;
 use neptune_rpc_api::model::common::RpcNativeCurrencyAmount;
 use neptune_wallet::address::generation_address::GenerationSpendingKey;
+use num_traits::CheckedSub;
+use num_traits::Zero;
 use serde::Deserialize;
 use serde_json::json;
 use serde_json::Value;
@@ -38,6 +40,7 @@ use crate::chain::BlockId;
 use crate::cookie::Cookie;
 use crate::plugin::read_line;
 use crate::plugin::send;
+use crate::wallet::methods::to_the_minute;
 
 /// The height of the made-up tip.
 const HEIGHT: u64 = 31_337;
@@ -89,6 +92,7 @@ struct State {
     transactions: Vec<(u32, api::Transaction)>,
     pending: Vec<api::Pending>,
     connections: Vec<api::ConnectedDapp>,
+    peers: Vec<api::Peer>,
 
     /// The number from which the next id is made.
     next: u64,
@@ -148,6 +152,11 @@ impl Mock {
             ],
             pending: vec![],
             connections: vec![sofun(0)],
+            peers: vec![
+                peer("/ip4/51.15.139.238/tcp/9798", HEIGHT, false),
+                peer("/ip4/139.162.193.206/tcp/9798", HEIGHT, false),
+                peer("/ip4/203.0.113.7/tcp/53412", HEIGHT - 2, true),
+            ],
             next: 100,
         };
         let id = state.new_id();
@@ -212,13 +221,27 @@ impl Mock {
         let result = match method {
             "defi_status" => {
                 let NoParams {} = parse(params)?;
+                let tip_time = now - Timestamp::minutes(4);
                 json!(api::Status {
+                    ready: api::is_ready(true, Some(&state.peers), Some(tip_time), now),
                     network,
                     block: Some(block(HEIGHT)),
                     node_height: Some(HEIGHT),
+                    tip_time: Some(tip_time),
+                    peers: Some(state.peers.clone()),
                     is_synced: true,
                     needs_password: self.approver.is_some(),
                 })
+            }
+            "defi_dial" => {
+                let api::DialRequest { address } = parse(params)?;
+                if !address.starts_with('/') {
+                    return Err(refused(format!(
+                        "the node cannot dial: {address} is no multiaddress"
+                    )));
+                }
+                state.peers.push(peer(&address, HEIGHT, false));
+                json!({})
             }
             "defi_accounts" => {
                 let NoParams {} = parse(params)?;
@@ -254,9 +277,15 @@ impl Mock {
                     other_coins: vec![
                         vnpt(3, Some("3 vNPT in a vault")),
                         vnpt(1, None),
+                        // A dapp's text with an escape sequence, a reordering
+                        // character and a bell, of which the client shows only
+                        // the harmless rest.
                         vnpt(
                             2,
-                            Some("\u{1b}[31mred, \u{202e}reversed\u{202c}, and a bell\u{7}"),
+                            Some(
+                                "a dapp's text, not \u{1b}[31mred\u{1b}[0m, \
+                                 not \u{202e}reversed\u{202c}, and silent\u{7}",
+                            ),
                         ),
                     ],
                 })
@@ -270,10 +299,18 @@ impl Mock {
             }
             "defi_send" => {
                 let request: api::SendRequest = parse(params)?;
-                check_password()?;
+                if !request.preview {
+                    check_password()?;
+                }
                 state.label(request.account)?;
                 if request.payments.is_empty() {
                     return Err(refused("there is nothing to send"));
+                }
+                if request.preview {
+                    let paid = request.payments.iter();
+                    let paid = paid.map(|payment| (Some(payment.address.clone()), payment.amount));
+                    let preview = preview(paid.collect(), request.fee, request.allow_lustration);
+                    return Ok(json!(preview));
                 }
                 let payments = request.payments.into_iter().map(|payment| api::Paid {
                     address: payment.address,
@@ -284,8 +321,14 @@ impl Mock {
             }
             "defi_consolidate" => {
                 let request: api::ConsolidateRequest = parse(params)?;
-                check_password()?;
+                if !request.preview {
+                    check_password()?;
+                }
                 state.label(request.account)?;
+                if request.preview {
+                    let paid = vec![(None, npt(256))];
+                    return Ok(json!(preview(paid, request.fee, request.allow_lustration)));
+                }
                 json!(state.queue(request.account, vec![], request.fee, None))
             }
             "defi_cancel" => {
@@ -540,15 +583,14 @@ fn sofun(account: u32) -> api::ConnectedDapp {
 
 /// The result of a dapp's method that only reads, `method`.
 fn dapp_reads(method: &str, now: Timestamp) -> Value {
-    let date = |timestamp: Timestamp| timestamp.standard_format();
     match method {
         "bid_list" => json!([
             {"bid": 0, "offersVnpt": npt(3), "demandsNpt": npt(2), "status": "open",
-             "fillableUntil": date(now + Timestamp::days(3)), "releaseDate": ""},
+             "fillableUntil": to_the_minute(now + Timestamp::days(3)), "releaseDate": ""},
             {"bid": 1, "offersVnpt": npt(10), "demandsNpt": npt(7), "status": "filled",
-             "fillableUntil": "", "releaseDate": date(now + Timestamp::years(3))},
+             "fillableUntil": "", "releaseDate": to_the_minute(now + Timestamp::years(3))},
             {"bid": 2, "offersVnpt": npt(1), "demandsNpt": cents(50), "status": "claimed",
-             "fillableUntil": "", "releaseDate": date(now - Timestamp::days(1))},
+             "fillableUntil": "", "releaseDate": to_the_minute(now - Timestamp::days(1))},
         ]),
         "vault_balance" => json!([{"availableVnpt": npt(4), "largestWithdrawalNpt": npt(3)}]),
         _ => json!([]),
@@ -587,6 +629,7 @@ fn pending(
         summary: api::Summary {
             net_npt: amount,
             fee: cents(2),
+            lustrated: vec![],
             spent: vec![vnpt(1, Some("1 vNPT in a vault"))],
             returned: vec![],
             outputs: vec![
@@ -600,6 +643,16 @@ fn pending(
             foreign_inputs: vec![],
         },
         note: Some(format!("{method} with {params}")),
+    }
+}
+
+/// A peer at `address` that claims a tip at `height`.
+fn peer(address: &str, height: u64, inbound: bool) -> api::Peer {
+    api::Peer {
+        address: address.to_owned(),
+        height,
+        inbound,
+        version: "0.21.0".to_owned(),
     }
 }
 
@@ -620,6 +673,58 @@ fn block(height: u64) -> BlockId {
 
 fn npt(coins: u32) -> RpcNativeCurrencyAmount {
     NativeCurrencyAmount::coins(coins).into()
+}
+
+/// What a transaction would do that pays `paid`, an address or else the account
+/// itself for each amount, and `fee`, from a UTXO of 256 NPT, the change
+/// returning. The UTXO is so old that it is lustrated, if `allow_lustration`;
+/// otherwise the mock pretends to have a newer one.
+fn preview(
+    paid: Vec<(Option<String>, RpcNativeCurrencyAmount)>,
+    fee: Option<RpcNativeCurrencyAmount>,
+    allow_lustration: bool,
+) -> api::Summary {
+    let fee = NativeCurrencyAmount::from(fee.unwrap_or(cents(1)));
+    let spent = NativeCurrencyAmount::coins(256);
+    let mut outputs = vec![];
+    let mut rest = spent.checked_sub(&fee).unwrap_or_default();
+    let mut net = fee;
+    for (address, amount) in paid {
+        let amount = NativeCurrencyAmount::from(amount);
+        rest = rest.checked_sub(&amount).unwrap_or_default();
+        let returns = address.is_none();
+        if !returns {
+            net += amount;
+        }
+        outputs.push(api::SummaryOutput {
+            amount: amount.into(),
+            other_coins: vec![],
+            address,
+            release_date: None,
+            returns,
+        });
+    }
+    if rest > NativeCurrencyAmount::zero() {
+        outputs.push(api::SummaryOutput {
+            amount: rest.into(),
+            other_coins: vec![],
+            address: None,
+            release_date: None,
+            returns: true,
+        });
+    }
+    api::Summary {
+        net_npt: net.into(),
+        fee: fee.into(),
+        lustrated: match allow_lustration {
+            true => vec![spent.into()],
+            false => vec![],
+        },
+        spent: vec![],
+        returned: vec![],
+        outputs,
+        foreign_inputs: vec![],
+    }
 }
 
 /// `hundredths` hundredths of an NPT.

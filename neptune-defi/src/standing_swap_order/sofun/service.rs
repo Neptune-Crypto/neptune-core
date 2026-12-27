@@ -44,6 +44,7 @@ use crate::wallet::daemon;
 use crate::wallet::daemon::parse;
 use crate::wallet::daemon::NoParams;
 use crate::wallet::keys::LockHash;
+use crate::wallet::methods::to_the_minute;
 use crate::wallet::methods::Field;
 use crate::wallet::methods::FieldType;
 use crate::wallet::methods::Method;
@@ -230,14 +231,14 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
             let fillable_until = last_release_date
                 .ok()
                 .filter(|_| bid.closed.is_none())
-                .map(|last| (last - MINING_REWARD_TIME_LOCK_PERIOD).standard_format());
+                .map(|last| to_the_minute(last - MINING_REWARD_TIME_LOCK_PERIOD));
             rows.push(BidRow {
                 bid: bid.id.0,
                 offers_vnpt: bid.order.offered_amount().into(),
                 demands_npt: bid.order.demanded_amount().into(),
                 status: status.to_owned(),
                 fillable_until,
-                release_date: bid.release_date().map(|date| date.standard_format()),
+                release_date: bid.release_date().map(to_the_minute),
             });
         }
         Ok(rows)
@@ -400,7 +401,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
         if !paid.utxo.can_spend_at(Timestamp::now()) {
             return Err(format!(
                 "the reward is time-locked until {}",
-                release_date.standard_format()
+                to_the_minute(release_date)
             ));
         }
         if self.is_claimed(&bid, &keys).await? {

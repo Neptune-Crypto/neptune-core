@@ -332,6 +332,7 @@ async fn an_18_word_wallet_builds_valid_sends_and_consolidations() {
         &client,
         vec![payment],
         None,
+        true,
         NETWORK,
     )
     .await
@@ -342,9 +343,16 @@ async fn an_18_word_wallet_builds_valid_sends_and_consolidations() {
     assert!(locks.contains(&change_lock));
     assert_eq!(default_fee(sent.input_utxos.utxos.len()), sent.kernel.fee);
 
-    let consolidated = consolidate(driver.state_mut().first_mut(), None, &client, None, NETWORK)
-        .await
-        .unwrap();
+    let consolidated = consolidate(
+        driver.state_mut().first_mut(),
+        None,
+        &client,
+        None,
+        true,
+        NETWORK,
+    )
+    .await
+    .unwrap();
     assert!(consolidated.input_utxos.utxos.len() >= 2);
     assert_eq!(vec![change_lock], output_locks(&consolidated));
     assert_eq!(
@@ -431,6 +439,7 @@ async fn sends_are_proven_submitted_and_confirmed() {
             &client,
             payment(),
             None,
+            true,
             NETWORK,
         )
         .await
@@ -483,6 +492,7 @@ async fn sends_are_proven_submitted_and_confirmed() {
         &client,
         payment(),
         None,
+        true,
         NETWORK,
     )
     .await
@@ -528,6 +538,7 @@ async fn proven_send(
         client,
         vec![payment],
         None,
+        true,
         NETWORK,
     )
     .await
@@ -860,6 +871,7 @@ async fn a_24_word_account_builds_valid_sends_and_consolidations() {
             &client,
             vec![payment()],
             None,
+            true,
             NETWORK
         )
         .await,
@@ -872,6 +884,7 @@ async fn a_24_word_account_builds_valid_sends_and_consolidations() {
         &client,
         vec![payment()],
         None,
+        true,
         NETWORK,
     )
     .await
@@ -889,6 +902,7 @@ async fn a_24_word_account_builds_valid_sends_and_consolidations() {
             Some(signer),
             &client,
             None,
+            true,
             NETWORK
         )
         .await,
@@ -903,6 +917,7 @@ async fn a_24_word_account_builds_valid_sends_and_consolidations() {
         Some(signer),
         &client,
         None,
+        true,
         NETWORK,
     )
     .await

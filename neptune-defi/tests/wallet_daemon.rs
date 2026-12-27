@@ -70,6 +70,7 @@ use neptune_defi::wallet::keys::LockHash;
 use neptune_defi::wallet::keys::Phrase;
 use neptune_defi::wallet::keys::SeedManager;
 use neptune_defi::wallet::keys::StoredNode;
+use neptune_defi::wallet::methods::to_the_minute;
 use neptune_defi::wallet::methods::Method;
 use neptune_defi::wallet::methods::MethodResult;
 use neptune_defi::wallet::scan::Scanner;
@@ -393,6 +394,20 @@ fn start_sofun(setup: &Setup) -> Child {
         .unwrap()
 }
 
+/// The value in the column `name` of the first row of the table in `output`,
+/// whose values have no spaces.
+fn cell(output: &str, name: &str) -> String {
+    let mut lines = output.lines();
+    let header = lines.find(|line| line.split_whitespace().any(|column| column == name));
+    let header = header.unwrap_or_else(|| panic!("no {name} in {output}"));
+    let column = header.split_whitespace().position(|column| column == name);
+    let row = lines.next().unwrap_or_else(|| panic!("no row in {output}"));
+    row.split_whitespace()
+        .nth(column.unwrap())
+        .unwrap()
+        .to_owned()
+}
+
 fn field(output: &str, name: &str) -> String {
     output
         .lines()
@@ -435,7 +450,16 @@ async fn every_method_works_through_the_command_line() {
     }
     assert_eq!(balance, user.ok(&["balance"]).await);
 
-    let sent = user.ok(&["send", &address, "1.5", "--fee", "0.25"]).await;
+    // The client shows what the transaction does, and sends it only on "y".
+    let send = ["send", &address, "1.5", "--fee", "0.25"];
+    let (success, output) = user.cli_typing(&send, "n\n").await;
+    assert!(!success && output.contains("not sent"), "{output}");
+    // The address is the account's own, so only the fee is a cost.
+    assert!(output.contains("costs:    0.25 NPT"), "{output}");
+    assert!(output.contains("1.5 NPT, to this account"), "{output}");
+    assert_eq!(balance, user.ok(&["balance"]).await);
+    let (success, sent) = user.cli_typing(&send, "y\n").await;
+    assert!(success, "{sent}");
     let sent_id = field(&sent, "id");
     assert_eq!("0.25 NPT", field(&sent, "fee"));
     user.wait_for_history("status: submitted").await;
@@ -460,7 +484,7 @@ async fn every_method_works_through_the_command_line() {
     assert_eq!("Received:\nTransactions:\n", beyond);
     assert_ne!(address, user.ok(&["receive"]).await.trim());
 
-    let consolidated = user.ok(&["consolidate"]).await;
+    let consolidated = user.ok(&["consolidate", "--yes"]).await;
     assert_ne!(sent_id, field(&consolidated, "id"));
     user.wait_for_history("status: submitted").await;
     setup.wait_for_mempool(1).await;
@@ -554,7 +578,7 @@ async fn an_imported_phrase_is_opened_by_its_password() {
         ("guess\n", "password"),
         ("secret\n", "at most 0"),
     ] {
-        let send = ["send", address.trim(), "1"];
+        let send = ["send", address.trim(), "1", "--yes"];
         let (success, error) = user.cli_typing(&send, typed).await;
         assert!(!success && error.contains(reason), "{error}");
     }
@@ -914,6 +938,18 @@ async fn requests_without_the_cookie_and_malformed_ones_are_refused() {
     // Parameters may be left out, or given by name.
     let status: api::Status = wallet.ok("defi_status", Value::Null).await;
     assert_eq!(Some(4), status.node_height);
+    assert!(status.tip_time.is_some());
+
+    // This node does not list its peers, so the wallet is not ready.
+    assert_eq!(None, status.peers);
+    assert!(!status.ready);
+
+    // The node dials what is a multiaddress, and refuses what is not.
+    let _: Value = wallet
+        .ok("defi_dial", json!({ "address": "/ip4/127.0.0.1/tcp/1" }))
+        .await;
+    let error = wallet.refused("defi_dial", json!(["no address"])).await;
+    assert_eq!(-32000, error.code(), "{error:?}");
     let _: api::History = wallet.ok("defi_history", json!({ "page": 0 })).await;
     let amount = "1000";
     let named = json!({ "payments": [{ "address": elsewhere(), "amount": amount }] });
@@ -955,13 +991,13 @@ async fn the_screens_are_the_wallets_and_those_of_the_dapps_connected() {
     let screens: Vec<Screen> = wallet.ok("defi_screens", json!({ "account": 0 })).await;
     let names: Vec<_> = screens.iter().map(|screen| screen.name.as_str()).collect();
     let expected = [
+        "Overview",
         "Accounts",
         "Balance",
         "Send",
         "History",
         "Approvals",
         "Dapps",
-        "Status",
         DAPP,
         "idle",
     ];
@@ -2424,7 +2460,7 @@ async fn bids_are_placed_cancelled_filled_and_found_again() {
     let release_date = bids[0].release_date.clone().unwrap();
     let order = composer.book().get(id).unwrap().order;
     let mut grid = (0..NUM_GRID_POINTS).map(|k| order.release_date(k).unwrap());
-    let released = grid.find(|date| date.standard_format() == release_date);
+    let released = grid.find(|date| to_the_minute(*date) == release_date);
     assert!(released.unwrap() >= earliest);
     let error = bidder.ask("bid_claim", json!([bid.bid])).await.unwrap_err();
     assert!(error.contains(&release_date), "{error}");
@@ -2589,8 +2625,8 @@ async fn neptune_sofun_works_through_the_command_line() {
         eventually("the balance changes", || async {
             let (success, balance) = sofun(&["vault_balance"], "").await;
             assert!(success, "{balance}");
-            (field(&balance, "availableVnpt") == available
-                && field(&balance, "largestWithdrawalNpt") == largest)
+            (cell(&balance, "availableVnpt") == available
+                && cell(&balance, "largestWithdrawalNpt") == largest)
                 .then_some(())
         })
         .await;

@@ -52,6 +52,7 @@ pub async fn start_node_with_flags(flags: &[&str]) -> (HttpClient, GlobalStateLo
     args.listen_rpc = Some(rpc_address);
     args.rpc_modules = vec![
         Namespace::Node,
+        Namespace::Network,
         Namespace::Chain,
         Namespace::Archival,
         Namespace::Mempool,

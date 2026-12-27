@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
 
+use neptune_consensus::block::pow::LustrationStatus;
 use neptune_consensus::consensus_rule_set::ConsensusRuleSet;
 use neptune_consensus::transaction::announcement::Announcement;
 use neptune_consensus::transaction::lock_script::LockScriptAndWitness;
@@ -37,11 +38,13 @@ use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
 use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
 use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::block_selector::BlockSelector;
+use neptune_primitives::block_selector::BlockSelectorLiteral;
 use neptune_primitives::mast_hash::MastHash;
 use neptune_primitives::network::Network;
 use neptune_primitives::timestamp::Timestamp;
 use neptune_rpc_api::api::rpc::RpcApi;
 use neptune_rpc_api::api::rpc::RpcError;
+use neptune_rpc_api::model::common::RpcNativeCurrencyAmount;
 use neptune_wallet::address::ReceivingAddress;
 use neptune_wallet::transaction_details::TransactionDetails;
 use neptune_wallet::transaction_output::TxOutput;
@@ -410,13 +413,16 @@ pub async fn send(
     client: &impl RpcApi,
     payments: Vec<(Recipient, NativeCurrencyAmount)>,
     fee: Option<NativeCurrencyAmount>,
+    allow_lustration: bool,
     network: Network,
 ) -> Result<PrimitiveWitness, BuildError> {
     let timestamp = Timestamp::now();
     let total = total(&payments)?;
     check_fee(fee)?;
     let reserved = state.reserved();
-    let selected = select(spendable(state.utxos(), &reserved, timestamp), total, fee);
+    let utxos = spendable(state.utxos(), &reserved, timestamp);
+    let utxos = unlustrated(utxos, allow_lustration, client, network).await?;
+    let selected = select(utxos, total, fee);
     let (inputs, fee) = match selected {
         Err(BuildError::Insufficient { payable, .. }) => {
             return Err(BuildError::Insufficient {
@@ -464,12 +470,15 @@ pub async fn consolidate(
     signer: Option<Signer<'_>>,
     client: &impl RpcApi,
     fee: Option<NativeCurrencyAmount>,
+    allow_lustration: bool,
     network: Network,
 ) -> Result<PrimitiveWitness, BuildError> {
     let timestamp = Timestamp::now();
     check_fee(fee)?;
     let reserved = state.reserved();
-    let (inputs, fee) = select_consolidation(spendable(state.utxos(), &reserved, timestamp), fee)?;
+    let utxos = spendable(state.utxos(), &reserved, timestamp);
+    let utxos = unlustrated(utxos, allow_lustration, client, network).await?;
+    let (inputs, fee) = select_consolidation(utxos, fee)?;
 
     let witness = build(
         state.scanner(),
@@ -754,6 +763,42 @@ pub async fn transact(
     Ok((draft, summary))
 }
 
+/// The addition records of the outputs of `witness`, in their order.
+fn output_records(witness: &PrimitiveWitness) -> Vec<AdditionRecord> {
+    witness
+        .output_utxos
+        .utxos
+        .iter()
+        .zip(&witness.output_sender_randomnesses)
+        .zip(&witness.output_receiver_digests)
+        .map(|((utxo, randomness), digest)| commit(Tip5::hash(utxo), *randomness, *digest))
+        .collect()
+}
+
+/// What the transaction of `witness` does to the account of `state`, which
+/// built it from the account's UTXOs alone, as [`send`] and [`consolidate`] do.
+/// Its first outputs pay `addresses`, in their order, as those of [`send`] do.
+pub fn summarize(
+    state: &WalletState,
+    witness: &PrimitiveWitness,
+    addresses: &[String],
+) -> api::Summary {
+    let spent: HashSet<_> = witness
+        .kernel
+        .inputs
+        .iter()
+        .map(|input| input.absolute_indices)
+        .collect();
+    let own: Vec<_> = state
+        .utxos()
+        .iter()
+        .filter(|utxo| spent.contains(&utxo.absolute_index_set))
+        .collect();
+    let records = output_records(witness).into_iter();
+    let addresses = records.zip(addresses.iter().cloned()).collect();
+    summary(state.scanner(), witness, &own, &[], addresses)
+}
+
 /// What the transaction of `witness` does, which spends the account's UTXOs
 /// `own` and the UTXOs `foreign` of others, and pays the addresses of
 /// `addresses`, given by the addition records of their outputs.
@@ -769,12 +814,7 @@ fn summary(
     mut addresses: HashMap<AdditionRecord, String>,
 ) -> api::Summary {
     let utxos = &witness.output_utxos.utxos;
-    let records: Vec<_> = utxos
-        .iter()
-        .zip(&witness.output_sender_randomnesses)
-        .zip(&witness.output_receiver_digests)
-        .map(|((utxo, randomness), digest)| commit(Tip5::hash(utxo), *randomness, *digest))
-        .collect();
+    let records = output_records(witness);
     let returning = scanner.would_find(&witness.kernel.announcements, &records);
     let others = |utxo: &Utxo| -> Vec<Coin> {
         let coins = utxo.coins().iter();
@@ -808,6 +848,7 @@ fn summary(
         // has.
         net_npt: NativeCurrencyAmount::from_nau(spent.to_nau() - gained.to_nau()).into(),
         fee: witness.kernel.fee.into(),
+        lustrated: lustrated(&witness.kernel.announcements),
         spent: by_type_script(own.iter().flat_map(|input| input.other_coins())),
         returned: by_type_script(
             &returned
@@ -1195,6 +1236,50 @@ fn sign(
         .ok_or(BuildError::NoSigner)
 }
 
+/// The UTXOs among `utxos` that a transaction may spend: all of them if
+/// `allow_lustration`, and otherwise those that a transaction at the node's tip
+/// may spend without lustrating them.
+async fn unlustrated<'a>(
+    utxos: Vec<&'a WalletUtxo>,
+    allow_lustration: bool,
+    client: &impl RpcApi,
+    network: Network,
+) -> Result<Vec<&'a WalletUtxo>, BuildError> {
+    if allow_lustration {
+        return Ok(utxos);
+    }
+    let tip = BlockSelector::Special(BlockSelectorLiteral::Tip);
+    let Some(status) = status_after(client, tip, network).await? else {
+        return Ok(utxos);
+    };
+    let needless = |utxo: &&WalletUtxo| !needs_lustration(utxo, &status);
+    Ok(utxos.into_iter().filter(needless).collect())
+}
+
+/// Whether a transaction that spends `utxo` must lustrate it, given the
+/// lustration status `status`: if and only if the lowest AOCL leaf index that
+/// its absolute index set may stand for is at most the status's bound. This is
+/// the rule of [`Announcement::lustration_announcements`].
+fn needs_lustration(utxo: &WalletUtxo, status: &LustrationStatus) -> bool {
+    match utxo.absolute_index_set.aocl_range() {
+        Ok((lowest, _)) => lowest <= status.max_lustrating_aocl_leaf_index,
+        // A set that stands for no leaf cannot be spent; counting it as one
+        // that needs lustration keeps it out.
+        Err(_) => true,
+    }
+}
+
+/// The amounts of the inputs that the announcements `announcements` lustrate,
+/// which become public.
+fn lustrated(announcements: &[Announcement]) -> Vec<RpcNativeCurrencyAmount> {
+    announcements
+        .iter()
+        .filter(|announcement| announcement.looks_like_lustration())
+        .filter_map(|announcement| TransparentInput::decode(&announcement.message[1..]).ok())
+        .map(|input| input.utxo.get_native_currency_amount().into())
+        .collect()
+}
+
 /// The lustration status after the block with hash `tip`, if lustration is in
 /// force there.
 async fn lustration_status(
@@ -1202,11 +1287,21 @@ async fn lustration_status(
     tip: Digest,
     network: Network,
 ) -> Result<Option<neptune_consensus::block::pow::LustrationStatus>, BuildError> {
+    status_after(client, BlockSelector::Digest(tip), network).await
+}
+
+/// The lustration status after the block `block`, if lustration is in force
+/// there.
+async fn status_after(
+    client: &impl RpcApi,
+    block: BlockSelector,
+    network: Network,
+) -> Result<Option<neptune_consensus::block::pow::LustrationStatus>, BuildError> {
     let header = client
-        .get_block_header(BlockSelector::Digest(tip))
+        .get_block_header(block)
         .await?
         .header
-        .ok_or_else(|| BuildError::Node(format!("no header for {}", tip.to_hex())))?;
+        .ok_or_else(|| BuildError::Node(format!("no header for {block}")))?;
     if ConsensusRuleSet::first_lustration_block(network) > header.height {
         return Ok(None);
     }
@@ -1221,6 +1316,50 @@ mod tests {
     use neptune_wallet::address::generation_address::GenerationSpendingKey;
 
     use super::*;
+
+    /// A UTXO needs lustration if and only if consensus has the transaction
+    /// lustrate it, and the announcement that does gives its amount back.
+    #[test]
+    fn lustration_is_needed_exactly_where_consensus_asks_for_it() {
+        for leaf in [0, 1, 1 << 10, 1 << 20, 1 << 30] {
+            let mut input = utxo(coins(3), None);
+            input.aocl_leaf_index = leaf;
+            input.absolute_index_set = AbsoluteIndexSet::compute(
+                Tip5::hash(&input.utxo),
+                input.sender_randomness,
+                input.receiver_preimage,
+                leaf,
+            );
+            let transparent = TransparentInput {
+                utxo: input.utxo.clone(),
+                aocl_leaf_index: leaf,
+                sender_randomness: input.sender_randomness,
+                receiver_preimage: input.receiver_preimage,
+            };
+            for bound in [0, leaf.saturating_sub(1), leaf, leaf + 1, u64::MAX] {
+                let status = LustrationStatus {
+                    counter: NativeCurrencyAmount::coins(1000),
+                    max_lustrating_aocl_leaf_index: bound,
+                };
+                let announcements = Announcement::lustration_announcements(
+                    status,
+                    std::slice::from_ref(&transparent),
+                );
+                assert_eq!(
+                    !announcements.is_empty(),
+                    needs_lustration(&input, &status),
+                    "leaf {leaf}, bound {bound}"
+                );
+                let expected = match announcements.is_empty() {
+                    true => vec![],
+                    false => vec![RpcNativeCurrencyAmount::from(NativeCurrencyAmount::coins(
+                        3,
+                    ))],
+                };
+                assert_eq!(expected, lustrated(&announcements));
+            }
+        }
+    }
 
     /// An unspent UTXO of `nau` nau, released at `release` if given.
     fn utxo(nau: i128, release: Option<Timestamp>) -> WalletUtxo {

@@ -5,6 +5,7 @@ use std::error::Error;
 use std::io::stdout;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 use std::time::Instant;
 
 use clap::Parser;
@@ -84,6 +85,10 @@ enum Command {
     /// Show whether the wallet has caught up with the chain.
     Status,
 
+    /// Connect the node to a peer, at a multiaddress such as
+    /// /ip4/1.2.3.4/tcp/9798.
+    Dial { address: String },
+
     /// Show the accounts.
     Accounts,
 
@@ -112,6 +117,15 @@ enum Command {
         /// The fee, in NPT, instead of the default one.
         #[clap(long, value_parser = api::parse_amount)]
         fee: Option<NativeCurrencyAmount>,
+
+        /// Send without showing what the transaction does and asking first.
+        #[clap(long)]
+        yes: bool,
+
+        /// Spend no UTXO that the transaction would have to lustrate, which
+        /// makes its amount public.
+        #[clap(long)]
+        no_lustration: bool,
     },
 
     /// Merge the smallest UTXOs into one, so that one transaction can pay more.
@@ -119,6 +133,15 @@ enum Command {
         /// The fee, in NPT, instead of the default one.
         #[clap(long, value_parser = api::parse_amount)]
         fee: Option<NativeCurrencyAmount>,
+
+        /// Consolidate without showing what the transaction does and asking
+        /// first.
+        #[clap(long)]
+        yes: bool,
+
+        /// Join no UTXO that the transaction would have to lustrate.
+        #[clap(long)]
+        no_lustration: bool,
     },
 
     /// Cancel a transaction that was not submitted yet.
@@ -240,6 +263,22 @@ impl Client {
         }
     }
 
+    /// Show what `method` would do with `request`, which asks for a preview,
+    /// and go on only if the user says so.
+    async fn confirm(&self, method: &str, request: impl Serialize) -> Result<(), Box<dyn Error>> {
+        let summary: api::Summary = self.call(method, request).await?;
+        for line in ui::summary_lines(&summary) {
+            println!("{line}");
+        }
+        println!("Send? [y/N]");
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if answer.trim() != "y" {
+            return Err("not sent".into());
+        }
+        Ok(())
+    }
+
     /// Show `pending`, and approve it if the user says so.
     async fn approve(&self, pending: api::Pending) -> Result<(), Box<dyn Error>> {
         print_pending(&pending);
@@ -351,16 +390,37 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         Command::Status => {
             let status: api::Status = client.call("defi_status", json!([])).await?;
             let height = |height: Option<u64>| height.map_or("none".to_owned(), |h| h.to_string());
+            let yes = |is: bool| if is { "yes" } else { "no" };
+            println!("ready:       {}", yes(status.ready));
             println!("network:     {}", status.network);
             println!(
                 "wallet at:   {}",
                 height(status.block.map(|block| block.height.value()))
             );
             println!("node at:     {}", height(status.node_height));
-            println!(
-                "caught up:   {}",
-                if status.is_synced { "yes" } else { "no" }
-            );
+            println!("tip made:    {}", date(status.tip_time));
+            println!("caught up:   {}", yes(status.is_synced));
+            match status.peers {
+                None => println!("peers:       not listed by the node"),
+                Some(peers) => {
+                    println!("peers:       {}", peers.len());
+                    for peer in peers {
+                        let direction = if peer.inbound { "in " } else { "out" };
+                        println!(
+                            "  {direction} at {:>8}  {}  {}",
+                            peer.height,
+                            peer.version,
+                            methods::plain(&peer.address)
+                        );
+                    }
+                }
+            }
+        }
+        Command::Dial { address } => {
+            let _: Value = client
+                .call("defi_dial", api::DialRequest { address })
+                .await?;
+            println!("The node dials it; `status` shows whether it connected.");
         }
         Command::Accounts => {
             let accounts: Vec<api::Account> = client.call("defi_accounts", json!([])).await?;
@@ -415,23 +475,41 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             address,
             amount,
             fee: typed_fee,
+            yes,
+            no_lustration,
         } => {
-            let request = api::SendRequest {
+            let mut request = api::SendRequest {
                 payments: vec![api::Payment {
                     address,
                     amount: amount.into(),
                 }],
                 fee: fee(typed_fee),
                 account,
+                preview: true,
+                allow_lustration: !no_lustration,
             };
+            if !yes {
+                client.confirm("defi_send", &request).await?;
+            }
+            request.preview = false;
             let password = client.password().await?;
             print_sent(client.call_with(password, "defi_send", request).await?);
         }
-        Command::Consolidate { fee: typed_fee } => {
-            let request = api::ConsolidateRequest {
+        Command::Consolidate {
+            fee: typed_fee,
+            yes,
+            no_lustration,
+        } => {
+            let mut request = api::ConsolidateRequest {
                 fee: fee(typed_fee),
                 account,
+                preview: true,
+                allow_lustration: !no_lustration,
             };
+            if !yes {
+                client.confirm("defi_consolidate", &request).await?;
+            }
+            request.preview = false;
             let password = client.password().await?;
             print_sent(
                 client
@@ -617,6 +695,9 @@ async fn run_ui(client: UserClient, network: Network, account: u32) -> Result<()
 
 /// Draw `app`, carry out its effects, and hand it the terminal's events, until
 /// the user quits.
+/// How long `ui` waits for an answer before it draws the screen without it.
+const QUICK_ANSWER: Duration = Duration::from_millis(100);
+
 async fn ui_loop(
     terminal: &mut DefaultTerminal,
     client: &UserClient,
@@ -625,7 +706,6 @@ async fn ui_loop(
     let mut clipboard = Clipboard::new();
     let mut effects = VecDeque::from(app.start());
     loop {
-        terminal.draw(|frame| ui::draw(&app, frame))?;
         match effects.pop_front() {
             Some(Effect::Quit) => return Ok(()),
             Some(Effect::Copy(text)) => {
@@ -633,14 +713,32 @@ async fn ui_loop(
                 app.set_status(done);
             }
             Some(Effect::Call(request)) => {
-                let (method, params) = (&request.method, &request.params);
-                let answer = match &request.password {
-                    Some(password) => client.call_with_password(password, method, params).await,
-                    None => client.call(method, params).await,
+                // A screen that opens has no values until the answer comes. Drawn
+                // before a quick answer, it would flash empty, so it is drawn only
+                // if the answer takes longer.
+                let answer = {
+                    let (method, params) = (&request.method, &request.params);
+                    let call = async {
+                        match &request.password {
+                            Some(password) => {
+                                client.call_with_password(password, method, params).await
+                            }
+                            None => client.call(method, params).await,
+                        }
+                    };
+                    let mut call = std::pin::pin!(call);
+                    match tokio::time::timeout(QUICK_ANSWER, &mut call).await {
+                        Ok(answer) => answer,
+                        Err(_) => {
+                            terminal.draw(|frame| ui::draw(&app, frame))?;
+                            call.await
+                        }
+                    }
                 };
                 effects.extend(app.answered(request, answer));
             }
             None => {
+                terminal.draw(|frame| ui::draw(&app, frame))?;
                 let event = tokio::task::block_in_place(event::read)?;
                 effects.extend(app.handle(event, Instant::now()));
             }

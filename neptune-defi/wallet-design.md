@@ -1257,14 +1257,15 @@ marked P are called through `defi_withPassword` if there is a password:
 
 | Method | Takes | Returns |
 |---|---|---|
-| `defi_status` | | the network, the block applied last, the node's height, and whether the wallet has caught up |
+| `defi_status` | | whether the wallet is ready; the network, the block applied last, the node's height and when its tip was made, the node's peers, and whether the wallet has caught up |
+| `defi_dial` | a multiaddress | |
 | `defi_accounts` | | the accounts, each with its label and its available NPT |
 | `defi_createAccount` | a label | the account's number |
 | `defi_labelAccount` | an account and a label | |
 | `defi_balance` | an account | the NPT that is available, that is time-locked, that unconfirmed transactions hold, and that shares a UTXO with other coins; and the other coins by type script (§3.4) |
 | `defi_receivingAddress` | an account | an address to receive a payment |
-| `defi_send` | an account; payments, each an address and an amount; optionally a fee (P) | the transaction's id, its fee and when it retires |
-| `defi_consolidate` | an account; optionally a fee (P) | as `defi_send` |
+| `defi_send` | an account; payments, each an address and an amount; optionally a fee; optionally `preview` (P without it); optionally `allowLustration`, true if left out | the transaction's id, its fee and when it retires; with `preview`, what the transaction would do |
+| `defi_consolidate` | an account; optionally a fee; optionally `preview` (P without it); optionally `allowLustration` | as `defi_send` |
 | `defi_cancel` | an id | |
 | `defi_history` | an account; optionally a page, of 100 entries of each list | the UTXOs received, and the transactions, each with its state |
 | `defi_rescan` | | |
@@ -1278,6 +1279,23 @@ marked P are called through `defi_withPassword` if there is a password:
 | `defi_screens` | an account | the screens of §6.1: the wallet's, then one for each dapp connected to the account |
 | `defi_passwordNonce` | | a nonce, the salt and the rounds |
 | `defi_withPassword` | a nonce, a method, its parameters and a proof | the result of the method |
+
+With `preview`, `defi_send` and `defi_consolidate` build the transaction,
+return what it does, in the form that an approval shows a dapp's transaction
+in, and then forget it, so that its inputs are free again. It is sent only by a
+second call without `preview`, which picks the inputs again. Both clients show
+the preview first, and send only when the user confirms: `ui` on Enter, and the
+line client on `y`, or at once with `--yes`. A preview spends nothing, so it
+takes no password.
+
+Consensus has a transaction lustrate an input whose AOCL leaf index is at most a
+bound that the block's proof of work gives: an announcement makes the input
+public, its amount included. The wallet adds those announcements itself. What it
+returns for a transaction, preview or approval, lists the amounts it lustrates,
+and the clients say "lustrates: none" when there are none. With `allowLustration`
+false, the wallet spends only UTXOs that need no lustration at the node's tip, and
+if they do not pay for the transaction it says so. `ui` draws the parameter as a
+box to tick, ticked at first; the line client has `--no-lustration`.
 
 A dapp calls these in its session (§4.2), for its connection's account:
 
@@ -1391,13 +1409,13 @@ others. Dapps register nothing new.
 
 | Screen | View | Actions |
 |---|---|---|
+| Overview | `defi_status` | `defi_dial`, `defi_rescan` |
 | Accounts | `defi_accounts` | `defi_createAccount`, `defi_labelAccount` |
 | Balance | `defi_balance` | `defi_receivingAddress`, `defi_consolidate` |
 | Send | | `defi_send` |
 | History | `defi_history` | `defi_cancel` |
 | Approvals | `defi_pending` | `defi_cancel` |
 | Dapps | `defi_connections` | `defi_connect`, `defi_disconnect`, `defi_alwaysAllow` |
-| Status | `defi_status` | `defi_rescan` |
 
 ```
 {"method":"defi_screens","params":{"account":0}}
@@ -1420,7 +1438,19 @@ others. Dapps register nothing new.
 which the workspace has already, in the layout of `neptune-dashboard`: a title
 line, the screens listed in a box on the left, and the open screen on the right,
 its view's result as lines of a name and a value, then its actions. It draws only
-ASCII characters and the 16 basic colours, which GNU screen and tmux show.
+ASCII characters and the 16 basic colours, which GNU screen and tmux show. It
+opens on the Overview. The box lists the dapps' screens indented under Dapps, at
+most ten: those opened most recently, in the order of the screens, so that opening
+one moves none. Enter on a connection on the Dapps screen opens its dapp's screen,
+listed or not.
+
+The wallet is *ready* if it has caught up, the node has a peer, and the node's
+tip was made less than two hours ago, about 15 times the time between blocks.
+Then what it shows is likely what the network agrees on; the Overview says so
+before the user sends or receives. The node's peers come from `network_peers` of
+`neptune-core`, which `neptune-defi` reaches by turning on the `network` namespace,
+as it does for `defi_dial`. Each peer is listed with the height of the tip it
+last claimed, which is not checked.
 
 A value too long for its line, such as an address of 3,482 characters, is shown
 with its middle replaced by `...`. Highlighting and copying take the whole value.

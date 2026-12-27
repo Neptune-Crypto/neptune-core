@@ -372,7 +372,7 @@ fn shown(field_type: &FieldType, value: &Value) -> Option<String> {
         FieldType::Text => value.as_str().map(plain),
         FieldType::Date => serde_json::from_value::<Timestamp>(value.clone())
             .ok()
-            .map(|timestamp| timestamp.standard_format()),
+            .map(to_the_minute),
         FieldType::Hash => serde_json::from_value::<Digest>(value.clone())
             .ok()
             .map(|digest| digest.to_hex()),
@@ -412,12 +412,20 @@ pub struct Entry {
     /// The object that the line is a field of; empty for the line between two
     /// rows.
     pub row: Map<String, Value>,
+
+    /// Whether the line is a line of a table. Then its name is drawn as it is:
+    /// the column names, or the values of a row but the last, which is its
+    /// value.
+    pub table: bool,
 }
 
 impl Entry {
     /// The line before its value: the indentation and the name, padded.
     pub fn label(&self) -> String {
         let indent = "  ".repeat(self.depth);
+        if self.table {
+            return format!("{indent}{}", self.name);
+        }
         let name = format!("{}:", self.name);
         match (&self.value, self.name.is_empty()) {
             (_, true) => String::new(),
@@ -438,14 +446,30 @@ pub fn entries(result_type: &MethodResult, result: &Value) -> Result<Vec<Entry>,
     match result_type {
         MethodResult::Transaction => Ok(vec![]),
         MethodResult::Record(fields) => object_entries(fields, result, 0),
-        MethodResult::Rows(fields) => rows_entries(fields, result, 0),
+        MethodResult::Rows(fields) => top_rows_entries(fields, result),
     }
+}
+
+/// The lines of the rows `result`, whose fields are `fields`: a table if no field
+/// is a list.
+fn top_rows_entries(fields: &[Field], result: &Value) -> Result<Vec<Entry>, String> {
+    match is_flat(fields) {
+        true => table_entries(fields, result, 0),
+        false => rows_entries(fields, result, 0),
+    }
+}
+
+/// Whether rows of the fields `fields` can be a table: there are fields, and
+/// none is a list.
+fn is_flat(fields: &[Field]) -> bool {
+    let is_list = |field: &Field| matches!(field.field_type, FieldType::Rows(_));
+    !fields.is_empty() && !fields.iter().any(is_list)
 }
 
 /// The rows `result`, whose fields are `fields`, as text for the user: one line
 /// for each field, and an empty line between two rows.
 pub fn show(fields: &[Field], result: &Value) -> Result<String, String> {
-    Ok(text(&rows_entries(fields, result, 0)?))
+    Ok(text(&top_rows_entries(fields, result)?))
 }
 
 /// The object `result`, whose fields are `fields`, as text for the user: one line
@@ -469,9 +493,66 @@ fn rows_entries(fields: &[Field], rows: &Value, depth: usize) -> Result<Vec<Entr
                 width: 0,
                 value: None,
                 row: Map::new(),
+                table: false,
             });
         }
         entries.extend(object_entries(fields, row, depth)?);
+    }
+    Ok(entries)
+}
+
+/// The lines of the rows `rows`, inside `depth` lists, as a table: a line of the
+/// column names, then a line for each row, its columns as wide as their widest
+/// value. The rows' fields are `fields`, none of which is a list. A line wider
+/// than the screen is cut at its edge, so the long values, such as ids, come
+/// last.
+fn table_entries(fields: &[Field], rows: &Value, depth: usize) -> Result<Vec<Entry>, String> {
+    let rows = rows.as_array().ok_or_else(malformed)?;
+    if rows.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut cells = vec![];
+    for row in rows {
+        let object = row.as_object().ok_or_else(malformed)?;
+        let row_cells = fields.iter().map(|field| match at(object, &field.name) {
+            None | Some(Value::Null) => Some(String::new()),
+            Some(value) => shown(&field.field_type, value),
+        });
+        let row_cells: Option<Vec<String>> = row_cells.collect();
+        cells.push((object.clone(), row_cells.ok_or_else(malformed)?));
+    }
+    let widths: Vec<usize> = (0..fields.len())
+        .map(|column| {
+            let values = cells.iter().map(|(_, row)| row[column].chars().count());
+            values.chain([fields[column].name.len()]).max().unwrap_or(0)
+        })
+        .collect();
+    // All columns but the last, padded and each followed by two spaces.
+    let padded = |row: &[String]| -> String {
+        let columns = row.iter().zip(&widths).take(fields.len() - 1);
+        columns
+            .map(|(cell, width)| format!("{cell:width$}  "))
+            .collect()
+    };
+    let names: Vec<String> = fields.iter().map(|field| field.name.clone()).collect();
+    let mut entries = vec![Entry {
+        depth,
+        name: padded(&names) + &names[fields.len() - 1],
+        width: 0,
+        value: None,
+        row: Map::new(),
+        table: true,
+    }];
+    for (object, mut row) in cells {
+        let last = row.pop();
+        entries.push(Entry {
+            depth,
+            name: padded(&row),
+            width: 0,
+            value: last,
+            row: object,
+            table: true,
+        });
     }
     Ok(entries)
 }
@@ -498,12 +579,25 @@ fn object_entries(fields: &[Field], object: &Value, depth: usize) -> Result<Vec<
             width,
             value: shown,
             row: object.clone(),
+            table: false,
         });
         if let FieldType::Rows(fields) = &field.field_type {
-            entries.extend(rows_entries(fields, value, depth + 1)?);
+            entries.extend(match is_flat(fields) {
+                true => table_entries(fields, value, depth + 1)?,
+                false => rows_entries(fields, value, depth + 1)?,
+            });
         }
     }
     Ok(entries)
+}
+
+/// `date` in local time, to the minute, such as 2026-12-30 00:53.
+pub fn to_the_minute(date: Timestamp) -> String {
+    let date = date.standard_format();
+    match date.get(..16) {
+        Some(minute) if date.as_bytes().get(10) == Some(&b'T') => minute.replace('T', " "),
+        _ => date,
+    }
 }
 
 /// `text`, which a dapp wrote, without characters that move the cursor or reorder
@@ -637,8 +731,24 @@ mod tests {
         assert_eq!(MAX_TEXT, shown.help.len());
     }
 
-    /// Rows are shown field by field. What is null or absent is left out, what
-    /// was not registered is not shown, and a value of another type is an error.
+    /// Narrow rows are a table: the column names, then a line for each row,
+    /// whose value, which is copied, is its last column.
+    #[test]
+    fn narrow_rows_are_a_table() {
+        let fields = [
+            Field::new("at", FieldType::Integer),
+            Field::new("note", FieldType::Text),
+        ];
+        let rows = json!([{ "at": 7, "note": "seven" }, { "at": 10 }]);
+        let expected = "at  note\n7   seven\n10  \n";
+        assert_eq!(Ok(expected.to_owned()), show(&fields, &rows));
+        let lines = entries(&MethodResult::Rows(fields.to_vec()), &rows).unwrap();
+        assert_eq!(Some("seven"), lines[1].value.as_deref());
+    }
+
+    /// Rows are shown as a table, however wide. What is null or absent is left
+    /// blank, what was not registered is not shown, and a value of another type
+    /// is an error.
     #[test]
     fn rows_are_shown_by_the_types_of_their_fields() {
         let fields = [
@@ -653,8 +763,10 @@ mod tests {
             { "amount": amount, "to": long, "at": 7, "note": "\u{1b}[2Jx\n", "more": 1 },
             { "at": 8, "note": null },
         ]);
+        let gap = " ".repeat(long.len() - 2);
+        let blank = " ".repeat(long.len() + 10);
         let expected =
-            format!("amount: 2.5\nto:     {long}\nat:     7\nnote:   [2Jx\n\nat:     8\n");
+            format!("amount  to{gap}  at  note\n2.5     {long}  7   [2Jx\n{blank}8   \n");
         assert_eq!(Ok(expected), show(&fields, &rows));
         assert_eq!(Ok(String::new()), show(&fields, &json!([])));
 
@@ -691,10 +803,11 @@ mod tests {
             "isSynced": true,
             "items": [{ "id": id, "status": { "state": "queued" } }, { "id": id }],
         });
+        let gap = " ".repeat(id.len() - 2);
         let expected = format!(
-            "at:       {}\nisSynced: true\nitems:\n  id:           {id}\n  \
-             status.state: queued\n\n  id:           {id}\n",
-            at.standard_format()
+            "at:       {}\nisSynced: true\nitems:\n  id{gap}  status.state\n  \
+             {id}  queued\n  {id}  \n",
+            to_the_minute(at)
         );
         assert_eq!(Ok(expected), show_record(&fields, &record));
         for wrong in [

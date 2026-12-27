@@ -125,10 +125,33 @@ pub struct WithPasswordRequest {
     pub proof: Proof,
 }
 
+/// How old the node's tip may be for the wallet to be ready: about 15 times the
+/// time between blocks.
+pub const READY_TIP_AGE: Timestamp = Timestamp::hours(2);
+
+/// Whether a wallet is ready, as [`Status::ready`] says: it has caught up
+/// (`is_synced`), the node has a peer, and the node's tip, made at `tip_time`,
+/// is younger than [`READY_TIP_AGE`] at `now`.
+pub fn is_ready(
+    is_synced: bool,
+    peers: Option<&[Peer]>,
+    tip_time: Option<Timestamp>,
+    now: Timestamp,
+) -> bool {
+    let has_peer = peers.is_some_and(|peers| !peers.is_empty());
+    let tip_is_recent = tip_time.is_some_and(|tip_time| now < tip_time + READY_TIP_AGE);
+    is_synced && has_peer && tip_is_recent
+}
+
 /// The result of `defi_status`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
+    /// Whether the wallet has caught up, the node has a peer, and the node's
+    /// tip is younger than [`READY_TIP_AGE`]: if so, what the wallet shows is
+    /// likely what the network agrees on.
+    pub ready: bool,
+
     pub network: Network,
 
     /// The block the wallet applied last, if it applied any.
@@ -136,6 +159,12 @@ pub struct Status {
 
     /// The height of the node's tip, if the node answers.
     pub node_height: Option<u64>,
+
+    /// When the node's tip was made, if the node answers.
+    pub tip_time: Option<Timestamp>,
+
+    /// The node's peers, or `None` if the node does not list them.
+    pub peers: Option<Vec<Peer>>,
 
     /// Whether the wallet has caught up with the node. While it has not, the
     /// balance is not up to date and the wallet builds no transaction.
@@ -145,6 +174,33 @@ pub struct Status {
     /// `defi_alwaysAllow` if it allows, are called through `defi_withPassword`.
     /// They are if and only if the key file is encrypted.
     pub needs_password: bool,
+}
+
+/// A peer of the node, in the result of `defi_status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Peer {
+    /// Where the peer accepts connections, if it does, and otherwise the
+    /// address of its connection.
+    pub address: String,
+
+    /// The height of the block that the peer last claimed as its tip. The claim
+    /// is not checked.
+    pub height: u64,
+
+    /// Whether the peer connected to the node, rather than the other way.
+    pub inbound: bool,
+
+    /// The version of `neptune-core` that the peer reports.
+    pub version: String,
+}
+
+/// The parameters of `defi_dial`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DialRequest {
+    /// A multiaddress, such as `/ip4/1.2.3.4/tcp/9798`.
+    pub address: String,
 }
 
 /// One entry of the result of `defi_accounts`, the accounts that have a history
@@ -260,6 +316,20 @@ pub struct SendRequest {
     /// The account that pays, and receives the change.
     #[serde(default)]
     pub account: u32,
+
+    /// Whether to return the transaction's [`Summary`] in place of sending it,
+    /// so that the user can see what it does first.
+    #[serde(default)]
+    pub preview: bool,
+
+    /// Whether the transaction may spend inputs that it must lustrate, which
+    /// makes their amounts public.
+    #[serde(default = "yes")]
+    pub allow_lustration: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// The parameters of `defi_consolidate`.
@@ -272,6 +342,14 @@ pub struct ConsolidateRequest {
 
     #[serde(default)]
     pub account: u32,
+
+    /// Whether to return the transaction's [`Summary`] in place of sending it.
+    #[serde(default)]
+    pub preview: bool,
+
+    /// Whether the transaction may spend inputs that it must lustrate.
+    #[serde(default = "yes")]
+    pub allow_lustration: bool,
 }
 
 /// The result of `defi_send`, of `defi_consolidate` and of `defi_approve`: a
@@ -521,6 +599,11 @@ pub struct Summary {
     pub net_npt: RpcNativeCurrencyAmount,
     pub fee: RpcNativeCurrencyAmount,
 
+    /// The amounts of the inputs that the transaction lustrates, which become
+    /// public. Consensus asks for it of inputs older than a bound.
+    #[serde(default)]
+    pub lustrated: Vec<RpcNativeCurrencyAmount>,
+
     /// The account's coins besides NPT that are spent, and those that return.
     pub spent: Vec<OtherCoins>,
     pub returned: Vec<OtherCoins>,
@@ -763,5 +846,35 @@ pub struct HashLockSecret {
 impl fmt::Debug for HashLockSecret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("HashLockSecret(..)")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A wallet is ready if and only if it has caught up, the node has a peer,
+    /// and the node's tip is younger than two hours.
+    #[test]
+    fn a_wallet_is_ready_only_if_caught_up_connected_and_recent() {
+        let now = Timestamp::now();
+        let peer = Peer {
+            address: "/ip4/1.2.3.4/tcp/9798".to_owned(),
+            height: 1,
+            inbound: false,
+            version: "0.21.0".to_owned(),
+        };
+        let peers = [peer];
+        let recent = Some(now - Timestamp::minutes(4));
+        assert!(is_ready(true, Some(&peers), recent, now));
+
+        assert!(!is_ready(false, Some(&peers), recent, now));
+        assert!(!is_ready(true, Some(&[]), recent, now));
+        assert!(!is_ready(true, None, recent, now));
+        assert!(!is_ready(true, Some(&peers), None, now));
+        let edge = Some(now - READY_TIP_AGE);
+        assert!(!is_ready(true, Some(&peers), edge, now));
+        let inside = Some(now - READY_TIP_AGE + Timestamp::millis(1));
+        assert!(is_ready(true, Some(&peers), inside, now));
     }
 }
