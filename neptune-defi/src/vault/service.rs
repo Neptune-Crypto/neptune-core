@@ -71,6 +71,9 @@ use crate::wallet::session::WALLET;
 /// The name under which the user connects the service to the wallet.
 pub const DAPP: &str = "sofun";
 
+/// What the service is for, which clients show on its screen.
+pub const HELP: &str = "Vaulted NPT, and bids that offer it for time-locked NPT";
+
 /// How long the service waits before it follows the chain again after it could
 /// not, unless a notification comes first.
 const RETRY_DELAY: Duration = Duration::from_secs(10);
@@ -114,10 +117,12 @@ pub struct SendRequest {
 #[serde(rename_all = "camelCase")]
 pub struct Balance {
     /// The tokens that the account can spend now.
+    #[serde(rename = "available")]
     pub available_vnpt: RpcNativeCurrencyAmount,
 
     /// The most NPT that one withdrawal can take now, which is what the fullest
     /// vault holds.
+    #[serde(rename = "largestWithdrawal")]
     pub largest_withdrawal_npt: RpcNativeCurrencyAmount,
 }
 
@@ -137,9 +142,9 @@ pub(crate) fn methods() -> Vec<Method> {
             name: "vault_balance".to_owned(),
             help: "Show the vNPT that the account can spend now".to_owned(),
             params: vec![],
-            result: MethodResult::Rows(vec![
-                Field::new("availableVnpt", FieldType::Amount),
-                Field::new("largestWithdrawalNpt", FieldType::Amount),
+            result: MethodResult::Record(vec![
+                Field::new("available", FieldType::Amount).of("vNPT"),
+                Field::new("largestWithdrawal", FieldType::Amount).of("NPT"),
             ]),
             only_reads: true,
             preview: None,
@@ -147,17 +152,17 @@ pub(crate) fn methods() -> Vec<Method> {
         asks(
             "vault_deposit",
             "Deposit NPT into a vault, for as much vNPT",
-            vec![amount.clone()],
+            vec![amount.clone().of("NPT")],
         ),
         asks(
             "vault_withdraw",
             "Withdraw NPT from a vault, for as much vNPT",
-            vec![amount.clone()],
+            vec![amount.clone().of("NPT")],
         ),
         asks(
             "vault_send",
             "Send vNPT to an address",
-            vec![Field::new("address", FieldType::Address), amount],
+            vec![Field::new("address", FieldType::Address), amount.of("vNPT")],
         ),
     ]
 }
@@ -179,6 +184,11 @@ pub struct VaultService<C> {
 
     /// The sessions of `neptune-defi-wallet`'s.
     sessions: std::sync::Mutex<Sessions>,
+
+    /// The token under which the service last registered, by account.
+    /// `neptune-defi-wallet` keeps a registration until the dapp is
+    /// disconnected, which ends the token.
+    registered: std::sync::Mutex<HashMap<u32, Cookie>>,
 }
 
 #[derive(Debug)]
@@ -225,6 +235,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
             bid_keys: Mutex::default(),
             blocks: Notify::new(),
             sessions: std::sync::Mutex::default(),
+            registered: std::sync::Mutex::default(),
         })
     }
 
@@ -316,21 +327,34 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
     }
 
     /// The wallet's interface for the account `account`, with which the service
-    /// has registered.
+    /// has registered under the account's current token.
     pub(crate) async fn wallet(&self, account: u32) -> Result<DappSession, Failure> {
         let token = self.read_token(account)?;
         let requester = self.settings.requester.clone();
         let wallet = DappSession::open(requester, WALLET, token, DAPP, account)
             .await
             .map_err(|error| error.to_string())?;
+        if self.registered.lock().unwrap().get(&account) == Some(&token) {
+            return Ok(wallet);
+        }
         let registration = api::RegisterRequest {
             dapp: DAPP.to_owned(),
             type_scripts: vec![self.vault.hash()],
             // The bids come first, so that a client shows the list of them as
             // the dapp's screen.
             methods: [sofun::service::methods(), methods()].concat(),
+            help: Some(HELP.to_owned()),
         };
-        let _: api::Registered = call(&wallet, "dapp_register", registration).await?;
+        let registered: api::Registered = call(&wallet, "dapp_register", registration).await?;
+        if registered.api_version != api::DAPP_API_VERSION {
+            return Err(format!(
+                "neptune-defi-wallet speaks version {} of the interface for dapps, and \
+                 neptune-sofun version {}",
+                registered.api_version,
+                api::DAPP_API_VERSION
+            ));
+        }
+        self.registered.lock().unwrap().insert(account, token);
         Ok(wallet)
     }
 
@@ -586,22 +610,22 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
         }))
     }
 
-    async fn balance(&self, account: u32) -> Result<[Balance; 1], Failure> {
+    async fn balance(&self, account: u32) -> Result<Balance, Failure> {
         let wallet = self.wallet(account).await?;
         let utxos: Vec<api::DappUtxo> = call(&wallet, "dapp_utxos", json!([])).await?;
         let available: NativeCurrencyAmount =
             utxos.iter().map(|utxo| self.tokens(&utxo.coins)).sum();
         let inner = self.inner.lock().await;
-        Ok([Balance {
+        Ok(Balance {
             available_vnpt: available.into(),
             largest_withdrawal_npt: largest(&inner.driver.state().0, &HashSet::new()).into(),
-        }])
+        })
     }
 
     /// What the account holds under a condition, for the wallet: its vNPT,
     /// which the NPT in vaults backs, and what its bids offer or won.
     async fn constrained(&self, account: u32) -> Result<Vec<api::Constrained>, Failure> {
-        let [balance] = self.balance(account).await?;
+        let balance = self.balance(account).await?;
         let vnpt = NativeCurrencyAmount::from(balance.available_vnpt);
         let vaulted = (!vnpt.is_zero()).then(|| api::Constrained {
             amount: vnpt.into(),
@@ -621,7 +645,8 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
                 what: format!(
                     "NPT won by bid {}; claim it from {}",
                     bid.bid,
-                    bid.release_date.unwrap_or_default()
+                    bid.release_date
+                        .map_or_else(String::new, crate::wallet::methods::to_the_minute)
                 ),
             }),
             _ => None,

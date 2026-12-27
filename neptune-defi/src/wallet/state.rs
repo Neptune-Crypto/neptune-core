@@ -373,6 +373,10 @@ pub struct Connection {
 
     /// Whether the dapp's transactions need no approval.
     pub always_allowed: bool,
+
+    /// What the dapp is for, as it registered it.
+    #[serde(default)]
+    pub help: Option<String>,
 }
 
 impl fmt::Debug for Accounts {
@@ -1435,6 +1439,7 @@ mod tests {
             type_scripts: vec![],
             methods: vec![],
             always_allowed: true,
+            help: None,
         };
         accounts.connections.push(connection.clone());
 

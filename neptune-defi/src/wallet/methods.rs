@@ -34,6 +34,9 @@ const MAX_FIELDS: usize = 20;
 /// The longest name of a method or of a field.
 const MAX_NAME: usize = 64;
 
+/// The most characters in a unit.
+const MAX_UNIT: usize = 8;
+
 /// The most characters of a dapp's text that the user is shown.
 const MAX_TEXT: usize = 200;
 
@@ -82,6 +85,11 @@ pub struct Field {
     /// or not it is optional.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub optional: bool,
+
+    /// The coin that an amount counts, such as `vNPT`, which a client shows
+    /// beside the field's name. Only an amount has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
 }
 
 impl Field {
@@ -90,6 +98,24 @@ impl Field {
             name: name.to_owned(),
             field_type,
             optional: false,
+            unit: None,
+        }
+    }
+
+    /// The field, an amount, counting the coin `unit`.
+    pub fn of(self, unit: &str) -> Self {
+        Self {
+            unit: Some(unit.to_owned()),
+            ..self
+        }
+    }
+
+    /// The field's name as the user reads it, with its unit if it has one, as in
+    /// "available (vNPT)".
+    pub fn label(&self) -> String {
+        match &self.unit {
+            Some(unit) => format!("{} ({unit})", words(&self.name)),
+            None => words(&self.name),
         }
     }
 
@@ -154,7 +180,10 @@ pub enum Typed {
 impl Method {
     /// The method's name and parameters, as the user types them.
     pub fn usage(&self) -> String {
-        let params = self.params.iter().map(|param| format!(" <{}>", param.name));
+        let params = self.params.iter().map(|param| match &param.unit {
+            Some(unit) => format!(" <{} in {unit}>", param.name),
+            None => format!(" <{}>", param.name),
+        });
         [self.name.clone()].into_iter().chain(params).collect()
     }
 
@@ -231,6 +260,16 @@ impl Method {
 fn check_fields(fields: &[Field], are_results: bool) -> Result<(), String> {
     check_names(fields.iter().map(|field| &field.name), are_results)?;
     for field in fields {
+        if let Some(unit) = &field.unit {
+            let is_unit = (1..=MAX_UNIT).contains(&unit.len())
+                && unit.bytes().all(|byte| byte.is_ascii_alphanumeric());
+            if field.field_type != FieldType::Amount || !is_unit {
+                return Err(format!(
+                    "the unit of {} is not 1 to {MAX_UNIT} letters and digits of an amount",
+                    field.name
+                ));
+            }
+        }
         match &field.field_type {
             FieldType::Date if !are_results => {
                 return Err(format!(
@@ -581,7 +620,7 @@ fn table_entries(fields: &[Field], rows: &Value, depth: usize) -> Result<Vec<Ent
         .map(|column| {
             let values = cells.iter().map(|(_, row)| row[column].chars().count());
             values
-                .chain([words(&fields[column].name).chars().count()])
+                .chain([fields[column].label().chars().count()])
                 .max()
                 .unwrap_or(0)
         })
@@ -593,7 +632,7 @@ fn table_entries(fields: &[Field], rows: &Value, depth: usize) -> Result<Vec<Ent
             .map(|(cell, width)| format!("{cell:width$}  "))
             .collect()
     };
-    let names: Vec<String> = fields.iter().map(|field| words(&field.name)).collect();
+    let names: Vec<String> = fields.iter().map(Field::label).collect();
     let mut entries = vec![Entry {
         depth,
         name: padded(&names) + &names[fields.len() - 1],
@@ -622,7 +661,7 @@ fn object_entries(fields: &[Field], object: &Value, depth: usize) -> Result<Vec<
     let object = object.as_object().ok_or_else(malformed)?;
     let width = fields
         .iter()
-        .map(|field| words(&field.name).chars().count())
+        .map(|field| field.label().chars().count())
         .max();
     let width = width.unwrap_or(0) + 1;
     let mut entries = vec![];
@@ -637,7 +676,7 @@ fn object_entries(fields: &[Field], object: &Value, depth: usize) -> Result<Vec<
         };
         entries.push(Entry {
             depth,
-            name: words(&field.name),
+            name: field.label(),
             width,
             value: shown,
             row: object.clone(),

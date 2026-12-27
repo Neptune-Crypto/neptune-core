@@ -592,6 +592,10 @@ impl<C: Transport + Clone + Send + Sync + 'static> Wallet<C> {
         };
         self.describe(request.account, balance.other_coins.iter_mut().collect())
             .await;
+        // A dapp that describes its coins reports them under `constrained`.
+        balance
+            .other_coins
+            .retain(|coins| coins.description.is_none());
         balance
             .constrained
             .extend(self.dapps_constrained(request.account).await);
@@ -808,6 +812,7 @@ impl<C: Transport + Clone + Send + Sync + 'static> Wallet<C> {
             type_scripts: vec![],
             methods: vec![],
             always_allowed: false,
+            help: None,
         });
         self.persist(&inner.driver)?;
         Ok(api::Connected { token_file })
@@ -865,6 +870,7 @@ impl<C: Transport + Clone + Send + Sync + 'static> Wallet<C> {
                 type_scripts: connection.type_scripts.clone(),
                 methods: connection.methods.clone(),
                 always_allowed: connection.always_allowed,
+                help: connection.help.clone(),
             })
             .collect()
     }
@@ -958,10 +964,12 @@ impl<C: Transport + Clone + Send + Sync + 'static> Wallet<C> {
         let connection = inner.connection_of(&dapp, account)?;
         connection.type_scripts = request.type_scripts;
         connection.methods = methods;
+        connection.help = request.help.as_deref().map(plain);
         self.save_or_report(&inner.driver);
         Ok(api::Registered {
             account,
             network: self.settings.network,
+            api_version: api::DAPP_API_VERSION,
         })
     }
 

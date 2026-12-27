@@ -394,17 +394,6 @@ fn start_sofun(setup: &Setup) -> Child {
         .unwrap()
 }
 
-/// The value in the column `name` of the first row of the table in `output`,
-/// whose values have no spaces. A column's values start where its name does.
-fn cell(output: &str, name: &str) -> String {
-    let mut lines = output.lines();
-    let header = lines.find(|line| line.contains(name));
-    let header = header.unwrap_or_else(|| panic!("no {name} in {output}"));
-    let column = header.find(name).unwrap();
-    let row = lines.next().unwrap_or_else(|| panic!("no row in {output}"));
-    row[column..].split_whitespace().next().unwrap().to_owned()
-}
-
 fn field(output: &str, name: &str) -> String {
     output
         .lines()
@@ -990,6 +979,7 @@ async fn the_screens_are_the_wallets_and_those_of_the_dapps_connected() {
         dapp: DAPP.to_owned(),
         type_scripts: vec![Vault::vnpt().hash()],
         methods: vec![act.clone(), list.clone()],
+        help: None,
     };
     let _: api::Registered = dapp.ok("dapp_register", json!(registration)).await;
     let _idle = wallet.connect("idle", 0).await;
@@ -1015,6 +1005,7 @@ async fn the_screens_are_the_wallets_and_those_of_the_dapps_connected() {
         dapp: Some(dapp.to_owned()),
         view,
         actions,
+        previews: vec![],
     };
     assert_eq!(screen(DAPP, Some(list), vec![act]), screens[7]);
     assert_eq!(screen("idle", None, vec![]), screens[8]);
@@ -1110,8 +1101,11 @@ impl Answerer for Describer {
         method: &str,
         params: Value,
     ) -> Result<Value, Failure> {
-        assert_eq!("dapp_describe", method);
-        Ok(describe(serde_json::from_value(params).unwrap()))
+        match method {
+            "dapp_describe" => Ok(describe(serde_json::from_value(params).unwrap())),
+            "dapp_constrained" => Ok(json!([])),
+            _ => panic!("the wallet calls {method}"),
+        }
     }
 }
 
@@ -1250,7 +1244,8 @@ impl InProcess {
         pending.summary
     }
 
-    /// The balance's other coins: their states, and their description.
+    /// The balance's other coins, which no dapp describes: their states, and
+    /// their description.
     async fn tokens(&self) -> Vec<(Vec<RpcBFieldElements>, Option<String>)> {
         let coins = self.balance().await.other_coins;
         coins
@@ -1318,7 +1313,11 @@ async fn a_dapp_deposits_sends_and_withdraws() {
     };
     answer_on(wallet.plugins.connect(DAPP).await, Arc::new(describer));
     let description = |amount| Some(format!("{} vNPT", npt(amount)));
-    assert_eq!(description(10), wallet.tokens().await[0].1);
+    // Described, the vNPT is the dapp's to report as constrained.
+    eventually("the dapp describes the vNPT", || async {
+        wallet.tokens().await.is_empty().then_some(())
+    })
+    .await;
     let [held] = dapp.utxos().await.try_into().unwrap();
     assert_eq!(vec![vnpt(10)], held.coins);
     let recipient = elsewhere();
@@ -1344,10 +1343,7 @@ async fn a_dapp_deposits_sends_and_withdraws() {
     assert_eq!(npt(0), leaves.amount.0);
     assert_eq!(Some(&recipient), leaves.address.as_ref());
     assert_eq!(description(3), leaves.other_coins[0].description);
-    assert_eq!(
-        vec![(vec![vnpt(7).state], description(7))],
-        wallet.tokens().await
-    );
+    assert!(wallet.tokens().await.is_empty());
     let history: api::History = wallet.ok("defi_history", json!([])).await;
     let sent = &history.transactions[0];
     assert_eq!(Some(DAPP), sent.dapp.as_deref());
@@ -2106,9 +2102,8 @@ async fn the_vault_service_deposits_sends_and_withdraws() {
             };
             eventually(&format!("{expected:?}"), || async {
                 let params = json!(["sofun", 0, "vault_balance"]);
-                let balance: [service::Balance; 1] =
-                    client.call("defi_askDapp", params).await.unwrap();
-                (balance == [expected]).then_some(())
+                let balance: service::Balance = client.call("defi_askDapp", params).await.unwrap();
+                (balance == expected).then_some(())
             })
             .await;
         }
@@ -2463,7 +2458,7 @@ async fn bids_are_placed_cancelled_filled_and_found_again() {
     let earliest = Timestamp::now() + MINING_REWARD_TIME_LOCK_PERIOD;
     bidder.mine().await;
     let bids = bidder.bids(&["filled", "cancelled"]).await;
-    let release_date = bids[0].release_date.clone().unwrap();
+    let release_date = to_the_minute(bids[0].release_date.unwrap());
     let order = composer.book().get(id).unwrap().order;
     let mut grid = (0..NUM_GRID_POINTS).map(|k| order.release_date(k).unwrap());
     let released = grid.find(|date| to_the_minute(*date) == release_date);
@@ -2596,12 +2591,12 @@ async fn neptune_sofun_works_through_the_command_line() {
     })
     .await;
     assert!(
-        commands.contains("vault_send <address> <amount>\n    Send vNPT to an address\n"),
+        commands.contains("vault_send <address> <amount in vNPT>\n    Send vNPT to an address\n"),
         "{commands}"
     );
     for (args, reason) in [
         (&["vault_deposit", "."][..], "not an amount"),
-        (&["vault_deposit"], "usage: vault_deposit <amount>"),
+        (&["vault_deposit"], "usage: vault_deposit <amount in NPT>"),
         (&["vault_send", "here", "1"], "address: "),
         (&["steal"], "no command steal"),
     ] {
@@ -2631,8 +2626,8 @@ async fn neptune_sofun_works_through_the_command_line() {
         eventually("the balance changes", || async {
             let (success, balance) = sofun(&["vault_balance"], "").await;
             assert!(success, "{balance}");
-            (cell(&balance, "available vnpt") == available
-                && cell(&balance, "largest withdrawal npt") == largest)
+            (field(&balance, "available (vNPT)") == available
+                && field(&balance, "largest withdrawal (NPT)") == largest)
                 .then_some(())
         })
         .await;

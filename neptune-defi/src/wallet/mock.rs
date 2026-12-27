@@ -41,7 +41,6 @@ use crate::cookie::Cookie;
 use crate::plugin::read_line;
 use crate::plugin::send;
 use crate::wallet::build::Recipient;
-use crate::wallet::methods::to_the_minute;
 
 /// The height of the made-up tip.
 const HEIGHT: u64 = 31_337;
@@ -292,25 +291,29 @@ impl Mock {
                             what: "NPT beside other coins; only their dapp spends it".to_owned(),
                         },
                         api::Constrained {
-                            amount: npt(3),
-                            what: "sofun: vNPT offered by bid 1; cancel the bid to get it back"
+                            amount: npt(4),
+                            what: "sofun: vNPT, backed by NPT in vaults; withdraw it to spend \
+                                   it as NPT"
                                 .to_owned(),
                         },
-                    ],
-                    other_coins: vec![
-                        vnpt(3, Some("3 vNPT in a vault")),
-                        vnpt(1, None),
+                        api::Constrained {
+                            amount: npt(2),
+                            what: "sofun: vNPT offered by bid 0; cancel the bid to get it back"
+                                .to_owned(),
+                        },
                         // A dapp's text with an escape sequence, a reordering
                         // character and a bell, of which the client shows only
                         // the harmless rest.
-                        vnpt(
-                            2,
-                            Some(
-                                "a dapp's text, not \u{1b}[31mred\u{1b}[0m, \
-                                 not \u{202e}reversed\u{202c}, and silent\u{7}",
-                            ),
-                        ),
+                        api::Constrained {
+                            amount: npt(1),
+                            what: "sofun: a dapp's text, not \u{1b}[31mred\u{1b}[0m, \
+                                   not \u{202e}reversed\u{202c}, and silent\u{7}"
+                                .to_owned(),
+                        },
                     ],
+                    // The coins that no dapp describes, since the dapp did not
+                    // answer in time.
+                    other_coins: vec![vnpt(1, None)],
                 })
             }
             "defi_receivingAddress" => {
@@ -453,6 +456,7 @@ impl Mock {
                         type_scripts: vec![],
                         methods: vec![],
                         always_allowed: false,
+                        help: None,
                     },
                 };
                 state.connections.push(connected);
@@ -620,6 +624,7 @@ fn sofun(account: u32) -> api::ConnectedDapp {
         type_scripts: vec![digest(77)],
         methods,
         always_allowed: false,
+        help: Some(crate::vault::service::HELP.to_owned()),
     }
 }
 
@@ -629,21 +634,21 @@ fn dapp_reads(method: &str, now: Timestamp) -> Value {
         "bid_list" => json!([
             {"bid": 0, "offersVnpt": npt(2), "demandsNpt": npt(3), "markup": "50.00%",
              "exchange": "2 vNPT now for 3 NPT time-locked for three years", "status": "open",
-             "fillableUntil": to_the_minute(now + Timestamp::days(3)), "releaseDate": ""},
+             "fillableUntil": now + Timestamp::days(3), "releaseDate": null},
             {"bid": 1, "offersVnpt": npt(10), "demandsNpt": npt(12), "markup": "20.00%",
              "exchange": "10 vNPT now for 12 NPT time-locked for three years", "status": "filled",
-             "fillableUntil": "", "releaseDate": to_the_minute(now + Timestamp::years(3))},
+             "fillableUntil": null, "releaseDate": now + Timestamp::years(3)},
             {"bid": 2, "offersVnpt": npt(1), "demandsNpt": cents(150), "markup": "50.00%",
              "exchange": "1 vNPT now for 1.5 NPT time-locked for three years", "status": "claimed",
-             "fillableUntil": "", "releaseDate": to_the_minute(now - Timestamp::days(1))},
+             "fillableUntil": null, "releaseDate": now - Timestamp::days(1)},
         ]),
         // ponytail: the same answer whatever the amount typed.
         "bid_preview" => json!({
             "exchange": "3 vNPT now for 3.75 NPT time-locked for three years",
             "markup": "25.00%",
-            "depositNpt": npt(0),
+            "deposit": npt(0),
         }),
-        "vault_balance" => json!([{"availableVnpt": npt(4), "largestWithdrawalNpt": npt(3)}]),
+        "vault_balance" => json!({"available": npt(4), "largestWithdrawal": npt(3)}),
         _ => json!([]),
     }
 }

@@ -38,23 +38,39 @@ pub struct Screen {
     pub view: Option<Method>,
 
     pub actions: Vec<Method>,
+
+    /// The methods that only preview an action, which the client calls before
+    /// that action and does not offer by themselves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previews: Vec<Method>,
 }
 
 /// The screen of the dapp of `connection`. Its view is the first of the dapp's
-/// methods that only reads and takes no parameter, if there is one, and its
+/// methods that only reads and takes no parameter, if there is one, its
+/// previews are the methods that another one names as its preview, and its
 /// actions are the others.
 pub fn dapp_screen(connection: &api::ConnectedDapp) -> Screen {
-    let mut actions = connection.methods.clone();
+    let methods = &connection.methods;
+    let is_preview = |method: &Method| {
+        methods
+            .iter()
+            .any(|other| other.preview.as_ref() == Some(&method.name))
+    };
+    let (previews, mut actions): (Vec<_>, Vec<_>) = methods.iter().cloned().partition(is_preview);
     let view = actions
         .iter()
         .position(|method| method.only_reads && method.params.is_empty())
         .map(|index| actions.remove(index));
     Screen {
         name: connection.dapp.clone(),
-        help: format!("What {} can do", connection.dapp),
+        help: connection
+            .help
+            .clone()
+            .unwrap_or_else(|| format!("What {} can do", connection.dapp)),
         dapp: Some(connection.dapp.clone()),
         view,
         actions,
+        previews,
     }
 }
 
@@ -88,6 +104,7 @@ pub fn wallet_screens() -> Vec<Screen> {
         dapp: None,
         view,
         actions,
+        previews: vec![],
     };
     let sent = || {
         MethodResult::Record(vec![
@@ -403,6 +420,7 @@ mod tests {
             type_scripts: vec![],
             methods,
             always_allowed: false,
+            help: None,
         }
     }
 
@@ -427,7 +445,6 @@ mod tests {
         assert_eq!("bid_list", screen.view.unwrap().name);
         let actions = [
             "bid_place",
-            "bid_preview",
             "bid_cancel",
             "bid_claim",
             "vault_balance",
@@ -436,6 +453,7 @@ mod tests {
             "vault_send",
         ];
         assert_eq!(actions.to_vec(), names(&screen.actions));
+        assert_eq!(vec!["bid_preview"], names(&screen.previews));
 
         let screen = dapp_screen(&connected(vault::service::methods()));
         assert_eq!("vault_balance", screen.view.unwrap().name);
@@ -444,6 +462,7 @@ mod tests {
         methods.retain(|method| method.name != "bid_list");
         let screen = dapp_screen(&connected(methods.clone()));
         assert_eq!(None, screen.view);
+        methods.retain(|method| method.name != "bid_preview");
         assert_eq!(methods, screen.actions);
     }
 
@@ -562,6 +581,7 @@ mod tests {
                 "defi_connections",
                 json!([api::ConnectedDapp {
                     always_allowed: true,
+                    help: None,
                     ..connected(vec![])
                 }]),
             ),

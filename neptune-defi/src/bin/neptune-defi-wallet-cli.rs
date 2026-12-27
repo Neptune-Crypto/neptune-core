@@ -339,7 +339,14 @@ impl Client {
             );
         }
         let Some((name, typed)) = typed.split_first() else {
-            for method in methods {
+            let previews: Vec<_> = methods
+                .iter()
+                .filter_map(|method| method.preview.clone())
+                .collect();
+            for method in methods
+                .iter()
+                .filter(|method| !previews.contains(&method.name))
+            {
                 println!("{}", method.usage());
                 println!("    {}", method.help);
             }
@@ -492,7 +499,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
                 println!("  {amount} {what}");
             }
             if !balance.other_coins.is_empty() {
-                println!("Other coins, which only their dapp can spend:");
+                println!("Other coins, which no connected dapp describes:");
             }
             for coins in balance.other_coins {
                 if let Some(description) = coins.description {

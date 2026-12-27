@@ -73,6 +73,7 @@ pub struct BidPreview {
     pub markup: String,
 
     /// The NPT deposited for the vNPT that the account lacks.
+    #[serde(rename = "deposit")]
     pub deposit_npt: RpcNativeCurrencyAmount,
 }
 
@@ -114,10 +115,10 @@ pub struct BidRow {
     pub status: String,
 
     /// Until when the bid can be filled, if it is open.
-    pub fillable_until: Option<String>,
+    pub fillable_until: Option<Timestamp>,
 
     /// When the reward is released, if the bid is filled.
-    pub release_date: Option<String>,
+    pub release_date: Option<Timestamp>,
 }
 
 /// The methods `bid_*`.
@@ -141,8 +142,8 @@ pub(crate) fn methods() -> Vec<Method> {
                 Field::new("exchange", FieldType::Text),
                 Field::new("markup", FieldType::Text),
                 Field::new("status", FieldType::Text),
-                Field::new("fillableUntil", FieldType::Text),
-                Field::new("releaseDate", FieldType::Text),
+                Field::new("fillableUntil", FieldType::Date),
+                Field::new("releaseDate", FieldType::Date),
             ]),
             only_reads: true,
             preview: None,
@@ -153,17 +154,17 @@ pub(crate) fn methods() -> Vec<Method> {
                 "bid_place",
                 "Offer vNPT for half of a block subsidy, time-locked for three years. \
                  NPT is deposited for the vNPT that the account lacks",
-                Field::new("amount", FieldType::Amount),
+                Field::new("amount", FieldType::Amount).of("vNPT"),
             )
         },
         Method {
             name: "bid_preview".to_owned(),
             help: "Show what bid place would offer and get".to_owned(),
-            params: vec![Field::new("amount", FieldType::Amount)],
+            params: vec![Field::new("amount", FieldType::Amount).of("vNPT")],
             result: MethodResult::Record(vec![
                 Field::new("exchange", FieldType::Text),
                 Field::new("markup", FieldType::Text),
-                Field::new("depositNpt", FieldType::Amount),
+                Field::new("deposit", FieldType::Amount).of("NPT"),
             ]),
             only_reads: true,
             preview: None,
@@ -292,7 +293,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
             let fillable_until = last_release_date
                 .ok()
                 .filter(|_| bid.closed.is_none())
-                .map(|last| to_the_minute(last - MINING_REWARD_TIME_LOCK_PERIOD));
+                .map(|last| last - MINING_REWARD_TIME_LOCK_PERIOD);
             let (offered, demanded) = (bid.order.offered_amount(), bid.order.demanded_amount());
             rows.push(BidRow {
                 bid: bid.id.0,
@@ -302,7 +303,7 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
                 demands_npt: bid.order.demanded_amount().into(),
                 status: status.to_owned(),
                 fillable_until,
-                release_date: bid.release_date().map(to_the_minute),
+                release_date: bid.release_date(),
             });
         }
         Ok(rows)

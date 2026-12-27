@@ -311,8 +311,9 @@ pub struct Balance {
     /// what the connected dapps say they hold for the account.
     pub constrained: Vec<Constrained>,
 
-    /// The coins of type scripts that `neptune-core` does not know, by type
-    /// script.
+    /// The coins of type scripts that `neptune-core` does not know and that no
+    /// connected dapp describes, by type script. A dapp that describes its
+    /// coins reports them under `constrained`.
     pub other_coins: Vec<OtherCoins>,
 }
 
@@ -658,6 +659,10 @@ pub struct ConnectedDapp {
     /// The dapp's own methods, in its words.
     pub methods: Vec<Method>,
     pub always_allowed: bool,
+
+    /// What the dapp is for, in its words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
 }
 
 /// One entry of the result of `defi_pending`, the dapps' transactions that
@@ -756,7 +761,16 @@ pub struct RegisterRequest {
     /// The dapp's own methods, for the user's clients to offer.
     #[serde(default)]
     pub methods: Vec<Method>,
+
+    /// What the dapp is for, in one line, which clients show on its screen.
+    #[serde(default)]
+    pub help: Option<String>,
 }
+
+/// The version of the interface between dapps and `neptune-defi-wallet`: the
+/// sessions, the methods `dapp_*` and the descriptions of methods. A change
+/// that a dapp written for an earlier version may not survive raises it.
+pub const DAPP_API_VERSION: u32 = 1;
 
 /// The result of `dapp_register`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -764,6 +778,15 @@ pub struct RegisterRequest {
 pub struct Registered {
     pub account: u32,
     pub network: Network,
+
+    /// [`DAPP_API_VERSION`]. Absent from the answers of earlier wallets, which
+    /// spoke version 1.
+    #[serde(default = "first_version")]
+    pub api_version: u32,
+}
+
+fn first_version() -> u32 {
+    1
 }
 
 /// One entry of the result of `dapp_utxos`, the UTXOs that the dapp can

@@ -171,6 +171,9 @@ struct FormField {
     optional: bool,
     text: String,
 
+    /// The coin that the amount counts, if the parameter names one.
+    unit: Option<String>,
+
     /// Whether the field is a box to tick, for a parameter that is a boolean.
     /// Its text is then `true` or `false`, and Space changes it.
     checkbox: bool,
@@ -178,11 +181,12 @@ struct FormField {
 
 impl FormField {
     fn label(&self) -> String {
-        let optional = if self.optional { " (optional)" } else { "" };
+        let unit = self.unit.as_ref().map(|unit| format!(" ({unit})"));
+        let suffix = unit.unwrap_or_default() + if self.optional { " (optional)" } else { "" };
         match &self.row {
-            None => format!("{}{optional}", words(&self.param)),
+            None => format!("{}{suffix}", words(&self.param)),
             Some((row, name)) => format!(
-                "{} #{} {}{optional}",
+                "{} #{} {}{suffix}",
                 words(&self.param),
                 row + 1,
                 words(name)
@@ -438,6 +442,7 @@ impl App {
                     param: param.name.clone(),
                     row: None,
                     optional: param.optional,
+                    unit: param.unit.clone(),
                     text: match (filled.get(&param.name), field_type) {
                         (Some(Typed::Text(text)), _) => text.clone(),
                         (_, FieldType::Boolean) => "true".to_owned(),
@@ -524,8 +529,9 @@ impl App {
     /// would do, if `method` names one.
     fn preview_of(&self, method: &Method) -> Option<&Method> {
         let name = method.preview.as_ref()?;
-        let actions = &self.screen()?.actions;
-        actions.iter().find(|action| action.name == *name)
+        let screen = self.screen()?;
+        let mut methods = screen.actions.iter().chain(&screen.previews);
+        methods.find(|method| method.name == *name)
     }
 
     /// Hand the app the answer to `request`.
@@ -1274,6 +1280,7 @@ fn row_of(param: &str, fields: &[Field], row: usize) -> Vec<FormField> {
         param: param.to_owned(),
         row: Some((row, field.name.clone())),
         optional: field.optional,
+        unit: field.unit.clone(),
         text: String::new(),
         checkbox: false,
     };
@@ -1766,6 +1773,7 @@ mod tests {
             type_scripts: vec![],
             methods: sofun::service::methods(),
             always_allowed: false,
+            help: None,
         };
         let screens = [wallet_screens(), vec![dapp_screen(&sofun)]].concat();
         let title = " neptune-defi-wallet - RegTest - account 0".to_owned();
@@ -2128,7 +2136,6 @@ mod tests {
         // The bid is highlighted when the screen opens.
         app.handle(key(KeyCode::Tab), now);
         app.handle(key(KeyCode::Down), now);
-        app.handle(key(KeyCode::Down), now);
         assert!(app.handle(key(KeyCode::Enter), now).is_empty());
         let form = app.form.as_ref().unwrap();
         assert_eq!("bid_cancel", form.method.name);
@@ -2207,6 +2214,7 @@ mod tests {
                 type_scripts: vec![],
                 methods: sofun::service::methods(),
                 always_allowed: false,
+                help: None,
             })
         });
         let screens = [wallet_screens(), dapps.collect()].concat();
@@ -2479,13 +2487,14 @@ mod tests {
         let answer = json!({
             "exchange": "10 vNPT now for 12.5 NPT time-locked for three years",
             "markup": "25.00%",
-            "depositNpt": RpcNativeCurrencyAmount::from(NativeCurrencyAmount::coins(0)),
+            "deposit": RpcNativeCurrencyAmount::from(NativeCurrencyAmount::coins(0)),
         });
         let typed = preview.params["params"].clone();
         assert!(app.answered(preview, Ok(answer)).is_empty());
         assert_eq!(Focus::Confirm, app.focus);
         let drawn = drawn(&app).join("\n");
-        assert!(drawn.contains("markup:      25.00%"), "{drawn}");
+        assert!(drawn.contains("markup:        25.00%"), "{drawn}");
+        assert!(drawn.contains("deposit (NPT): 0"), "{drawn}");
         assert!(drawn.contains("10 vNPT now for 12.5 NPT"), "{drawn}");
         let placed = the_call(app.handle(key(KeyCode::Enter), Instant::now()));
         assert_eq!("bid_place", placed.params["method"]);
@@ -2506,8 +2515,8 @@ mod tests {
                 "exchange": "1000.5 vNPT now for 1250.75 NPT time-locked for three years",
                 "markup": "25.01%",
                 "status": "open",
-                "fillableUntil": "2027-01-01 00:00",
-                "releaseDate": "",
+                "fillableUntil": Timestamp::now(),
+                "releaseDate": null,
             })
         };
         open(&mut app, index, json!((0..40).map(row).collect::<Vec<_>>()));
