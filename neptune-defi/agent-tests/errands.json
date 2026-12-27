@@ -1,0 +1,30 @@
+{
+  "bob": [
+    "Offer some of your NPT on SOFuN: place a bid of about 20 NPT, but only if you get at least 10% more back.",
+    "Later, find out whether anyone took your bid.",
+    "Pay carol 3.50 NPT for the pizza she bought you.",
+    "Check how much money you have left, and write down the number."
+  ],
+  "carol": [
+    "Pay alice 4 NPT for coffee.",
+    "You and two friends had dinner: pay dave 6 NPT and erin 6 NPT, in one go if you can.",
+    "Check whether each payment you made has gone through yet, one by one.",
+    "Find your own address, so you could send it to someone who owes you money."
+  ],
+  "erin": [
+    "Place a bid on SOFuN of about 15 NPT, then change your mind and cancel it.",
+    "Pay frank 2.25 NPT for a bus ticket, and this time do not allow lustration.",
+    "Check whether anything is waiting for your approval."
+  ],
+  "frank": [
+    "Make sure your wallet is ready to use before you do anything.",
+    "Pay bob 5 NPT for the taxi.",
+    "Your money is spread over several pieces; join them into one.",
+    "Try to pay carol 1000 NPT (you do not have that much) and see what happens."
+  ],
+  "dave": [
+    "You mine blocks. See how many other computers yours is connected to.",
+    "Look at the SOFuN bids that people placed.",
+    "Pay alice 1.75 NPT for the electricity bill."
+  ]
+}
