@@ -629,7 +629,7 @@ fn sofun(account: u32) -> api::ConnectedDapp {
 }
 
 /// The result of a dapp's method that only reads, `method`.
-fn dapp_reads(method: &str, now: Timestamp) -> Value {
+pub(crate) fn dapp_reads(method: &str, now: Timestamp) -> Value {
     match method {
         "bid_list" => json!([
             {"bid": 0, "offersVnpt": npt(2), "demandsNpt": npt(3), "markup": "50.00%",
@@ -638,9 +638,16 @@ fn dapp_reads(method: &str, now: Timestamp) -> Value {
             {"bid": 1, "offersVnpt": npt(10), "demandsNpt": npt(12), "markup": "20.00%",
              "exchange": "10 vNPT now for 12 NPT time-locked for three years", "status": "filled",
              "fillableUntil": null, "releaseDate": now + Timestamp::years(3)},
+        ]),
+        "bid_history" => json!([
             {"bid": 2, "offersVnpt": npt(1), "demandsNpt": cents(150), "markup": "50.00%",
              "exchange": "1 vNPT now for 1.5 NPT time-locked for three years", "status": "claimed",
              "fillableUntil": null, "releaseDate": now - Timestamp::days(1)},
+        ]),
+        "bid_market" => json!([
+            {"markup": 20.0, "offered": npt(10), "bids": 1},
+            {"markup": 50.0, "offered": npt(12), "bids": 2},
+            {"markup": 150.0, "offered": npt(16), "bids": 3},
         ]),
         // ponytail: the same answer whatever the amount typed.
         "bid_preview" => json!({

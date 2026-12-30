@@ -65,6 +65,9 @@ pub enum FieldType {
     /// `true` or `false`.
     Boolean,
 
+    /// A percentage, as a JSON number: 12.5 is 12.5%. It is shown, never typed.
+    Percent,
+
     /// A list of objects with these fields, none of which is a list itself.
     Rows(Vec<Field>),
 }
@@ -139,6 +142,32 @@ pub enum MethodResult {
 
     /// A list of objects with these fields. A field may be null, or absent.
     Rows(Vec<Field>),
+
+    /// A curve: a list of points, objects whose first field is the horizontal
+    /// coordinate and whose second is the vertical one, in the order of the
+    /// first. A client draws it as a chart, or lists the points.
+    Curve(Vec<Field>),
+}
+
+/// Where a client shows a method that only reads and takes no parameters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Shown {
+    /// As an action, which the user starts.
+    #[default]
+    Action,
+
+    /// Its result, above the actions, as the screen opens.
+    Above,
+
+    /// Its result, below the actions, as the screen opens.
+    Below,
+}
+
+impl Shown {
+    fn is_action(&self) -> bool {
+        *self == Shown::Action
+    }
 }
 
 /// One of a dapp's own methods, which the user's client calls with
@@ -167,6 +196,12 @@ pub struct Method {
     /// reads, takes the same parameters, and answers a [`MethodResult::Record`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
+
+    /// Where a client shows the method. Only a method that only reads and takes
+    /// no parameters is shown otherwise than as an action. A dapp that places
+    /// none of its methods has its first such method shown above the actions.
+    #[serde(default, skip_serializing_if = "Shown::is_action")]
+    pub shown: Shown,
 }
 
 /// What the user typed for one parameter: text, or, for a parameter of type
@@ -235,7 +270,31 @@ impl Method {
             }
             MethodResult::Transaction => &vec![],
             MethodResult::Record(fields) | MethodResult::Rows(fields) => fields,
+            MethodResult::Curve(fields) => {
+                let is_number = |field: Option<&Field>| {
+                    field.is_some_and(|field| {
+                        matches!(
+                            field.field_type,
+                            FieldType::Percent | FieldType::Amount | FieldType::Integer
+                        )
+                    })
+                };
+                if !is_number(fields.first()) || !is_number(fields.get(1)) {
+                    return Err(format!(
+                        "the curve of {} has no two numbers first",
+                        plain(&self.name)
+                    ));
+                }
+                fields
+            }
         };
+        if self.shown != Shown::Action && !(self.only_reads && self.params.is_empty()) {
+            return Err(format!(
+                "the method {} is shown with the screen, but takes parameters or asks \
+                 for a transaction",
+                plain(&self.name)
+            ));
+        }
         check_names([&self.name], false)?;
         for (fields, are_results) in [(&self.params, false), (fields, true)] {
             let inner = fields.iter().map(|field| match &field.field_type {
@@ -271,9 +330,9 @@ fn check_fields(fields: &[Field], are_results: bool) -> Result<(), String> {
             }
         }
         match &field.field_type {
-            FieldType::Date if !are_results => {
+            FieldType::Date | FieldType::Percent if !are_results => {
                 return Err(format!(
-                    "the parameter {} is a date, which is not typed",
+                    "the parameter {} is shown, never typed",
                     field.name
                 ))
             }
@@ -424,7 +483,9 @@ fn read_one(field_type: &FieldType, typed: &str, network: Network) -> Result<Val
             .parse::<bool>()
             .map(|boolean| json!(boolean))
             .map_err(|_| "neither true nor false".to_owned()),
-        FieldType::Date | FieldType::Rows(_) => Err("is not typed as text".to_owned()),
+        FieldType::Date | FieldType::Percent | FieldType::Rows(_) => {
+            Err("is not typed as text".to_owned())
+        }
     }
 }
 
@@ -445,8 +506,193 @@ fn shown(field_type: &FieldType, value: &Value) -> Option<String> {
             .ok()
             .map(|digest| digest.to_hex()),
         FieldType::Boolean => value.as_bool().map(|boolean| boolean.to_string()),
+        FieldType::Percent => value.as_f64().map(|percent| format!("{percent:.2}%")),
         FieldType::Rows(_) => None,
     }
+}
+
+/// `value`, of type `field_type`, as a number to draw: coins for an amount. None
+/// if it is no number.
+fn number(field_type: &FieldType, value: &Value) -> Option<f64> {
+    match field_type {
+        FieldType::Amount => serde_json::from_value::<RpcNativeCurrencyAmount>(value.clone())
+            .ok()
+            .map(|amount| {
+                let coin = NativeCurrencyAmount::coins(1).to_nau() as f64;
+                NativeCurrencyAmount::from(amount).to_nau() as f64 / coin
+            }),
+        FieldType::Integer => value.as_u64().map(|integer| integer as f64),
+        FieldType::Percent => value.as_f64(),
+        _ => None,
+    }
+}
+
+/// `number`, a value of `field`, as a chart's axis labels it: without trailing
+/// zeros, and with its unit or percent sign.
+fn tick_label(field: &Field, number: f64) -> String {
+    // A tick just below zero is labelled 0, not -0.
+    let number = match number.abs() < 0.005 {
+        true => 0.0,
+        false => number,
+    };
+    let digits = format!("{number:.2}");
+    let digits = digits.trim_end_matches('0').trim_end_matches('.');
+    match (&field.field_type, &field.unit) {
+        (FieldType::Percent, _) => format!("{digits}%"),
+        (_, Some(unit)) => format!("{digits} {unit}"),
+        _ => digits.to_owned(),
+    }
+}
+
+/// The smallest round number, 1, 2, 2.5 or 5 times a power of ten, that is at
+/// least `at_least`, which is positive.
+fn round_step(at_least: f64) -> f64 {
+    let power = 10f64.powf(at_least.log10().floor());
+    [1.0, 2.0, 2.5, 5.0, 10.0]
+        .into_iter()
+        .map(|mantissa| mantissa * power)
+        .find(|step| *step >= at_least * (1.0 - 1e-9))
+        .unwrap_or(10.0 * power)
+}
+
+/// The eighths of a character cell, filled from the bottom.
+const EIGHTHS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+/// The rows of a chart, `height` rows high and about `width` columns wide, of the
+/// curve `result`, whose fields are `fields`: from its first point on, the
+/// straight lines between its points. Both axes are labelled at round numbers, as many as
+/// fit. None if there are no points.
+pub fn chart(
+    fields: &[Field],
+    result: &Value,
+    width: usize,
+    height: usize,
+) -> Result<Vec<String>, String> {
+    let (Some(x_field), Some(y_field)) = (fields.first(), fields.get(1)) else {
+        return Err(malformed());
+    };
+    let points = result.as_array().ok_or_else(malformed)?;
+    let points: Vec<(f64, f64)> = points
+        .iter()
+        .map(|point| {
+            let (x, y) = (point.get(&x_field.name)?, point.get(&y_field.name)?);
+            Some((
+                number(&x_field.field_type, x)?,
+                number(&y_field.field_type, y)?,
+            ))
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(malformed)?;
+    let (Some(first), Some(last)) = (points.first(), points.last()) else {
+        return Ok(vec![]);
+    };
+    let height = height.max(2);
+
+    // The vertical axis runs from 0 to a round number, labelled every few rows
+    // at multiples of a round step; of the ways to divide the rows, the one that
+    // ends lowest above the highest point.
+    let y_top = points.iter().map(|point| point.1).fold(0.0, f64::max);
+    let y_top = if y_top > 0.0 { y_top } else { 1.0 };
+    let divisions = [4, 2, 1]
+        .into_iter()
+        .filter(|divisions| height.is_multiple_of(*divisions));
+    let (y_step, divisions) = divisions
+        .map(|divisions| (round_step(y_top / divisions as f64), divisions))
+        .min_by(|a, b| (a.0 * a.1 as f64).total_cmp(&(b.0 * b.1 as f64)))
+        .unwrap_or((y_top, 1));
+    let y_max = y_step * divisions as f64;
+    let rows_per_tick = height / divisions;
+    let margin = (1..=divisions)
+        .map(|tick| tick_label(y_field, y_step * tick as f64).chars().count())
+        .max()
+        .unwrap_or(1);
+    let columns = width.saturating_sub(margin + 2).max(10);
+
+    // The horizontal axis runs a tenth of the curve's span past either end, so
+    // that the first rise and the last step are seen.
+    let pad = match last.0 - first.0 {
+        span if span > 0.0 => span / 10.0,
+        _ => (first.0.abs() / 10.0).max(1.0),
+    };
+    let (start, span) = (first.0 - pad, last.0 - first.0 + 2.0 * pad);
+    let column = |x: f64| (((x - start) / span) * (columns - 1) as f64).round() as usize;
+
+    // The curve's height in each column, in eighths of a cell: none before the
+    // first point, then on the straight line between the points on either
+    // side, then the last point's. The chart is too coarse to show each step,
+    // so it shows the slope.
+    let eighths = |y: f64| y / y_max * (height * 8) as f64;
+    let mut levels = vec![0.0; columns];
+    for (index, level) in levels.iter_mut().enumerate() {
+        let x = start + span * index as f64 / (columns - 1) as f64;
+        let after = points.iter().position(|point| point.0 > x);
+        *level = match after {
+            Some(0) => 0.0,
+            None => eighths(last.1),
+            Some(after) => {
+                let ((x0, y0), (x1, y1)) = (points[after - 1], points[after]);
+                eighths(y0 + (y1 - y0) * (x - x0) / (x1 - x0))
+            }
+        };
+    }
+    let mut rows = vec![];
+    for row in (0..height).rev() {
+        let cells: String = levels
+            .iter()
+            .map(|level| {
+                let eighths = (level - (row * 8) as f64).round().clamp(0.0, 8.0) as usize;
+                match eighths {
+                    0 => ' ',
+                    eighths => EIGHTHS[eighths - 1],
+                }
+            })
+            .collect();
+        // The row whose top is a multiple of the step is labelled with it.
+        let (label, axis) = match (row + 1) % rows_per_tick {
+            0 => (
+                tick_label(y_field, y_step * ((row + 1) / rows_per_tick) as f64),
+                '+',
+            ),
+            _ => (String::new(), '|'),
+        };
+        rows.push(format!("{label:>margin$} {axis}{cells}"));
+    }
+
+    // The horizontal axis is labelled at multiples of a round step, each label
+    // centred under its tick, as many as fit with room between them.
+    let widest = [first.0, last.0]
+        .into_iter()
+        .map(|x| tick_label(x_field, x).chars().count())
+        .max()
+        .unwrap_or(1);
+    let fitting = (columns / (widest + 3)).max(1);
+    let x_step = round_step(span / fitting as f64);
+    let mut axis: Vec<char> = "-".repeat(columns).chars().collect();
+    let mut labels: Vec<char> = " ".repeat(columns + widest).chars().collect();
+    let mut tick = (start / x_step).ceil() * x_step;
+    while tick <= start + span {
+        let at = column(tick).min(columns - 1);
+        let label: Vec<char> = tick_label(x_field, tick).chars().collect();
+        let from = at.saturating_sub(label.len() / 2);
+        let is_clear = labels[from.saturating_sub(1)..(from + label.len() + 1).min(labels.len())]
+            .iter()
+            .all(|cell| *cell == ' ');
+        if is_clear && from + label.len() <= labels.len() {
+            axis[at] = '+';
+            labels[from..from + label.len()].copy_from_slice(&label);
+        }
+        tick += x_step;
+    }
+    let axis: String = axis.into_iter().collect();
+    let labels: String = labels.into_iter().collect();
+    rows.push(format!("{:>margin$} +{axis}", "0"));
+    rows.push(format!("{:margin$}  {}", "", labels.trim_end()));
+    rows.push(format!(
+        "{:margin$}  {:^columns$}",
+        "",
+        words(&x_field.name)
+    ));
+    Ok(rows)
 }
 
 /// The value at `path`, names joined by dots, in `object`.
@@ -534,7 +780,9 @@ pub fn entries(result_type: &MethodResult, result: &Value) -> Result<Vec<Entry>,
     match result_type {
         MethodResult::Transaction => Ok(vec![]),
         MethodResult::Record(fields) => object_entries(fields, result, 0),
-        MethodResult::Rows(fields) => top_rows_entries(fields, result),
+        MethodResult::Rows(fields) | MethodResult::Curve(fields) => {
+            top_rows_entries(fields, result)
+        }
     }
 }
 
@@ -741,6 +989,7 @@ mod tests {
             result,
             only_reads: false,
             preview: None,
+            shown: Shown::Action,
         }
     }
 

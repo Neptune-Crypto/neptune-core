@@ -18,6 +18,7 @@ use super::methods::Field;
 use super::methods::FieldType;
 use super::methods::Method;
 use super::methods::MethodResult;
+use super::methods::Shown;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -37,6 +38,13 @@ pub struct Screen {
     #[serde(default)]
     pub view: Option<Method>,
 
+    /// More methods that the client calls when the screen opens, whose results
+    /// it shows above or below the actions, as each method's
+    /// [`shown`](Method::shown) says, in this order. Unlike the view's, their
+    /// lines are not chosen from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lists: Vec<Method>,
+
     pub actions: Vec<Method>,
 
     /// The methods that only preview an action, which the client calls before
@@ -46,9 +54,11 @@ pub struct Screen {
 }
 
 /// The screen of the dapp of `connection`. Its view is the first of the dapp's
-/// methods that only reads and takes no parameter, if there is one, its
-/// previews are the methods that another one names as its preview, and its
-/// actions are the others.
+/// methods shown above the actions, and its lists are the others shown with the
+/// screen. A dapp that shows none has as its view the first of its methods that
+/// only reads and takes no parameter, if there is one. Its previews are the
+/// methods that another one names as its preview, and its actions are the
+/// others.
 pub fn dapp_screen(connection: &api::ConnectedDapp) -> Screen {
     let methods = &connection.methods;
     let is_preview = |method: &Method| {
@@ -56,11 +66,18 @@ pub fn dapp_screen(connection: &api::ConnectedDapp) -> Screen {
             .iter()
             .any(|other| other.preview.as_ref() == Some(&method.name))
     };
-    let (previews, mut actions): (Vec<_>, Vec<_>) = methods.iter().cloned().partition(is_preview);
-    let view = actions
-        .iter()
-        .position(|method| method.only_reads && method.params.is_empty())
-        .map(|index| actions.remove(index));
+    let (previews, others): (Vec<_>, Vec<_>) = methods.iter().cloned().partition(is_preview);
+    let (mut lists, mut actions): (Vec<_>, Vec<_>) = others
+        .into_iter()
+        .partition(|method| method.shown != Shown::Action);
+    let view = match lists.iter().position(|method| method.shown == Shown::Above) {
+        Some(index) => Some(lists.remove(index)),
+        None if lists.is_empty() => actions
+            .iter()
+            .position(|method| method.only_reads && method.params.is_empty())
+            .map(|index| actions.remove(index)),
+        None => None,
+    };
     Screen {
         name: connection.dapp.clone(),
         help: connection
@@ -69,6 +86,7 @@ pub fn dapp_screen(connection: &api::ConnectedDapp) -> Screen {
             .unwrap_or_else(|| format!("What {} can do", connection.dapp)),
         dapp: Some(connection.dapp.clone()),
         view,
+        lists,
         actions,
         previews,
     }
@@ -97,12 +115,14 @@ pub fn wallet_screens() -> Vec<Screen> {
         result,
         only_reads,
         preview: None,
+        shown: Shown::Action,
     };
     let screen = |name: &str, help: &str, view, actions| Screen {
         name: name.to_owned(),
         help: help.to_owned(),
         dapp: None,
         view,
+        lists: vec![],
         actions,
         previews: vec![],
     };
@@ -435,14 +455,43 @@ mod tests {
         methods.iter().map(|method| method.name.as_str()).collect()
     }
 
-    /// A dapp's view is the first of its methods that only reads and takes no
-    /// parameter, and its actions are the others, in order.
+    /// A dapp that shows methods with the screen has the first shown above the
+    /// actions as its view, and the others shown as its lists, in order; the
+    /// rest are actions, a method that only reads and takes no parameter
+    /// among them.
+    #[test]
+    fn a_dapps_shown_methods_are_its_view_and_lists() {
+        let method = |name: &str, shown| Method {
+            name: name.to_owned(),
+            help: name.to_owned(),
+            params: vec![],
+            result: MethodResult::Rows(vec![]),
+            only_reads: true,
+            preview: None,
+            shown,
+        };
+        let methods = vec![
+            method("balance", Shown::Action),
+            method("history", Shown::Below),
+            method("mine", Shown::Above),
+            method("market", Shown::Above),
+        ];
+        let screen = dapp_screen(&connected(methods));
+        assert_eq!("mine", screen.view.unwrap().name);
+        assert_eq!(vec!["history", "market"], names(&screen.lists));
+        assert_eq!(vec!["balance"], names(&screen.actions));
+    }
+
+    /// A dapp's view is the first of its methods shown above the actions, or,
+    /// if it shows none, the first that only reads and takes no parameter. Its
+    /// actions are the others, in order.
     #[test]
     fn a_dapps_screen_follows_from_its_methods() {
         let sofun = [sofun::service::methods(), vault::service::methods()].concat();
         let screen = dapp_screen(&connected(sofun));
         assert_eq!(Some("sofun"), screen.dapp.as_deref());
         assert_eq!("bid_list", screen.view.unwrap().name);
+        assert_eq!(vec!["bid_market", "bid_history"], names(&screen.lists));
         let actions = [
             "bid_place",
             "bid_cancel",
@@ -457,9 +506,10 @@ mod tests {
 
         let screen = dapp_screen(&connected(vault::service::methods()));
         assert_eq!("vault_balance", screen.view.unwrap().name);
+        assert!(screen.lists.is_empty());
 
         let mut methods = sofun::service::methods();
-        methods.retain(|method| method.name != "bid_list");
+        methods.retain(|method| method.shown == Shown::Action);
         let screen = dapp_screen(&connected(methods.clone()));
         assert_eq!(None, screen.view);
         methods.retain(|method| method.name != "bid_preview");
@@ -616,7 +666,7 @@ mod tests {
             let result = result.unwrap_or(json!({}));
             let text = match &method.result {
                 MethodResult::Record(fields) => show_record(fields, &result),
-                MethodResult::Rows(fields) => show(fields, &result),
+                MethodResult::Rows(fields) | MethodResult::Curve(fields) => show(fields, &result),
                 MethodResult::Transaction => panic!("{} asks for a transaction", method.name),
             };
             let text = text.unwrap_or_else(|error| panic!("{}: {error}", method.name));
@@ -653,7 +703,7 @@ mod tests {
             FieldType::Text => "x".to_owned(),
             FieldType::Hash => hash.clone(),
             FieldType::Boolean => "true".to_owned(),
-            FieldType::Date | FieldType::Rows(_) => unreachable!(),
+            FieldType::Date | FieldType::Percent | FieldType::Rows(_) => unreachable!(),
         };
         for method in every_method() {
             let typed = method.params.iter().map(|param| {

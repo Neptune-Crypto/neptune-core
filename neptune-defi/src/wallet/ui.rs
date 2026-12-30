@@ -42,6 +42,7 @@ use ratatui::text::Line;
 use ratatui::text::Span;
 use ratatui::widgets::Block;
 use ratatui::widgets::Clear;
+use ratatui::widgets::Padding;
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use serde_json::json;
@@ -51,8 +52,10 @@ use zeroize::Zeroizing;
 
 use super::api;
 use super::daemon::Failure;
+use super::methods::chart;
 use super::methods::entries;
 use super::methods::plain;
+use super::methods::show;
 use super::methods::show_record;
 use super::methods::words;
 use super::methods::Entry;
@@ -60,6 +63,7 @@ use super::methods::Field;
 use super::methods::FieldType;
 use super::methods::Method;
 use super::methods::MethodResult;
+use super::methods::Shown;
 use super::methods::Typed;
 use super::screens::Screen;
 use super::session::CallError;
@@ -105,6 +109,10 @@ pub enum Effect {
     /// Put the text on the clipboard.
     Copy(String),
 
+    /// Put the text that the user selected with the mouse, in the last frame
+    /// drawn, on the clipboard; [`selected_text`] reads it.
+    CopySelection,
+
     Quit,
 }
 
@@ -124,6 +132,9 @@ pub struct Request {
 pub enum Purpose {
     /// The view of the open screen.
     View,
+
+    /// The list of this index of the open screen, by its method's name.
+    List(usize, String),
 
     /// An action of the open screen.
     Action(Method),
@@ -200,8 +211,15 @@ impl FormField {
 enum BodyLine {
     Text(String),
 
+    /// A text that says which keys to press, whose key names stand out.
+    Keys(String),
+
     /// The heading of a part of the screen, drawn as in Markdown.
     Heading(String),
+
+    /// A text that is scrolled sideways rather than broken into rows: a line of
+    /// a table or a chart.
+    Wide(String),
 
     /// The entry of this index among the screen's entries.
     Entry(usize),
@@ -230,6 +248,9 @@ pub struct App {
 
     /// The lines of the view's result.
     view: Vec<Entry>,
+
+    /// The result of each of the open screen's lists, once it came.
+    lists: Vec<Option<Value>>,
 
     /// The last action's name, and the lines of its result.
     outcome: Option<(String, Vec<Entry>)>,
@@ -264,6 +285,10 @@ pub struct App {
     /// Whether the user paged away from the line with the focus, which is
     /// then no longer kept in sight.
     paged: bool,
+
+    /// The text that the user selects by dragging the mouse in the body: the
+    /// terminal positions where the drag started and where it is.
+    selection: Option<((u16, u16), (u16, u16))>,
 }
 
 impl App {
@@ -290,6 +315,7 @@ impl App {
             menu: 0,
             focus: Focus::Menu,
             view: vec![],
+            lists: vec![],
             outcome: None,
             highlighted: None,
             action: 0,
@@ -303,6 +329,7 @@ impl App {
             top: 0,
             left: 0,
             paged: false,
+            selection: None,
         }
     }
 
@@ -327,7 +354,9 @@ impl App {
 
     /// What to do first: open the first screen.
     pub fn start(&mut self) -> Vec<Effect> {
-        self.open(0)
+        let effects = self.open(0);
+        self.focus = Focus::Menu;
+        effects
     }
 
     /// The text of the status line.
@@ -371,6 +400,7 @@ impl App {
     fn show(&mut self, index: usize) -> Vec<Effect> {
         self.menu = index;
         self.view.clear();
+        self.lists.clear();
         self.outcome = None;
         self.highlighted = None;
         self.action = 0;
@@ -380,19 +410,26 @@ impl App {
         self.refresh()
     }
 
-    /// Call the open screen's view again.
+    /// Call the open screen's view and lists again.
     fn refresh(&mut self) -> Vec<Effect> {
-        let Some(view) = self.screen().and_then(|screen| screen.view.clone()) else {
+        let Some(screen) = self.screen() else {
             return vec![];
         };
-        let typed = view.filled(self.account, None);
-        match view.read(&typed, self.network) {
-            Ok(params) => vec![self.call(&view, params, Purpose::View)],
-            Err(error) => {
-                self.status = error;
-                vec![]
+        let lists = screen.lists.clone();
+        let mut effects = vec![];
+        if let Some(view) = screen.view.clone() {
+            let typed = view.filled(self.account, None);
+            match view.read(&typed, self.network) {
+                Ok(params) => effects.push(self.call(&view, params, Purpose::View)),
+                Err(error) => self.status = error,
             }
         }
+        self.lists.resize(lists.len(), None);
+        for (index, list) in lists.iter().enumerate() {
+            let purpose = Purpose::List(index, list.name.clone());
+            effects.push(self.call(list, json!({}), purpose));
+        }
+        effects
     }
 
     /// The call of `method`, of the open screen, with `params`.
@@ -555,6 +592,13 @@ impl App {
             Ok(result) => result,
         };
         match request.purpose {
+            Purpose::List(index, name) => {
+                let lists = self.screen().map(|screen| &screen.lists);
+                let list = lists.and_then(|lists| lists.get(index));
+                if list.is_some_and(|list| list.name == name) && index < self.lists.len() {
+                    self.lists[index] = Some(result);
+                }
+            }
             Purpose::View => {
                 if let Some(view) = self.screen().and_then(|screen| screen.view.as_ref()) {
                     match entries(&view.result, &result) {
@@ -675,6 +719,7 @@ impl App {
         match event {
             Event::Key(key) if key.kind == KeyEventKind::Press => {
                 self.status.clear();
+                self.selection = None;
                 if !matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
                     self.paged = false;
                 }
@@ -739,10 +784,14 @@ impl App {
         if control && key.code == KeyCode::Char('c') {
             return self.copy();
         }
+        // Esc goes back one level at a time: to the menu, then to Quit in it,
+        // and from Quit it quits.
         if key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('g')) {
-            // On Quit there is nothing to go back to, so it quits.
             if self.screen().is_none() {
-                return self.quit();
+                return vec![Effect::Quit];
+            }
+            if self.focus == Focus::Menu {
+                return self.show(self.screens.len());
             }
             self.back();
             return vec![];
@@ -802,14 +851,8 @@ impl App {
             (_, KeyCode::Char('q')) if !control => return self.quit(),
             (_, KeyCode::Char('r')) if control => return self.refresh(),
             (_, KeyCode::PageUp | KeyCode::PageDown) => self.page(key.code == KeyCode::PageDown),
-            (Focus::Values, KeyCode::Right) => {
-                let (width, _) = self.body_size();
-                let room = self.widest().saturating_sub(width);
-                self.left = (self.left + SIDE_STEP).min(room);
-            }
-            (Focus::Values, KeyCode::Left) if self.left > 0 => {
-                self.left = self.left.saturating_sub(SIDE_STEP);
-            }
+            (Focus::Values, KeyCode::Right) => self.scroll_sideways(true),
+            (Focus::Values, KeyCode::Left) if self.left > 0 => self.scroll_sideways(false),
             (Focus::Menu, KeyCode::Up | KeyCode::Down) => {
                 let items = self.menu_items();
                 let at = items.iter().position(|item| *item == self.menu);
@@ -923,6 +966,10 @@ impl App {
     }
 
     fn form_key(&mut self, key: KeyEvent, control: bool) -> Vec<Effect> {
+        if let KeyCode::Left | KeyCode::Right = key.code {
+            self.scroll_sideways(key.code == KeyCode::Right);
+            return vec![];
+        }
         let Some(form) = &mut self.form else {
             return vec![];
         };
@@ -1015,23 +1062,53 @@ impl App {
         let layout = Layout::of(self.area);
         let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
         let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        let body = layout.body;
+        let in_body = |column: u16, row: u16| {
+            (
+                column.clamp(body.x, body.right().saturating_sub(1)),
+                row.clamp(body.y, body.bottom().saturating_sub(1)),
+            )
+        };
         match mouse.kind {
             MouseEventKind::ScrollUp => return self.key(up),
             MouseEventKind::ScrollDown => return self.key(down),
             MouseEventKind::Down(MouseButton::Left) => {}
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some((_, head)) = &mut self.selection {
+                    *head = in_body(mouse.column, mouse.row);
+                }
+                return vec![];
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                return match self.selection {
+                    Some((anchor, head)) if anchor != head => vec![Effect::CopySelection],
+                    _ => {
+                        self.selection = None;
+                        vec![]
+                    }
+                };
+            }
             _ => return vec![],
         }
+        self.selection = None;
         let at = (mouse.column, mouse.row).into();
         if layout.menu.contains(at) {
             let row = usize::from(mouse.row - layout.menu.y);
-            return match self.menu_items().get(row) {
-                Some(index) => self.open(*index),
-                None => vec![],
+            // The screen opens, and its item stays selected, as with Enter.
+            let Some(index) = self.menu_items().get(row).copied() else {
+                return vec![];
             };
+            let effects = self.open(index);
+            self.focus = Focus::Menu;
+            return effects;
         }
         if !layout.body.contains(at) {
             return vec![];
         }
+        self.selection = Some(((mouse.column, mouse.row), (mouse.column, mouse.row)));
+        // The column of the line clicked, which the body may show scrolled.
+        let column = usize::from(mouse.column - body.x) + self.left;
+        let width = usize::from(body.width);
         let lines = self.rows(usize::from(layout.body.width));
         let offset = self.offset(&lines, layout.body.height);
         let line = lines.get(offset + usize::from(mouse.row - layout.body.y));
@@ -1048,11 +1125,30 @@ impl App {
                     self.status = "Ctrl+C copies the highlighted value.".to_owned();
                 }
             }
-            Some(BodyLine::Action(index)) => return self.start_action(*index),
+            // Only the button starts the action, not the help beside it.
+            Some(BodyLine::Action(index)) => {
+                let index = *index;
+                let Some(action) = self.screen().and_then(|screen| screen.actions.get(index))
+                else {
+                    return vec![];
+                };
+                let button = button_text(action, width).chars().count();
+                if (2..2 + button).contains(&column) {
+                    self.selection = None;
+                    return self.start_action(index);
+                }
+            }
+            // Only a field's box takes the cursor, not its label.
             Some(BodyLine::Field(index)) => {
+                let index = *index;
                 if let Some(form) = &mut self.form {
-                    form.cursor = *index;
-                    self.focus = Focus::Form;
+                    let (label, field_box) = field_text(&form.fields[index], width);
+                    let start = label.chars().count();
+                    if (start..start + field_box.chars().count()).contains(&column) {
+                        form.cursor = index;
+                        self.focus = Focus::Form;
+                        self.selection = None;
+                    }
                 }
             }
             _ => {}
@@ -1070,6 +1166,9 @@ impl App {
             match line {
                 BodyLine::Text(text) => {
                     rows.extend(wrap(&text, width).into_iter().map(BodyLine::Text))
+                }
+                BodyLine::Keys(text) => {
+                    rows.extend(wrap(&text, width).into_iter().map(BodyLine::Keys))
                 }
                 // An action's help that does not fit beside its button goes on
                 // in rows below it, indented.
@@ -1106,7 +1205,7 @@ impl App {
                     .map(|line| text(plain(&line))),
             );
             lines.push(text(String::new()));
-            lines.push(text(
+            lines.push(BodyLine::Keys(
                 "Enter approves it. Esc leaves it waiting; defi_cancel rejects it.".to_owned(),
             ));
             return lines;
@@ -1115,7 +1214,7 @@ impl App {
             lines.push(text(format!("What {} does:", words(&method.name))));
             lines.extend(preview.iter().map(|line| text(plain(line))));
             lines.push(text(String::new()));
-            lines.push(text(
+            lines.push(BodyLine::Keys(
                 "Enter sends it. Esc goes back to the form.".to_owned(),
             ));
             return lines;
@@ -1139,6 +1238,11 @@ impl App {
             )));
             lines.push(text(String::new()));
             lines.extend((0..form.fields.len()).map(BodyLine::Field));
+            let named = self.named_rows(form);
+            if !named.is_empty() {
+                lines.push(text(String::new()));
+                lines.extend(named.into_iter().map(BodyLine::Entry));
+            }
             lines.push(text(String::new()));
             let rows = form.fields.iter().any(|field| field.row.is_some());
             let more = if rows { "  Ctrl-N another row" } else { "" };
@@ -1146,7 +1250,7 @@ impl App {
                 true => "Enter shows what it does",
                 false => "Enter sends it",
             };
-            lines.push(text(format!("{enter}{more}")));
+            lines.push(BodyLine::Keys(format!("{enter}{more}")));
             return lines;
         }
         let Some(screen) = self.screen() else {
@@ -1154,6 +1258,10 @@ impl App {
         };
         lines.push(text(screen.help.clone()));
         lines.push(text(String::new()));
+        // Among lists, the view, too, says under a heading what it shows.
+        if let (Some(view), false) = (&screen.view, screen.lists.is_empty()) {
+            lines.push(BodyLine::Heading(view.help.clone()));
+        }
         lines.extend((0..self.view.len()).map(BodyLine::Entry));
         if let Some((name, outcome)) = &self.outcome {
             lines.push(text(String::new()));
@@ -1161,12 +1269,98 @@ impl App {
             let first = self.view.len();
             lines.extend((first..first + outcome.len()).map(BodyLine::Entry));
         }
+        lines.extend(self.list_lines(Shown::Above));
         if !screen.actions.is_empty() {
             lines.push(text(String::new()));
             lines.push(BodyLine::Heading("Actions".to_owned()));
             lines.extend((0..screen.actions.len()).map(BodyLine::Action));
         }
+        lines.extend(self.list_lines(Shown::Below));
         lines
+    }
+
+    /// The lines of the open screen's lists that are shown `shown`, each under
+    /// its help as a heading. A curve is drawn as a chart over its points.
+    fn list_lines(&self, shown: Shown) -> Vec<BodyLine> {
+        let Some(screen) = self.screen() else {
+            return vec![];
+        };
+        let width = usize::from(Layout::of(self.area).body.width);
+        let mut lines = vec![];
+        for (list, result) in screen.lists.iter().zip(&self.lists) {
+            if list.shown != shown {
+                continue;
+            }
+            lines.push(BodyLine::Text(String::new()));
+            lines.push(BodyLine::Heading(list.help.clone()));
+            let Some(result) = result else {
+                lines.push(BodyLine::Text("...".to_owned()));
+                continue;
+            };
+            let shown = match &list.result {
+                MethodResult::Transaction => Ok(String::new()),
+                MethodResult::Record(fields) => show_record(fields, result),
+                MethodResult::Rows(fields) => show(fields, result),
+                MethodResult::Curve(fields) => {
+                    chart(fields, result, width, CHART_HEIGHT).and_then(|chart| {
+                        Ok(format!("{}\n\n{}", chart.join("\n"), show(fields, result)?))
+                    })
+                }
+            };
+            let shown = shown.unwrap_or_else(|error| error);
+            let shown = match shown.trim().is_empty() {
+                true => "none".to_owned(),
+                false => shown,
+            };
+            lines.extend(
+                shown
+                    .trim_end()
+                    .lines()
+                    .map(|line| BodyLine::Wide(line.to_owned())),
+            );
+        }
+        lines
+    }
+
+    /// The rows of the view's table that `form` names, after the table's line of
+    /// column names. A row is named if the form fills in a field of the name of
+    /// one of its columns, and every such field holds that column's value.
+    fn named_rows(&self, form: &Form) -> Vec<usize> {
+        let filled = || {
+            let fields = form.fields.iter().filter(|field| field.row.is_none());
+            fields.filter(|field| !field.text.trim().is_empty())
+        };
+        let is_named = |entry: &Entry| {
+            let mut compared = filled()
+                .filter_map(|field| entry.row.get(&field.param).map(|value| (field, value)))
+                .peekable();
+            let holds = |(field, value): (&FormField, &Value)| match value {
+                Value::Number(number) => number.to_string() == field.text.trim(),
+                Value::String(text) => *text == field.text.trim(),
+                _ => false,
+            };
+            entry.table && compared.peek().is_some() && compared.all(holds)
+        };
+        let rows: Vec<usize> = (0..self.view.len())
+            .filter(|index| is_named(&self.view[*index]))
+            .collect();
+        let Some(first) = rows.first() else {
+            return vec![];
+        };
+        let is_header = |entry: &Entry| entry.table && entry.value.is_none();
+        let header = self.view[..*first].iter().rposition(is_header);
+        header.into_iter().chain(rows).collect()
+    }
+
+    /// Scroll the body sideways, to the right if `right`, by [`SIDE_STEP`].
+    fn scroll_sideways(&mut self, right: bool) {
+        if right {
+            let (width, _) = self.body_size();
+            let room = self.widest().saturating_sub(width);
+            self.left = (self.left + SIDE_STEP).min(room);
+        } else {
+            self.left = self.left.saturating_sub(SIDE_STEP);
+        }
     }
 
     /// The first of `lines` shown in a body of the height `height`: the first
@@ -1227,6 +1421,7 @@ impl App {
         let rows = self.rows(width);
         let widths = rows.iter().map(|row| match row {
             BodyLine::Entry(index) => entry_width(*index),
+            BodyLine::Wide(text) => text.chars().count(),
             _ => width,
         });
         widths.max().unwrap_or(0)
@@ -1251,6 +1446,9 @@ impl App {
             _ => self.focus_hints(),
         }
         .to_owned();
+        if self.focus == Focus::Form && self.widest() > width {
+            hints += "  Left/Right scroll";
+        }
         let browsing = matches!(self.focus, Focus::Menu | Focus::Values | Focus::Actions);
         if browsing && self.rows(width).len() > usize::from(height) {
             hints += "  PgUp/PgDn page";
@@ -1261,7 +1459,8 @@ impl App {
     /// The keys that work where the focus is, besides those that scroll.
     fn focus_hints(&self) -> &'static str {
         match self.focus {
-            Focus::Menu => "Up/Down choose  Enter open  q quit",
+            Focus::Menu if self.screen().is_none() => "Esc quits  Enter asks first  Up/Down choose",
+            Focus::Menu => "Up/Down choose  Enter open  Esc Quit  q quit",
             Focus::Values => {
                 "Up/Down highlight  Ctrl+C copy  Tab actions  Ctrl-R refresh  Esc menu"
             }
@@ -1317,6 +1516,12 @@ fn add_row(form: &mut Form) {
 }
 
 /// Where the parts of the screen are.
+/// The free columns between the body's borders and its text.
+const BODY_PADDING: u16 = 1;
+
+/// The rows of a chart, its axis and labels not counted.
+const CHART_HEIGHT: usize = 8;
+
 struct Layout {
     title: Rect,
     menu: Rect,
@@ -1336,7 +1541,9 @@ impl Layout {
         Self {
             title: Rect::new(0, 0, area.width, area.height.min(1)),
             menu: menu_box.inner(inside),
-            body: body_box.inner(inside),
+            // The body keeps a column free beside each border, so that text
+            // does not run into it.
+            body: body_box.inner(Margin::new(1 + BODY_PADDING, 1)),
             status: Rect::new(
                 0,
                 area.height.saturating_sub(1),
@@ -1393,6 +1600,12 @@ pub fn draw(app: &App, frame: &mut Frame) {
     let layout = Layout::of(frame.area());
     let reversed = Style::new().add_modifier(Modifier::REVERSED);
     let bold = Style::new().add_modifier(Modifier::BOLD);
+    // What takes the user elsewhere when clicked is drawn as a link; what does
+    // something here is drawn as a button. Other text does nothing when
+    // clicked.
+    // The menu's items are links, in the links' color but not underlined: a
+    // column of them needs no underline to stand out as one.
+    let link = Style::new().fg(LINK_COLOR);
 
     frame.render_widget(Paragraph::new(app.title.as_str()).style(bold), layout.title);
 
@@ -1409,11 +1622,14 @@ pub fn draw(app: &App, frame: &mut Frame) {
         };
         let marker = if index == app.menu { ">" } else { " " };
         let style = match (index == app.menu, app.focus == Focus::Menu) {
-            (true, true) => reversed,
-            (true, false) => bold,
-            (false, _) => Style::new(),
+            (true, true) => link.add_modifier(Modifier::REVERSED),
+            (true, false) => link.add_modifier(Modifier::BOLD),
+            (false, _) => link,
         };
-        menu.push(Line::styled(format!("{marker}{name}"), style));
+        menu.push(Line::from(vec![
+            Span::raw(marker),
+            Span::styled(name, style),
+        ]));
     }
     let menu_block = Block::bordered().border_set(ASCII).title("Menu");
     frame.render_widget(Paragraph::new(menu).block(menu_block), layout.menu_box);
@@ -1429,11 +1645,13 @@ pub fn draw(app: &App, frame: &mut Frame) {
     let mut shown: Vec<Line> = vec![];
     for line in lines.iter().skip(offset) {
         shown.push(match line {
-            BodyLine::Text(text) => Line::raw(text.clone()),
+            BodyLine::Text(text) | BodyLine::Wide(text) => Line::raw(text.clone()),
+            BodyLine::Keys(text) => keys_line(text),
             BodyLine::Heading(heading) => Line::styled(cut(&format!("## {heading}"), width), bold),
             BodyLine::Entry(index) => {
                 let (label, value) = entry_text(entries[*index], width);
-                let style = match app.highlighted == Some(*index) {
+                let is_highlighted = app.highlighted == Some(*index) && app.focus != Focus::Form;
+                let style = match is_highlighted {
                     true => reversed,
                     false => Style::new(),
                 };
@@ -1444,10 +1662,7 @@ pub fn draw(app: &App, frame: &mut Frame) {
                 // background, so that it stands apart from the values.
                 let action = &actions[*index];
                 // Each action is an item of a list, as in Markdown.
-                let button = cut(
-                    &format!("[ {} ]", words(&action.name)),
-                    width.saturating_sub(2),
-                );
+                let button = button_text(action, width);
                 let room = help_room(action, width);
                 let style = match (app.focus == Focus::Actions, *index == app.action) {
                     (true, true) => Style::new().fg(Color::Black).bg(Color::Yellow).bold(),
@@ -1463,17 +1678,11 @@ pub fn draw(app: &App, frame: &mut Frame) {
                 let Some(form) = &app.form else {
                     continue;
                 };
-                let field = &form.fields[*index];
-                let label = format!("{}: ", field.label());
-                let room = width.saturating_sub(label.chars().count() + 2);
+                let (label, text) = field_text(&form.fields[*index], width);
+                // A field's box is clicked like a button, and drawn as one.
                 let style = match *index == form.cursor {
-                    true => reversed,
-                    false => Style::new(),
-                };
-                let text = match (field.checkbox, field.text.as_str()) {
-                    (true, "true") => "[x]".to_owned(),
-                    (true, _) => "[ ]".to_owned(),
-                    (false, text) => format!("[{}]", fit(text, room)),
+                    true => Style::new().fg(Color::Black).bg(Color::Yellow),
+                    false => Style::new().fg(Color::Black).bg(Color::Gray),
                 };
                 Line::from(vec![Span::raw(label), Span::styled(text, style)])
             }
@@ -1488,7 +1697,10 @@ pub fn draw(app: &App, frame: &mut Frame) {
             false => plain(&screen.name),
         }
     });
-    let mut body_block = Block::bordered().border_set(ASCII).title(title);
+    let mut body_block = Block::bordered()
+        .border_set(ASCII)
+        .padding(Padding::horizontal(BODY_PADDING))
+        .title(title);
     // The top border says which way there is more to see. The bottom one may
     // be under a long status.
     let more_left = app.left > 0;
@@ -1528,9 +1740,128 @@ pub fn draw(app: &App, frame: &mut Frame) {
         layout.status.width,
         height,
     );
-    let rows: Vec<Line> = rows.into_iter().map(Line::raw).collect();
+    let rows: Vec<Line> = rows.iter().map(|row| keys_line(row)).collect();
     frame.render_widget(Clear, area);
     frame.render_widget(Paragraph::new(rows), area);
+
+    let buffer = frame.buffer_mut();
+    for (x, y) in selected_cells(app, buffer.area) {
+        buffer[(x, y)].modifier.insert(Modifier::REVERSED);
+    }
+}
+
+/// The cells of the body that the selection covers, row by row: from where the
+/// drag started to where it is, in reading order.
+fn selected_cells(app: &App, area: Rect) -> Vec<(u16, u16)> {
+    let Some((anchor, head)) = app.selection else {
+        return vec![];
+    };
+    let body = Layout::of(area).body;
+    let (start, end) = match (anchor.1, anchor.0) <= (head.1, head.0) {
+        true => (anchor, head),
+        false => (head, anchor),
+    };
+    let mut cells = vec![];
+    for y in start.1..=end.1 {
+        let first = if y == start.1 { start.0 } else { body.x };
+        let last = if y == end.1 { end.0 } else { body.right() - 1 };
+        cells.extend((first..=last).map(|x| (x, y)));
+    }
+    cells
+}
+
+/// The text of `buffer`, the last frame drawn of `app`, that the selection
+/// covers: its rows without the spaces at their ends.
+pub fn selected_text(app: &App, buffer: &Buffer) -> String {
+    let cells = selected_cells(app, buffer.area);
+    let mut rows: Vec<String> = vec![];
+    let mut row = None;
+    for (x, y) in cells {
+        if row != Some(y) {
+            rows.push(String::new());
+            row = Some(y);
+        }
+        // A lustration link's first cell holds the whole word inside escape
+        // sequences; the cells after it hold the rest of the word.
+        let symbol = buffer[(x, y)].symbol();
+        let shown = match symbol.strip_prefix("\x1b]8;;") {
+            Some(link) => link
+                .split('\x07')
+                .nth(1)
+                .and_then(|word| word.chars().next()),
+            None => None,
+        };
+        match shown {
+            Some(letter) => rows.last_mut().unwrap().push(letter),
+            None => rows.last_mut().unwrap().push_str(symbol),
+        }
+    }
+    let rows: Vec<&str> = rows.iter().map(|row| row.trim_end()).collect();
+    rows.join("\n")
+}
+
+/// The button of `action` in a body `width` wide.
+fn button_text(action: &Method, width: usize) -> String {
+    cut(
+        &format!("[ {} ]", words(&action.name)),
+        width.saturating_sub(2),
+    )
+}
+
+/// The label of `field` and its box, in a body `width` wide.
+fn field_text(field: &FormField, width: usize) -> (String, String) {
+    let label = format!("{}: ", field.label());
+    let room = width.saturating_sub(label.chars().count() + 2);
+    let text = match (field.checkbox, field.text.as_str()) {
+        (true, "true") => "[x]".to_owned(),
+        (true, _) => "[ ]".to_owned(),
+        (false, text) => format!("[{}]", fit(text, room)),
+    };
+    (label, text)
+}
+
+/// How what takes the user elsewhere when clicked is drawn.
+const LINK: Style = Style::new()
+    .fg(LINK_COLOR)
+    .add_modifier(Modifier::UNDERLINED);
+
+/// The color of what takes the user elsewhere when clicked.
+const LINK_COLOR: Color = Color::LightBlue;
+
+/// The names of keys that the client's own texts tell the user to press.
+const KEY_NAMES: [&str; 15] = [
+    "Enter",
+    "Esc",
+    "Tab",
+    "Shift-Tab",
+    "Space",
+    "Backspace",
+    "Up/Down",
+    "Left/Right",
+    "PgUp/PgDn",
+    "Ctrl+C",
+    "Ctrl-G",
+    "Ctrl-N",
+    "Ctrl-R",
+    "Ctrl-U",
+    "q",
+];
+
+/// `text` as a line in which the names of keys stand out.
+fn keys_line(text: &str) -> Line<'static> {
+    let key = Style::new().fg(Color::Cyan).bold();
+    let mut spans = vec![];
+    for word in text.split_inclusive(' ') {
+        let name = word.trim_end_matches([' ', '.', ',', ';', ':']);
+        match KEY_NAMES.contains(&name) {
+            true => {
+                spans.push(Span::styled(name.to_owned(), key));
+                spans.push(Span::raw(word[name.len()..].to_owned()));
+            }
+            false => spans.push(Span::raw(word.to_owned())),
+        }
+    }
+    Line::from(spans)
 }
 
 /// The width beside the button of `action`, in a body `width` wide, for the
@@ -1655,6 +1986,9 @@ pub fn link_lustration(buffer: &mut Buffer) {
                 .set_diff_option(CellDiffOption::ForcedWidth(width));
             for skipped in x + 1..x + width.get() {
                 buffer[(skipped, y)].set_diff_option(CellDiffOption::Skip);
+            }
+            for linked in x..x + width.get() {
+                buffer[(linked, y)].set_style(LINK);
             }
             at = end;
         }
@@ -1789,7 +2123,13 @@ mod tests {
     }
 
     /// The call among `effects`, which must be the only effect.
+    /// The one call among `effects` but those of a screen's lists.
     fn the_call(effects: Vec<Effect>) -> Request {
+        let is_list = |effect: &Effect| matches!(effect, Effect::Call(request) if matches!(request.purpose, Purpose::List(..)));
+        let effects: Vec<Effect> = effects
+            .into_iter()
+            .filter(|effect| !is_list(effect))
+            .collect();
         match <[Effect; 1]>::try_from(effects) {
             Ok([Effect::Call(request)]) => *request,
             other => panic!("not one call: {other:?}"),
@@ -1856,6 +2196,23 @@ mod tests {
         app.handle(Event::Mouse(mouse), at)
     }
 
+    fn frame(app: &App) -> Buffer {
+        let mut terminal =
+            Terminal::new(TestBackend::new(app.area.width, app.area.height)).unwrap();
+        terminal.draw(|frame| draw(app, frame)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn mouse(app: &mut App, kind: MouseEventKind, (column, row): (u16, u16)) -> Vec<Effect> {
+        let event = MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle(Event::Mouse(event), Instant::now())
+    }
+
     fn drawn(app: &App) -> Vec<String> {
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal.draw(|frame| draw(app, frame)).unwrap();
@@ -1893,20 +2250,20 @@ mod tests {
         let expected = [
             " neptune-defi-wallet - RegTest - account 0                                      ",
             "+Menu--------------++Balance - account 0---------------------------------------+",
-            "| Overview         ||What the account holds                                    |",
+            "| Overview         || What the account holds                                   |",
             "| Accounts         ||                                                          |",
-            "|>Balance          ||available:   12                                           |",
-            "| Send             ||unconfirmed: 1                                            |",
-            "| History          ||constrained:                                              |",
-            "| Approvals        ||  none                                                    |",
-            "| Dapps            ||other coins:                                              |",
-            "|   sofun          ||  description  type script hash                           |",
-            "| Quit             ||  12.5 vNPT    00000000000000000000...00000000000000000000|",
+            "|>Balance          || available:   12                                          |",
+            "| Send             || unconfirmed: 1                                           |",
+            "| History          || constrained:                                             |",
+            "| Approvals        ||   none                                                   |",
+            "| Dapps            || other coins:                                             |",
+            "|   sofun          ||   description  type script hash                          |",
+            "| Quit             ||   12.5 vNPT    0000000000000000000...0000000000000000000 |",
             "|                  ||                                                          |",
-            "|                  ||## Actions                                                |",
-            "|                  ||- [ receiving address ]  Show an address to receive a     |",
-            "|                  ||    payment                                               |",
-            "|                  ||- [ consolidate ]  Join the account's UTXOs into one      |",
+            "|                  || ## Actions                                               |",
+            "|                  || - [ receiving address ]  Show an address to receive a    |",
+            "|                  ||     payment                                              |",
+            "|                  || - [ consolidate ]  Join the account's UTXOs into one     |",
         ];
         let blank =
             "|                  ||                                                          |";
@@ -2169,7 +2526,7 @@ mod tests {
         assert_eq!(Focus::Approval, app.focus);
         let drawn = drawn(&app).concat();
         for line in pending_lines(&pending) {
-            assert!(drawn.contains(cut(&line, 58).as_str()), "{line}");
+            assert!(drawn.contains(cut(&line, 56).as_str()), "{line}");
         }
         let approve = the_call(app.handle(key(KeyCode::Enter), now));
         assert_eq!("defi_approve", approve.method);
@@ -2365,28 +2722,38 @@ mod tests {
         assert_eq!(Focus::Menu, app.focus);
     }
 
-    /// Esc, Ctrl-G beside it, and `q` ask to quit when Quit is selected, and
-    /// Esc and Ctrl-G only then; Enter then quits, and any other key stays.
+    /// Esc, and Ctrl-G beside it, go back one level at a time: from a form to
+    /// the values, to the menu, to Quit, and from Quit they quit. `q` asks to
+    /// quit from anywhere, and Enter then quits.
     #[test]
-    fn esc_on_quit_asks_to_quit() {
-        let escapes = [(key(KeyCode::Esc), false), (control('g'), false)];
-        for (escape, anywhere) in escapes.into_iter().chain([(key(KeyCode::Char('q')), true)]) {
-            let mut elsewhere = app();
-            elsewhere.focus = Focus::Menu;
-            elsewhere.handle(escape.clone(), Instant::now());
-            let quits = elsewhere.handle(key(KeyCode::Enter), Instant::now());
-            assert_eq!(anywhere, quits == [Effect::Quit]);
+    fn esc_goes_back_to_quit_and_quits() {
+        for escape in [key(KeyCode::Esc), control('g')] {
             let mut app = app();
-            app.menu = app.screens.len();
-            app.focus = Focus::Menu;
-            assert!(app.handle(escape.clone(), Instant::now()).is_empty());
-            assert!(app.status.starts_with("Quit?"), "{}", app.status);
-            assert!(app.handle(key(KeyCode::Down), Instant::now()).is_empty());
-            assert_eq!(app.screens.len(), app.menu);
-            assert!(app.handle(escape, Instant::now()).is_empty());
-            let quits = app.handle(key(KeyCode::Enter), Instant::now());
-            assert_eq!(vec![Effect::Quit], quits);
+            let index = screen(&app, "Balance");
+            open(&mut app, index, balance());
+            app.focus = Focus::Actions;
+            assert!(app.start_action(1).is_empty());
+            assert_eq!(Focus::Form, app.focus);
+            let press = |app: &mut App| app.handle(escape.clone(), Instant::now());
+            for expected in [Focus::Values, Focus::Menu] {
+                assert!(press(&mut app).is_empty());
+                assert_eq!(expected, app.focus);
+                assert_eq!(index, app.menu);
+            }
+            assert!(press(&mut app).is_empty());
+            assert_eq!((Focus::Menu, app.screens.len()), (app.focus, app.menu));
+            assert!(app.hints().starts_with("Esc quits"), "{}", app.hints());
+            assert_eq!(vec![Effect::Quit], press(&mut app));
         }
+
+        let mut app = app();
+        app.focus = Focus::Values;
+        assert!(app
+            .handle(key(KeyCode::Char('q')), Instant::now())
+            .is_empty());
+        assert!(app.status.starts_with("Quit?"), "{}", app.status);
+        let quits = app.handle(key(KeyCode::Enter), Instant::now());
+        assert_eq!(vec![Effect::Quit], quits);
     }
 
     /// The `ui` opens on the Overview, which calls `defi_status`.
@@ -2396,6 +2763,7 @@ mod tests {
         let request = the_call(app.start());
         assert_eq!("defi_status", request.method);
         assert_eq!("Overview", app.screens[app.menu].name);
+        assert_eq!(Focus::Menu, app.focus);
     }
 
     /// The menu lists the dapps under Dapps: at most ten, the ones opened most
@@ -2452,6 +2820,93 @@ mod tests {
         assert_eq!("dapp-11", app.screens[app.menu].name);
     }
 
+    /// The SOFuN screen shows the account's bids, then the market as a chart
+    /// above the actions, then the past bids below them.
+    #[test]
+    fn the_market_is_charted_above_the_actions_and_past_bids_below() {
+        let mut app = app();
+        app.area = Rect::new(0, 0, 100, 60);
+        let index = screen(&app, "sofun");
+        let effects = app.open(index);
+        let now = Timestamp::now();
+        for effect in effects {
+            let Effect::Call(request) = effect else {
+                panic!("{effect:?}");
+            };
+            let method = request.params["method"].as_str().unwrap();
+            let result = crate::wallet::mock::dapp_reads(method, now);
+            app.answered(*request, Ok(result));
+        }
+        let buffer = frame(&app);
+        let rows: Vec<String> = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect()
+            })
+            .collect();
+        let text = rows.join("\n");
+        let at = |needle: &str| {
+            let at = text.find(needle);
+            at.unwrap_or_else(|| panic!("no {needle} in\n{text}"))
+        };
+        assert!(at("## Your bids") < at("10 vNPT now for 12 NPT"));
+        assert!(at("10 vNPT now for 12 NPT") < at("Market"));
+        assert!(at("Market") < at("20 vNPT +"));
+        assert!(at("20 vNPT +") < at("Actions"));
+        assert!(at("Actions") < at("past bids"));
+        assert!(at("past bids") < at("1 vNPT now for 1.5 NPT"));
+        assert!(!text[..at("Actions")].contains("%  claimed"), "{text}");
+
+        // The vertical axis is labelled at round amounts, up to the first above
+        // the highest point, 16 vNPT. The row under 15 vNPT is filled from the
+        // last point on, and the row under 20 only partly.
+        let labels = ["20 vNPT +", "15 vNPT +", "10 vNPT +", "  5 vNPT +", "  0 +"];
+        assert!(labels.windows(2).all(|pair| at(pair[0]) < at(pair[1])));
+        let row_of = |needle: &str| &rows[text[..at(needle)].matches('\n').count()];
+        let cells = |row: &str| {
+            row.split(" +")
+                .nth(1)
+                .unwrap()
+                .trim_end_matches('|')
+                .to_owned()
+        };
+        assert!(cells(row_of("15 vNPT +")).trim_end().ends_with('█'));
+        assert!(!cells(row_of("20 vNPT +")).contains('█'));
+
+        // The horizontal axis is labelled at round markups.
+        for label in ["20%", "40%", "100%", "140%"] {
+            assert!(at("0 +") < at(label), "{label}");
+        }
+    }
+
+    /// A click on a menu item opens its screen, and the item stays selected.
+    #[test]
+    fn a_click_on_the_menu_opens_the_screen_and_selects_its_item() {
+        let mut app = app();
+        app.start();
+        let menu = Layout::of(app.area).menu;
+        let row = app
+            .menu_items()
+            .iter()
+            .position(|index| {
+                app.screens
+                    .get(*index)
+                    .is_some_and(|screen| screen.name == "History")
+            })
+            .unwrap();
+        let effects = mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            (menu.x + 2, menu.y + row as u16),
+        );
+        assert_eq!(Purpose::View, the_call(effects).purpose);
+        assert_eq!(
+            ("History", Focus::Menu),
+            (app.screens[app.menu].name.as_str(), app.focus)
+        );
+    }
+
     /// A text is broken between words into rows of the width, and a word
     /// wider than a row is broken inside.
     #[test]
@@ -2499,6 +2954,128 @@ mod tests {
         let placed = the_call(app.handle(key(KeyCode::Enter), Instant::now()));
         assert_eq!("bid_place", placed.params["method"]);
         assert_eq!(typed, placed.params["params"]);
+    }
+
+    /// The names of keys stand out in a text that says which to press, and the
+    /// punctuation after them and the other words do not.
+    #[test]
+    fn key_names_stand_out() {
+        let line = keys_line("Enter approves it. Esc leaves it waiting");
+        let styled: Vec<(&str, bool)> = line
+            .spans
+            .iter()
+            .map(|span| (span.content.as_ref(), span.style != Style::new()))
+            .collect();
+        assert_eq!(
+            vec![
+                ("Enter", true),
+                (" ", false),
+                ("approves ", false),
+                ("it. ", false),
+                ("Esc", true),
+                (" ", false),
+                ("leaves ", false),
+                ("it ", false),
+                ("waiting", false),
+            ],
+            styled
+        );
+    }
+
+    /// Clicking an action's button starts it; clicking the help beside it does
+    /// nothing.
+    #[test]
+    fn only_the_button_starts_an_action() {
+        let mut app = app();
+        let index = screen(&app, "Balance");
+        open(&mut app, index, balance());
+        let body = Layout::of(app.area).body;
+        let lines = app.rows(usize::from(body.width));
+        let line = lines.iter().position(|line| *line == BodyLine::Action(0));
+        let row = body.y + u16::try_from(line.unwrap()).unwrap();
+        let left = MouseEventKind::Down(MouseButton::Left);
+        assert!(mouse(&mut app, left, (body.x + 40, row)).is_empty());
+        assert!(app.form.is_none());
+        let request = the_call(mouse(&mut app, left, (body.x + 3, row)));
+        assert_eq!("defi_receivingAddress", request.method);
+    }
+
+    /// Dragging the mouse over the body selects the text it covers, which is
+    /// copied when the button is let go; a click selects nothing.
+    #[test]
+    fn a_drag_copies_the_text_it_covers() {
+        let mut app = app();
+        let index = screen(&app, "Balance");
+        open(&mut app, index, balance());
+        let body = Layout::of(app.area).body;
+        let row = body.y + 2;
+        let (down, drag, up) = (
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Drag(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        );
+        assert!(mouse(&mut app, down, (body.x, row)).is_empty());
+        assert!(mouse(&mut app, drag, (body.x + 14, row + 1)).is_empty());
+        assert_eq!(
+            vec![Effect::CopySelection],
+            mouse(&mut app, up, (body.x + 14, row + 1))
+        );
+        let buffer = frame(&app);
+        assert_eq!(
+            "available:   12\nunconfirmed: 1",
+            selected_text(&app, &buffer)
+        );
+        assert!(buffer[(body.x, row)].modifier.contains(Modifier::REVERSED));
+
+        assert!(app.handle(key(KeyCode::Down), Instant::now()).len() <= 1);
+        assert_eq!(None, app.selection);
+        assert!(mouse(&mut app, down, (body.x, row)).is_empty());
+        assert!(mouse(&mut app, up, (body.x, row)).is_empty());
+        assert_eq!(None, app.selection);
+    }
+
+    /// The menu's items take the user to their screens, so they are drawn in
+    /// the links' color, though not underlined.
+    #[test]
+    fn the_menu_items_are_links() {
+        let app = app();
+        let menu = Layout::of(app.area).menu;
+        let buffer = frame(&app);
+        let cell = &buffer[(menu.x + 1, menu.y + 1)];
+        assert_eq!(Some(LINK_COLOR), cell.style().fg);
+        assert!(!cell.modifier.contains(Modifier::UNDERLINED));
+    }
+
+    /// A form shows the row of the view that its fields name, under the
+    /// table's column names, and no row while they name none. A form opened on
+    /// a highlighted row names it.
+    #[test]
+    fn a_form_shows_the_row_it_names() {
+        let mut app = app();
+        let index = screen(&app, "sofun");
+        let bids = json!([
+            { "bid": 156, "exchange": "15 vNPT now for 64 NPT", "status": "open" },
+            { "bid": 157, "exchange": "3 vNPT now for 64 NPT", "status": "cancelled" },
+        ]);
+        open(&mut app, index, bids);
+        let actions = &app.screens[index].actions;
+        let cancel = actions.iter().position(|a| a.name == "bid_cancel").unwrap();
+        assert!(app.start_action(cancel).is_empty());
+        let shown = |app: &App| drawn(app).join("\n");
+        // The form is filled from the highlighted row, the first.
+        let drawn = shown(&app);
+        assert!(drawn.contains("bid  exchange"), "{drawn}");
+        assert!(drawn.contains("156  15 vNPT now for 64 NPT"), "{drawn}");
+        assert!(!drawn.contains("157"), "{drawn}");
+
+        app.handle(control('u'), Instant::now());
+        assert!(!shown(&app).contains("exchange"), "{}", shown(&app));
+        app.type_text("157");
+        let drawn = shown(&app);
+        assert!(drawn.contains("157  3 vNPT now for 64 NPT"), "{drawn}");
+        assert!(!drawn.contains("156"), "{drawn}");
+        app.handle(key(KeyCode::Backspace), Instant::now());
+        assert!(!shown(&app).contains("exchange"), "{}", shown(&app));
     }
 
     /// A table wider than the body scrolls sideways with Left and Right, and a

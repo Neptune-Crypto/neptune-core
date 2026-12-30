@@ -31,6 +31,7 @@ use neptune_defi::wallet::ui::Effect;
 use neptune_primitives::data_directory::DataDirectory;
 use neptune_primitives::network::Network;
 use neptune_rpc_api::model::common::RpcNativeCurrencyAmount;
+use ratatui::buffer::Buffer;
 use ratatui::crossterm::event;
 use ratatui::crossterm::event::DisableBracketedPaste;
 use ratatui::crossterm::event::DisableMouseCapture;
@@ -384,6 +385,12 @@ impl Client {
         let result = self.ask_dapp(&request).await?;
         match method.result {
             MethodResult::Rows(fields) => print!("{}", methods::show(&fields, &result)?),
+            MethodResult::Curve(fields) => {
+                for row in methods::chart(&fields, &result, 72, 8)? {
+                    println!("{row}");
+                }
+                print!("\n{}", methods::show(&fields, &result)?)
+            }
             MethodResult::Record(fields) => print!("{}", methods::show_record(&fields, &result)?),
             MethodResult::Transaction => {
                 let api::Asked { id } = serde_json::from_value(result)?;
@@ -793,11 +800,18 @@ async fn ui_loop(
     mut app: App,
 ) -> Result<(), Box<dyn Error>> {
     let mut clipboard = Clipboard::new();
+    // The last frame drawn, from which a selection is copied.
+    let mut last_frame = Buffer::empty(Rect::default());
     let mut effects = VecDeque::from(app.start());
     loop {
         match effects.pop_front() {
             Some(Effect::Quit) => return Ok(()),
             Some(Effect::Copy(text)) => {
+                let done = clipboard.copy(&text, &mut stdout());
+                app.set_status(done);
+            }
+            Some(Effect::CopySelection) => {
+                let text = ui::selected_text(&app, &last_frame);
                 let done = clipboard.copy(&text, &mut stdout());
                 app.set_status(done);
             }
@@ -819,10 +833,13 @@ async fn ui_loop(
                     match tokio::time::timeout(QUICK_ANSWER, &mut call).await {
                         Ok(answer) => answer,
                         Err(_) => {
-                            terminal.draw(|frame| {
-                                ui::draw(&app, frame);
-                                ui::link_lustration(frame.buffer_mut());
-                            })?;
+                            last_frame = terminal
+                                .draw(|frame| {
+                                    ui::draw(&app, frame);
+                                    ui::link_lustration(frame.buffer_mut());
+                                })?
+                                .buffer
+                                .clone();
                             call.await
                         }
                     }
@@ -830,10 +847,13 @@ async fn ui_loop(
                 effects.extend(app.answered(*request, answer));
             }
             None => {
-                terminal.draw(|frame| {
-                    ui::draw(&app, frame);
-                    ui::link_lustration(frame.buffer_mut());
-                })?;
+                last_frame = terminal
+                    .draw(|frame| {
+                        ui::draw(&app, frame);
+                        ui::link_lustration(frame.buffer_mut());
+                    })?
+                    .buffer
+                    .clone();
                 let event = tokio::task::block_in_place(event::read)?;
                 effects.extend(app.handle(event, Instant::now()));
             }

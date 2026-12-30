@@ -8,9 +8,13 @@ use clap::Parser;
 use neptune_cash::api::export::GlobalStateLock;
 use neptune_cash::application::config::cli_args::Args;
 use neptune_consensus::block::Block;
+use neptune_primitives::data_directory::DataDirectory;
 use neptune_primitives::network::Network;
 use neptune_rpc_api::api::ops::Namespace;
 use neptune_rpc_client::http::HttpClient;
+use neptune_wallet::secret_key_material::SecretKeyMaterial;
+use neptune_wallet::wallet_file::WalletFile;
+use neptune_wallet::wallet_file::WalletFileContext;
 use tokio::net::TcpListener;
 
 pub const NETWORK: Network = Network::RegTest;
@@ -42,6 +46,30 @@ pub async fn start_node() -> (HttpClient, GlobalStateLock) {
 /// A node as [`start_node`] starts it, with the command-line flags `flags`
 /// as well.
 pub async fn start_node_with_flags(flags: &[&str]) -> (HttpClient, GlobalStateLock) {
+    start(flags, None).await
+}
+
+/// A node as [`start_node`] starts it, whose wallet is that of the 18-word
+/// `phrase`, as `neptune-cli import-seed-phrase` makes it.
+#[allow(
+    dead_code,
+    reason = "not every test binary starts a node from a phrase"
+)]
+pub async fn start_node_from_phrase(phrase: &str) -> (HttpClient, GlobalStateLock) {
+    let secret = SecretKeyMaterial::from_phrase(phrase.split_whitespace()).unwrap();
+    start_node_with_secret(secret).await
+}
+
+/// A node as [`start_node`] starts it, whose wallet is that of `secret`.
+#[allow(
+    dead_code,
+    reason = "not every test binary starts a node from a secret"
+)]
+pub async fn start_node_with_secret(secret: SecretKeyMaterial) -> (HttpClient, GlobalStateLock) {
+    start(&[], Some(secret)).await
+}
+
+async fn start(flags: &[&str], secret: Option<SecretKeyMaterial>) -> (HttpClient, GlobalStateLock) {
     let mut args = Args::parse_from(["neptune-core"].iter().chain(flags));
     args.network = NETWORK;
     args.peer_port = free_port().await;
@@ -66,6 +94,13 @@ pub async fn start_node_with_flags(flags: &[&str]) -> (HttpClient, GlobalStateLo
             .join("neptune-defi-tests")
             .join(format!("{:016x}", rand::random::<u64>())),
     );
+    if let Some(secret) = secret {
+        let data_directory = DataDirectory::get(args.data_dir.clone(), NETWORK).unwrap();
+        let wallet_directory = data_directory.wallet_directory_path();
+        std::fs::create_dir_all(&wallet_directory).unwrap();
+        let wallet_file = WalletFileContext::wallet_secret_path(&wallet_directory);
+        WalletFile::new(secret).save_to_disk(&wallet_file).unwrap();
+    }
 
     let mut main_loop = neptune_cash::initialize(args, None).await.unwrap();
     let state = main_loop.global_state_lock();

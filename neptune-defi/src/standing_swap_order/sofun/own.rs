@@ -171,6 +171,11 @@ pub struct Bids {
 }
 
 impl Bids {
+    /// The bids that are open, whoever placed them.
+    pub fn open(&self) -> impl Iterator<Item = &Bid> {
+        self.bids.values().filter(|bid| bid.closed.is_none())
+    }
+
     /// The bids made with one of `keys`, where `keys[i]` are an account's at
     /// index `i`. Each comes with its index, in the order in which they were
     /// placed.

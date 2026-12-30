@@ -33,7 +33,12 @@ A method's description is a JSON object:
   - `"transaction"`: the method asks for a transaction and answers
     `{"id": <digest>}`;
   - `{"record": [<field>, ...]}`: one object with these fields;
-  - `{"rows": [<field>, ...]}`: a list of objects with these fields.
+  - `{"rows": [<field>, ...]}`: a list of objects with these fields;
+  - `{"curve": [<field>, ...]}`: a list of points, objects with these fields,
+    in the order of the first. The first two fields are the point's horizontal
+    and vertical coordinates, and are of type `percent`, `amount` or `integer`.
+    A client draws a chart of the straight lines between the points, which
+    need not show each point exactly, and lists the points under it.
 - `onlyReads` is true if and only if the method asks for no transaction. It
   cannot be true of a method whose result is a transaction. While the user
   always allows the dapp, every other method needs the password.
@@ -42,6 +47,9 @@ A method's description is a JSON object:
   record. A client calls it with the parameters that the user typed, shows its
   answer, and calls this method only if the user confirms. A method that some
   method names as its preview is not offered by itself.
+- `shown`, if present, is `"above"` or `"below"`, and says that a client calls
+  the method when the screen opens and shows its result above or below the
+  actions. Only a method that only reads and takes no parameter may have it.
 
 A field is `{"name": ..., "type": ..., "optional": true|false, "unit": ...}`,
 of one of these types:
@@ -53,6 +61,7 @@ of one of these types:
 | `integer` | a number from 0 to 2^64 - 1 | digits | digits |
 | `text` | a string | anything | the text |
 | `date` | milliseconds since 1970 | cannot be typed | the date, to the minute |
+| `percent` | a number: `12.5` is 12.5% | cannot be typed | the percentage, to 2 decimals |
 | `hash` | 80 hex digits | hex | hex |
 | `boolean` | `true` or `false` | a box to tick, which starts ticked | `true` or `false` |
 | `{"rows": [<field>, ...]}` | a list of objects | the fields of each row | a table |
@@ -81,11 +90,21 @@ exceeds these limits:
 The dapp's screen is named after the dapp, says what the dapp registered as
 its `help`, and lists its methods:
 
-- the *view* is the first method that only reads and takes no parameter, if
-  there is one. A client calls it when the screen opens, and shows its result;
+- the *view* is the first method shown `above`. If the dapp shows no method,
+  it is the first method that only reads and takes no parameter, if there is
+  one. A client calls it when the screen opens, and shows its result first. Its
+  rows can be highlighted, as said below;
+- the *lists* are the other methods shown `above` or `below`. A client calls
+  them when the screen opens, and shows each result under the method's `help`
+  as a heading: those shown `above` after the view, and those shown `below`
+  after the actions, in the order registered;
 - every other method is an *action*, in the order registered, except those that
   are another's preview. The user picks one, fills in its parameters, and
   starts it.
+
+`neptune-sofun` shows its open and filled bids as the view, then the market as
+a curve, both above the actions, and its cancelled and claimed bids below
+them.
 
 A client fills in some parameters for the user, who may change them:
 

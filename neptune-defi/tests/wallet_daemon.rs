@@ -42,6 +42,7 @@ use neptune_defi::standing_swap_order::sofun::own::BidKeys;
 use neptune_defi::standing_swap_order::sofun::plugin::Outcome;
 use neptune_defi::standing_swap_order::sofun::plugin::SofunPlugin;
 use neptune_defi::standing_swap_order::sofun::service::BidRow;
+use neptune_defi::standing_swap_order::sofun::service::MarketPoint;
 use neptune_defi::standing_swap_order::sofun::Sofun;
 use neptune_defi::standing_swap_order::sofun::SofunParams;
 use neptune_defi::standing_swap_order::sofun::NUM_GRID_POINTS;
@@ -73,6 +74,7 @@ use neptune_defi::wallet::keys::StoredNode;
 use neptune_defi::wallet::methods::to_the_minute;
 use neptune_defi::wallet::methods::Method;
 use neptune_defi::wallet::methods::MethodResult;
+use neptune_defi::wallet::methods::Shown;
 use neptune_defi::wallet::scan::Scanner;
 use neptune_defi::wallet::screens::wallet_screens;
 use neptune_defi::wallet::screens::Screen;
@@ -98,6 +100,7 @@ use neptune_wallet::address::generation_address::GenerationSpendingKey;
 use neptune_wallet::transaction_details::TransactionDetails;
 use neptune_wallet::transaction_output::TxOutput;
 use neptune_wallet::unlocked_utxo::UnlockedUtxo;
+use neptune_wallet::wallet_entropy::WalletEntropy;
 use num_traits::CheckedSub;
 use serde_json::json;
 use serde_json::Value;
@@ -116,6 +119,8 @@ use tokio::sync::watch;
 use common::free_port;
 use common::mine_block;
 use common::start_node;
+use common::start_node_from_phrase;
+use common::start_node_with_secret;
 use common::NETWORK;
 
 mod common;
@@ -123,6 +128,10 @@ mod common;
 const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon \
     abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
     abandon abandon abandon abandon abandon art";
+
+/// BIP-39's test vector for 24 bytes of `0x7f`.
+const EIGHTEEN_WORDS: &str = "legal winner thank year wave sausage worth useful legal winner \
+    thank year wave sausage worth useful legal will";
 
 const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -158,8 +167,24 @@ struct Setup {
 
 impl Setup {
     async fn new() -> Self {
-        let (_, mut state) = start_node().await;
-        for _ in 0..4 {
+        Self::on(start_node().await.1, 4).await
+    }
+
+    /// A setup whose node's wallet is that of the 18-word `phrase`.
+    async fn from_phrase(phrase: &str) -> Self {
+        Self::on(start_node_from_phrase(phrase).await.1, 4).await
+    }
+
+    /// A setup whose node's wallet is the devnet wallet, which holds premine
+    /// UTXO 0, on a chain of the genesis block alone.
+    async fn premine_holder() -> Self {
+        let secret = WalletEntropy::devnet_wallet().into();
+        Self::on(start_node_with_secret(secret).await.1, 0).await
+    }
+
+    /// The setup of the node with state `state`, once it mined `blocks` blocks.
+    async fn on(mut state: GlobalStateLock, blocks: usize) -> Self {
+        for _ in 0..blocks {
             mine_block(&mut state).await;
         }
         let (data_dir, rpc) = {
@@ -539,14 +564,17 @@ async fn an_imported_phrase_is_opened_by_its_password() {
     let user = Programs::new(&setup).await;
     let import = ["--import-phrase"];
 
+    // The phrase is typed one word per line.
+    let lines = PHRASE.split_whitespace().collect::<Vec<_>>().join("\n");
+    let unchecked = ["abandon"; 24].join("\n");
     for (input, reason) in [
-        (format!("{PHRASE}\none\nother\n"), "passwords differ"),
-        (format!("abandon {PHRASE}\n\n\n"), "24 words"),
+        (format!("{lines}\none\nother\n"), "passwords differ"),
+        (format!("{unchecked}\n\n\n"), "checksum"),
     ] {
         let (success, error) = user.run_wallet(&import, &input).await;
         assert!(!success && error.contains(reason), "{error}");
     }
-    let typed = format!("{PHRASE}\nsecret\nsecret\n");
+    let typed = format!("{lines}\nsecret\nsecret\n");
     let (success, output) = user.run_wallet(&import, &typed).await;
     assert!(success, "{output}");
     let (success, error) = user.run_wallet(&import, &typed).await;
@@ -781,6 +809,37 @@ async fn forward(listener: TcpListener, node: SocketAddr, is_open: watch::Receiv
     }
 }
 
+/// The premine is liquid for `neptune-defi-wallet`. The devnet wallet, whose
+/// only UTXO is premine UTXO 0, has all of it available and none constrained,
+/// since its release date is past, and spends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_premine_is_liquid() {
+    let setup = Setup::premine_holder().await;
+    let driver = Driver::new(Accounts::single(setup.scanner()), 10);
+    let mut wallet = InProcess::new(&setup, driver, setup.data_dir.join("state")).await;
+    wallet.follow().await;
+    let premine = Block::premine_utxos()[0].clone();
+    assert!(premine.release_date().unwrap() < Timestamp::now());
+
+    let balance = wallet.balance().await;
+    assert_eq!(premine.get_native_currency_amount(), balance.available.0);
+    let unconstrained = |row: &api::Constrained| row.amount.0 == npt(0);
+    assert!(balance.constrained.iter().all(unconstrained), "{balance:?}");
+
+    wallet.start_prover();
+    let id = wallet.send().await;
+    setup.wait_for_mempool(1).await;
+    setup.mine_mempool().await;
+    eventually("the send is confirmed", || async {
+        let transactions = wallet.transactions().await;
+        let is_confirmed = |(sent, status): &(Digest, TransactionStatus)| {
+            *sent == id && matches!(status, TransactionStatus::Confirmed { .. })
+        };
+        transactions.iter().any(is_confirmed).then_some(())
+    })
+    .await;
+}
+
 /// A queued transaction and one that is being proven can be cancelled, which
 /// makes their inputs available again and sends neither; the transaction after
 /// them is sent.
@@ -967,12 +1026,14 @@ async fn the_screens_are_the_wallets_and_those_of_the_dapps_connected() {
         result: MethodResult::Rows(vec![]),
         only_reads: true,
         preview: None,
+        shown: Shown::Action,
     };
     let act = Method {
         name: "act".to_owned(),
         result: MethodResult::Transaction,
         only_reads: false,
         preview: None,
+        shown: Shown::Action,
         ..list.clone()
     };
     let registration = api::RegisterRequest {
@@ -1004,6 +1065,7 @@ async fn the_screens_are_the_wallets_and_those_of_the_dapps_connected() {
         help: format!("What {dapp} can do"),
         dapp: Some(dapp.to_owned()),
         view,
+        lists: vec![],
         actions,
         previews: vec![],
     };
@@ -2191,7 +2253,10 @@ struct Bidder {
 
 impl Bidder {
     async fn new() -> Self {
-        let setup = Setup::new().await;
+        Self::on(Setup::new().await).await
+    }
+
+    async fn on(setup: Setup) -> Self {
         let driver = Driver::new(Accounts::single(setup.scanner()), 10);
         let mut wallet = InProcess::new(&setup, driver, setup.data_dir.join("state")).await;
         wallet.name = WALLET.to_owned();
@@ -2241,13 +2306,19 @@ impl Bidder {
         let [pending] = self.wallet.pending().await.try_into().unwrap();
         let approval = json!([pending.id, pending.mast_hash]);
         let _: api::Sent = self.wallet.ok("defi_approve", approval).await;
+        self.confirm(pending.id).await;
+    }
+
+    /// Have the node mine the one transaction in its mempool, `id`, and wait
+    /// until the wallet sees it confirmed.
+    async fn confirm(&self, id: Digest) {
         self.setup.wait_for_mempool(1).await;
         self.setup.mine_mempool().await;
         self.service.notify();
         eventually("the transaction is confirmed", || async {
             let transactions = self.wallet.transactions().await;
-            let is_confirmed = |(id, status): &(Digest, TransactionStatus)| {
-                *id == pending.id && matches!(status, TransactionStatus::Confirmed { .. })
+            let is_confirmed = |(sent, status): &(Digest, TransactionStatus)| {
+                *sent == id && matches!(status, TransactionStatus::Confirmed { .. })
             };
             transactions.iter().any(is_confirmed).then_some(())
         })
@@ -2376,6 +2447,107 @@ impl Bidder {
         self.node.set_coinbase_tx(Some(coinbase)).await.unwrap();
         self.mine().await;
     }
+
+    /// Have the node mine a bid of the account's at `index`, of 5 vNPT, whose
+    /// first release date is past, and return it. `neptune-sofun` places no
+    /// such bid, since a release date is at least the mining reward's time
+    /// lock away, and a block may be dated only a minute ahead.
+    async fn place_released_bid(&self, index: u32) -> StandingSwapOrder<Sofun> {
+        let token_file = api::token_path(&self.setup.data_dir, service::DAPP, 0);
+        let plugins = self.setup.plugins();
+        let dapp = Dapp::open(&plugins, WALLET, service::DAPP, 0, token_file)
+            .await
+            .unwrap();
+        let key: api::DappKey = dapp.ok("dapp_key", json!([index])).await;
+        let image: api::HashLockImage = dapp.ok("dapp_hashLock", json!([0, index])).await;
+        let keys = BidKeys::new(key.key, &image.image);
+        let order = StandingSwapOrder::<Sofun>::new(
+            npt(5),
+            SofunParams {
+                d_zero: Timestamp::now() - Timestamp::days(1),
+                epoch: 0,
+            },
+            keys.seed,
+            keys.hash_lock.post_image,
+            keys.reward_lock_script_hash,
+            keys.reward_receiver_preimage.hash(),
+        )
+        .unwrap();
+        let vault = VaultAnnouncement {
+            sender_randomness: rand::random(),
+            receiver_preimage: rand::random(),
+            utxo: Vault::vnpt().vault_utxo(npt(5)),
+        };
+        let vault_output = UtxoTriple {
+            utxo: vault.utxo.clone(),
+            sender_randomness: vault.sender_randomness,
+            receiver_digest: vault.receiver_preimage.hash(),
+        };
+        let announcements = vec![order.announce(&Sofun::asset_pair()), vault.announcement()];
+        self.mine_with(None, vec![order.order_utxo(), vault_output], announcements)
+            .await;
+        order
+    }
+
+    /// Have the node mine a block that fills `order`, the bid `bid`, at its
+    /// first grid point.
+    async fn fill_by_hand(&self, order: &StandingSwapOrder<Sofun>, bid: u64) {
+        let bought = UtxoTriple {
+            utxo: Utxo::new(Digest::default(), vec![Vault::vnpt().token(npt(5))]),
+            sender_randomness: rand::random(),
+            receiver_digest: rand::random(),
+        };
+        let paid = vec![order.reward(0).unwrap(), bought];
+        self.mine_with(Some((order, OrderId(bid))), paid, vec![])
+            .await;
+    }
+
+    /// Claim the released reward of `order`, the bid `bid`, which gains the
+    /// account the demanded amount less the fee, and pays no one else. A second
+    /// claim is refused. The NPT claimed is a UTXO without a time lock or other
+    /// coins, no longer constrained. Return the amount claimed.
+    async fn claim(&self, order: &StandingSwapOrder<Sofun>, bid: u64) -> NativeCurrencyAmount {
+        let claim = json!([bid]);
+        eventually("neptune-defi-wallet catches up", || async {
+            self.ask("bid_claim", claim.clone()).await.ok()
+        })
+        .await;
+        let [pending] = self.wallet.pending().await.try_into().unwrap();
+        let summary = &pending.summary;
+        let gained = order.demanded_amount().checked_sub(&summary.fee.0).unwrap();
+        assert_eq!(-gained.to_nau(), summary.net_npt.0.to_nau());
+        assert!(leaving(summary).is_empty());
+        self.approve().await;
+        eventually("the claim is seen", || async {
+            let error = self.ask("bid_claim", claim.clone()).await.err()?;
+            error.contains("claimed already").then_some(())
+        })
+        .await;
+
+        let history: api::History = self.wallet.ok("defi_history", json!([])).await;
+        let claimed = history.received.iter().find(|row| row.amount.0 == gained);
+        let claimed = claimed.unwrap();
+        assert!(claimed.release_date.is_none() && claimed.other_coins.is_empty());
+        let balance = self.wallet.balance().await;
+        let won = format!("won by bid {bid};");
+        let is_won = |row: &api::Constrained| row.what.contains(&won);
+        assert!(!balance.constrained.iter().any(is_won), "{balance:?}");
+        gained
+    }
+
+    /// Spend `claimed`, the NPT that a claim gained, in a send of more than all
+    /// the rest that is available, and have it confirmed.
+    ///
+    /// One transaction spends only so many inputs, so the account must have few
+    /// besides.
+    async fn spend_claimed(&self, claimed: NativeCurrencyAmount) {
+        let balance = self.wallet.balance().await;
+        let rest = balance.available.0.checked_sub(&claimed).unwrap();
+        let amount = (rest + npt(1)).to_nau().to_string();
+        let payments = json!([{ "address": elsewhere(), "amount": amount }]);
+        let sent: api::Sent = self.wallet.ok("defi_send", json!([payments])).await;
+        self.confirm(sent.id).await;
+    }
 }
 
 /// What `service` answers `neptune-defi-wallet`, or why it refuses.
@@ -2390,8 +2562,32 @@ async fn ask_service<R: serde::de::DeserializeOwned>(
         .map_err(|failure| failure.to_string())
 }
 
+/// All of the account's bids: those `bid_list` shows, and the past ones, in the
+/// order in which they were placed.
 async fn list(service: &VaultService<HttpClient>) -> Result<Vec<BidRow>, String> {
-    ask_service(service, "bid_list", json!([])).await
+    let mut bids: Vec<BidRow> = ask_service(service, "bid_list", json!([])).await?;
+    bids.extend(ask_service::<Vec<BidRow>>(service, "bid_history", json!([])).await?);
+    bids.sort_by_key(|bid| bid.bid);
+    Ok(bids)
+}
+
+/// The statuses of the bids that `bid_list` shows, and of the past ones.
+async fn active_and_past(service: &VaultService<HttpClient>) -> (Vec<String>, Vec<String>) {
+    let statuses = |bids: Vec<BidRow>| bids.into_iter().map(|bid| bid.status).collect();
+    let active = ask_service(service, "bid_list", json!([])).await.unwrap();
+    let past = ask_service(service, "bid_history", json!([]))
+        .await
+        .unwrap();
+    (statuses(active), statuses(past))
+}
+
+/// The market's points: the vNPT offered, cumulative, and the bids counted.
+async fn market(service: &VaultService<HttpClient>) -> Vec<(NativeCurrencyAmount, u64)> {
+    let points: Vec<MarketPoint> = ask_service(service, "bid_market", json!([])).await.unwrap();
+    points
+        .into_iter()
+        .map(|point| (point.offered.0, point.bids))
+        .collect()
 }
 
 /// A bid spends the account's vNPT and deposits NPT for the rest. Cancelling
@@ -2433,6 +2629,9 @@ async fn bids_are_placed_cancelled_filled_and_found_again() {
     assert_eq!("2\n", next_index());
     bidder.approve().await;
     let second = bidder.bids(&["open", "open"]).await[1].bid;
+    // The market counts the bid that offers more first.
+    let both = vec![(npt(10), 1), (npt(13), 2)];
+    assert_eq!(both, market(&bidder.service).await);
 
     let error = bidder.ask("bid_claim", json!([second])).await.unwrap_err();
     assert!(error.contains("not filled"), "{error}");
@@ -2448,6 +2647,9 @@ async fn bids_are_placed_cancelled_filled_and_found_again() {
     assert!(leaving(&pending.summary).is_empty());
     bidder.approve().await;
     bidder.bids(&["open", "cancelled"]).await;
+    let active_and_cancelled = (vec!["open".to_owned()], vec!["cancelled".to_owned()]);
+    assert_eq!(active_and_cancelled, active_and_past(&bidder.service).await);
+    assert_eq!(vec![(npt(10), 1)], market(&bidder.service).await);
     let error = bidder.ask("bid_cancel", json!([second])).await.unwrap_err();
     assert!(error.contains("cancelled already"), "{error}");
 
@@ -2458,6 +2660,9 @@ async fn bids_are_placed_cancelled_filled_and_found_again() {
     let earliest = Timestamp::now() + MINING_REWARD_TIME_LOCK_PERIOD;
     bidder.mine().await;
     let bids = bidder.bids(&["filled", "cancelled"]).await;
+    let filled_and_cancelled = (vec!["filled".to_owned()], vec!["cancelled".to_owned()]);
+    assert_eq!(filled_and_cancelled, active_and_past(&bidder.service).await);
+    assert!(market(&bidder.service).await.is_empty());
     let release_date = to_the_minute(bids[0].release_date.unwrap());
     let order = composer.book().get(id).unwrap().order;
     let mut grid = (0..NUM_GRID_POINTS).map(|k| order.release_date(k).unwrap());
@@ -2496,73 +2701,58 @@ async fn bids_are_placed_cancelled_filled_and_found_again() {
     assert_eq!("102\n", next_index());
 }
 
-/// The reward of a filled bid is claimed once it is released, and once only.
+/// The reward of a filled bid is claimed once it is released, and once only,
+/// and the NPT claimed is liquid: available, and spent by a send.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_released_reward_is_claimed_once() {
     let bidder = Bidder::new().await;
     bidder.bids(&[]).await;
-
-    // A bid of the account's whose first release date is past, which
-    // `neptune-sofun` places none of.
-    let token_file = api::token_path(&bidder.setup.data_dir, service::DAPP, 0);
-    let plugins = bidder.setup.plugins();
-    let dapp = Dapp::open(&plugins, WALLET, service::DAPP, 0, token_file)
-        .await
-        .unwrap();
-    let key: api::DappKey = dapp.ok("dapp_key", json!([0])).await;
-    let image: api::HashLockImage = dapp.ok("dapp_hashLock", json!([0, 0])).await;
-    let keys = BidKeys::new(key.key, &image.image);
-    let order = StandingSwapOrder::<Sofun>::new(
-        npt(5),
-        SofunParams {
-            d_zero: Timestamp::now() - Timestamp::days(1),
-            epoch: 0,
-        },
-        keys.seed,
-        keys.hash_lock.post_image,
-        keys.reward_lock_script_hash,
-        keys.reward_receiver_preimage.hash(),
-    )
-    .unwrap();
-    let vault = VaultAnnouncement {
-        sender_randomness: rand::random(),
-        receiver_preimage: rand::random(),
-        utxo: Vault::vnpt().vault_utxo(npt(5)),
-    };
-    let vault_output = UtxoTriple {
-        utxo: vault.utxo.clone(),
-        sender_randomness: vault.sender_randomness,
-        receiver_digest: vault.receiver_preimage.hash(),
-    };
-    let announcements = vec![order.announce(&Sofun::asset_pair()), vault.announcement()];
-    bidder
-        .mine_with(None, vec![order.order_utxo(), vault_output], announcements)
-        .await;
+    let order = bidder.place_released_bid(0).await;
     let [bid] = bidder.bids(&["open"]).await.try_into().unwrap();
-    let bought = UtxoTriple {
-        utxo: Utxo::new(Digest::default(), vec![Vault::vnpt().token(npt(5))]),
-        sender_randomness: rand::random(),
-        receiver_digest: rand::random(),
-    };
-    let paid = vec![order.reward(0).unwrap(), bought];
-    let filled = Some((&order, OrderId(bid.bid)));
-    bidder.mine_with(filled, paid, vec![]).await;
+    bidder.fill_by_hand(&order, bid.bid).await;
     bidder.bids(&["filled"]).await;
-
-    let claim = json!([bid.bid]);
-    eventually("neptune-defi-wallet catches up", || async {
-        bidder.ask("bid_claim", claim.clone()).await.ok()
-    })
-    .await;
-    let [pending] = bidder.wallet.pending().await.try_into().unwrap();
-    let summary = &pending.summary;
-    let gained = order.demanded_amount().checked_sub(&summary.fee.0).unwrap();
-    assert_eq!(-gained.to_nau(), summary.net_npt.0.to_nau());
-    assert!(leaving(summary).is_empty());
-    bidder.approve().await;
+    let claimed = bidder.claim(&order, bid.bid).await;
     bidder.bids(&["claimed"]).await;
-    let error = bidder.ask("bid_claim", claim).await.unwrap_err();
-    assert!(error.contains("claimed already"), "{error}");
+    bidder.spend_claimed(claimed).await;
+}
+
+/// A `neptune-core` wallet imported from 18 words bids with `neptune-sofun`
+/// from start to finish. Its node mines the coins that the account deposits
+/// and bids. A composer fills the bid, whose reward cannot be claimed before its
+/// release date. A bid of the account's whose release date is past is filled
+/// and its reward claimed.
+#[tokio::test(flavor = "multi_thread")]
+async fn eighteen_words_bid_and_claim_from_start_to_finish() {
+    let bidder = Bidder::on(Setup::from_phrase(EIGHTEEN_WORDS).await).await;
+    bidder.bids(&[]).await;
+    let nau = |amount| npt(amount).to_nau().to_string();
+    bidder.ask("vault_deposit", json!([nau(4)])).await.unwrap();
+    bidder.approve().await;
+    bidder.ask("bid_place", json!([nau(10)])).await.unwrap();
+    bidder.approve().await;
+    let [placed] = bidder.bids(&["open"]).await.try_into().unwrap();
+
+    let composer = SofunPlugin::new(bidder.node.clone(), NETWORK, 10, Some(0.0)).await;
+    let filling = composer
+        .unwrap()
+        .on_event(&Event::Lagged(0), ready(Ok(elsewhere())))
+        .await;
+    assert_eq!(Ok(Outcome::Filling(OrderId(placed.bid))), filling);
+    bidder.mine().await;
+    let [filled] = bidder.bids(&["filled"]).await.try_into().unwrap();
+    let release_date = to_the_minute(filled.release_date.unwrap());
+    let error = bidder
+        .ask("bid_claim", json!([placed.bid]))
+        .await
+        .unwrap_err();
+    assert!(error.contains(&release_date), "{error}");
+
+    let order = bidder.place_released_bid(1).await;
+    let released = bidder.bids(&["filled", "open"]).await[1].bid;
+    bidder.fill_by_hand(&order, released).await;
+    bidder.bids(&["filled", "filled"]).await;
+    bidder.claim(&order, released).await;
+    bidder.bids(&["filled", "claimed"]).await;
 }
 
 /// The user deposits, withdraws and reads the balance with the commands that

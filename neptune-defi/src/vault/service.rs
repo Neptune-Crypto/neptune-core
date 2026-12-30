@@ -61,6 +61,7 @@ use crate::wallet::methods::Field;
 use crate::wallet::methods::FieldType;
 use crate::wallet::methods::Method;
 use crate::wallet::methods::MethodResult;
+use crate::wallet::methods::Shown;
 use crate::wallet::session::Answerer;
 use crate::wallet::session::Asker;
 use crate::wallet::session::CallError;
@@ -136,6 +137,7 @@ pub(crate) fn methods() -> Vec<Method> {
         result: MethodResult::Transaction,
         only_reads: false,
         preview: None,
+        shown: Shown::Action,
     };
     vec![
         Method {
@@ -148,6 +150,7 @@ pub(crate) fn methods() -> Vec<Method> {
             ]),
             only_reads: true,
             preview: None,
+            shown: Shown::Action,
         },
         asks(
             "vault_deposit",
@@ -340,8 +343,8 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
         let registration = api::RegisterRequest {
             dapp: DAPP.to_owned(),
             type_scripts: vec![self.vault.hash()],
-            // The bids come first, so that a client shows the list of them as
-            // the dapp's screen.
+            // The bids come first, so that their actions are offered before
+            // the vault's.
             methods: [sofun::service::methods(), methods()].concat(),
             help: Some(HELP.to_owned()),
         };

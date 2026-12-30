@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use neptune_consensus::block::Block;
 use neptune_consensus::transaction::announcement::Announcement;
 use neptune_consensus::transaction::utxo::Utxo;
 use neptune_consensus::type_scripts::known_type_scripts::is_known_type_script;
@@ -43,6 +44,17 @@ const KEY_TYPES: [KeyType; 4] = [
 /// The key types whose ML-DSA variants the scanner derives for an account of
 /// a 24-word phrase, the only ones such an account has.
 const ML_DSA_KEY_TYPES: [KeyType; 2] = [KeyType::Generation, KeyType::ViewingAddress];
+
+/// The number of generation keys, from index 0, that may have received a
+/// premine UTXO, as in `neptune-core`'s wallet.
+const NUM_PREMINE_KEYS: u64 = 10;
+
+/// Every network, in the order of their IDs.
+fn networks() -> impl Iterator<Item = Network> {
+    [Network::Main, Network::TestnetMock, Network::RegTest]
+        .into_iter()
+        .chain((0..=u8::MAX).map(Network::Testnet))
+}
 
 /// The public key of an account's signing key at an index.
 pub type PublicKeys = Box<dyn Fn(u64) -> PublicKey + Send + Sync>;
@@ -376,6 +388,7 @@ impl Scanner {
                 )
             })
             .unwrap_or_default();
+        let premined = self.premine_utxos(block);
         self.derive_keys();
 
         // A UTXO with an invalid coin of a type script that `neptune-core`
@@ -389,6 +402,7 @@ impl Scanner {
             .map(|(_, _, incoming)| incoming)
             .chain(guessed)
             .chain(composed)
+            .chain(premined)
             .filter(|incoming| known_coins_are_valid(&incoming.utxo))
             .map(|incoming| (incoming.addition_record(), incoming))
             .collect();
@@ -418,6 +432,50 @@ impl Scanner {
 
         ScannedBlock { found, spent }
     }
+
+    /// The premine UTXOs of the wallet's that `block` creates, if it is a
+    /// genesis block, for an 18-word phrase.
+    ///
+    /// A premine UTXO has no announcement. Its lock script is that of a
+    /// generation key at an index below [`NUM_PREMINE_KEYS`], and its sender
+    /// randomness is that of the network. The scanner does not know the
+    /// network, so it takes every network's sender randomness that gives an
+    /// addition record of the block.
+    // ponytail: up to 259 commitments per premine UTXO of the wallet's, once,
+    // at the genesis block; give the scanner the network if that ever matters.
+    fn premine_utxos(&mut self, block: &ObservedBlock) -> Vec<IncomingUtxo> {
+        if !block.id.height.is_genesis() || self.public_keys.is_some() {
+            return vec![];
+        }
+        let outputs: HashSet<_> = block.outputs.iter().collect();
+        let mut found = vec![];
+        for index in 0..NUM_PREMINE_KEYS {
+            let key = self
+                .seed_manager
+                .spending_key(KeyType::Generation, index)
+                .expect("the seed manager derives receiving-address keys");
+            let lock_script_hash = key.lock_script_hash();
+            for utxo in Block::premine_utxos() {
+                if utxo.lock_script_hash() != lock_script_hash {
+                    continue;
+                }
+                let incoming = networks()
+                    .map(|network| IncomingUtxo {
+                        utxo: utxo.clone(),
+                        sender_randomness: Block::premine_sender_randomness(network),
+                        receiver_preimage: key.privacy_preimage(),
+                        is_guesser_fee: false,
+                    })
+                    .find(|incoming| outputs.contains(&incoming.addition_record()));
+                if let Some(incoming) = incoming {
+                    let used = self.used.entry(KeyType::Generation).or_default();
+                    *used = (*used).max(index + 1);
+                    found.push(incoming);
+                }
+            }
+        }
+        found
+    }
 }
 
 #[cfg(test)]
@@ -429,7 +487,9 @@ pub(crate) mod tests {
     use neptune_mutator_set::commit;
     use neptune_primitives::block_height::BlockHeight;
     use neptune_primitives::timestamp::Timestamp;
+    use neptune_wallet::secret_key_material::SecretKeyMaterial;
     use neptune_wallet::utxo_notification::UtxoNotificationPayload;
+    use neptune_wallet::wallet_entropy::WalletEntropy;
 
     use super::*;
     use crate::chain::BlockId;
@@ -550,6 +610,35 @@ pub(crate) mod tests {
     /// leafs, and not one locked by a key's own hash lock, which its keys
     /// cannot spend; it widens its window as it finds UTXOs; and it notices
     /// the spend of a UTXO it tracks.
+    /// The devnet wallet finds premine UTXO 0 in the genesis block of every
+    /// network, whose sender randomness differs, and uses its key's index.
+    /// Another 18-word phrase finds no premine UTXO.
+    #[test]
+    fn the_premine_holder_finds_its_premine_utxo() {
+        for network in [Network::Main, Network::RegTest, Network::Testnet(17)] {
+            let genesis = Block::genesis(network);
+            let block = ObservedBlock::from_kernel(genesis.hash(), &genesis.kernel).unwrap();
+            let devnet = SeedManager::legacy(WalletEntropy::devnet_wallet().into());
+            let mut scanner = Scanner::new(devnet, 25, None);
+            let scanned = scanner.scan(&block, &HashSet::new());
+            let [found] = scanned.found.try_into().unwrap();
+            assert_eq!(Block::premine_utxos()[0], found.incoming.utxo);
+            let leaf = block
+                .outputs
+                .iter()
+                .position(|output| *output == found.incoming.addition_record());
+            assert_eq!(Some(found.aocl_leaf_index), leaf.map(|leaf| leaf as u64));
+            assert!(scanner.used().contains_key(&KeyType::Generation));
+
+            let words = "legal winner thank year wave sausage worth useful legal winner \
+                thank year wave sausage worth useful legal will";
+            let other = SecretKeyMaterial::from_phrase(words.split_whitespace()).unwrap();
+            let other = SeedManager::legacy(other);
+            let mut scanner = Scanner::new(other, 25, None);
+            assert!(scanner.scan(&block, &HashSet::new()).found.is_empty());
+        }
+    }
+
     #[test]
     fn a_24_word_account_finds_the_utxos_of_its_ml_dsa_variants() {
         let (seed_manager, public_keys) = account();

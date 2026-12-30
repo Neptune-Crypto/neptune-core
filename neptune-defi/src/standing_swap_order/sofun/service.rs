@@ -51,6 +51,7 @@ use crate::wallet::methods::Field;
 use crate::wallet::methods::FieldType;
 use crate::wallet::methods::Method;
 use crate::wallet::methods::MethodResult;
+use crate::wallet::methods::Shown;
 use crate::wallet::session::CallError;
 use crate::wallet::session::DappSession;
 
@@ -94,6 +95,55 @@ fn markup(offered: NativeCurrencyAmount, demanded: NativeCurrencyAmount) -> Stri
     format!("{:.2}%", (ratio - 1.0) * 100.0)
 }
 
+/// One point of the result of `bid_market`: of the bids that a composer could
+/// fill in the next block, those whose markup is at most `markup`, and the vNPT
+/// that they offer together.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketPoint {
+    /// In percent, as in [`BidRow::markup`].
+    pub markup: f64,
+    pub offered: RpcNativeCurrencyAmount,
+    pub bids: u64,
+}
+
+/// The market of `orders` for a block with subsidy `subsidy` filled at `now`:
+/// the vNPT that the orders fillable then offer, cumulative by markup. There is
+/// a point at each markup that an order has.
+///
+/// A block fills the one order that offers the most, that is, the one with the
+/// lowest markup, since all demand the same. So a bid at markup `m` waits for
+/// the bids at the point before `m` to be filled.
+pub fn market<'a>(
+    orders: impl Iterator<Item = &'a StandingSwapOrder<Sofun>>,
+    subsidy: NativeCurrencyAmount,
+    now: Timestamp,
+) -> Vec<MarketPoint> {
+    let mut offers: Vec<NativeCurrencyAmount> = orders
+        .filter(|order| order.subsidy() == subsidy && order.is_fillable_at(now))
+        .map(|order| order.offered_amount())
+        .filter(|offered| offered.is_positive())
+        .collect();
+    // The most vNPT first is the lowest markup first.
+    offers.sort_unstable_by_key(|offered| std::cmp::Reverse(*offered));
+    let demanded = subsidy.half();
+    let mut points: Vec<MarketPoint> = vec![];
+    let mut total = NativeCurrencyAmount::zero();
+    for (index, offered) in offers.iter().enumerate() {
+        total += *offered;
+        if offers.get(index + 1) == Some(offered) {
+            continue;
+        }
+        let ratio = demanded.to_nau() as f64 / offered.to_nau() as f64;
+        points.push(MarketPoint {
+            markup: (ratio - 1.0) * 100.0,
+            offered: total.into(),
+            bids: index as u64 + 1,
+        });
+    }
+    points
+}
+
 /// One row of the result of `bid_list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -130,23 +180,50 @@ pub(crate) fn methods() -> Vec<Method> {
         result: MethodResult::Transaction,
         only_reads: false,
         preview: None,
+        shown: Shown::Action,
     };
     let bid = Field::new("bid", FieldType::Integer);
+    let bid_rows = || {
+        MethodResult::Rows(vec![
+            bid.clone(),
+            Field::new("exchange", FieldType::Text),
+            Field::new("markup", FieldType::Text),
+            Field::new("status", FieldType::Text),
+            Field::new("fillableUntil", FieldType::Date),
+            Field::new("releaseDate", FieldType::Date),
+        ])
+    };
     vec![
         Method {
             name: "bid_list".to_owned(),
-            help: "Show the account's bids".to_owned(),
+            help: "Your bids: open, or filled and not claimed".to_owned(),
             params: vec![],
-            result: MethodResult::Rows(vec![
-                bid.clone(),
-                Field::new("exchange", FieldType::Text),
-                Field::new("markup", FieldType::Text),
-                Field::new("status", FieldType::Text),
-                Field::new("fillableUntil", FieldType::Date),
-                Field::new("releaseDate", FieldType::Date),
+            result: bid_rows(),
+            only_reads: true,
+            preview: None,
+            shown: Shown::Above,
+        },
+        Method {
+            name: "bid_market".to_owned(),
+            help: "Market: the vNPT of all open bids, cumulative by markup".to_owned(),
+            params: vec![],
+            result: MethodResult::Curve(vec![
+                Field::new("markup", FieldType::Percent),
+                Field::new("offered", FieldType::Amount).of("vNPT"),
+                Field::new("bids", FieldType::Integer),
             ]),
             only_reads: true,
             preview: None,
+            shown: Shown::Above,
+        },
+        Method {
+            name: "bid_history".to_owned(),
+            help: "Your past bids: cancelled, or claimed".to_owned(),
+            params: vec![],
+            result: bid_rows(),
+            only_reads: true,
+            preview: None,
+            shown: Shown::Below,
         },
         Method {
             preview: Some("bid_preview".to_owned()),
@@ -168,6 +245,7 @@ pub(crate) fn methods() -> Vec<Method> {
             ]),
             only_reads: true,
             preview: None,
+            shown: Shown::Action,
         },
         asks(
             "bid_cancel",
@@ -192,9 +270,19 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
     ) -> Result<Value, daemon::Failure> {
         let failed = |error| daemon::Failure::new(daemon::Failure::REFUSED, error);
         Ok(match method {
-            "bid_list" => {
+            "bid_list" | "bid_history" => {
                 let NoParams {} = parse(params)?;
-                json!(self.list_bids(account).await.map_err(failed)?)
+                let bids = self.list_bids(account).await.map_err(failed)?;
+                let is_past = |bid: &BidRow| matches!(bid.status.as_str(), "cancelled" | "claimed");
+                let wanted = method == "bid_history";
+                json!(bids
+                    .into_iter()
+                    .filter(|bid| is_past(bid) == wanted)
+                    .collect::<Vec<_>>())
+            }
+            "bid_market" => {
+                let NoParams {} = parse(params)?;
+                json!(self.market().await.map_err(failed)?)
             }
             "bid_preview" => {
                 let request = parse(params)?;
@@ -266,6 +354,16 @@ impl<C: RpcApi + Clone + Send + Sync + 'static> VaultService<C> {
             .find(|(_, bid)| bid.id.0 == number)
             .ok_or_else(|| format!("account {account} has no bid {number}"))?;
         Ok((index, bid.clone(), keys[index]))
+    }
+
+    /// The market for the next block, of every open bid on the chain.
+    async fn market(&self) -> Result<Vec<MarketPoint>, Failure> {
+        let inner = self.inner.lock().await;
+        inner.check_synced()?;
+        let tip = inner.driver.tip().ok_or("no block was read yet")?;
+        let subsidy = Block::generation_subsidy(tip.height.next().get_generation());
+        let open = inner.driver.state().1.open().map(|bid| &bid.order);
+        Ok(market(open, subsidy, Timestamp::now()))
     }
 
     /// The bids of the account, those placed last at the end.
@@ -571,4 +669,55 @@ fn write_index(path: &Path, index: usize) -> io::Result<()> {
     file.sync_all()?;
     drop(file);
     std::fs::rename(&temporary, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn order(coins: u32, d_zero: Timestamp, epoch: u32) -> StandingSwapOrder<Sofun> {
+        let keys = BidKeys::new(Digest::default(), &[0; 32]);
+        StandingSwapOrder::<Sofun>::new(
+            NativeCurrencyAmount::coins(coins),
+            SofunParams { d_zero, epoch },
+            keys.seed,
+            keys.hash_lock.post_image,
+            keys.reward_lock_script_hash,
+            keys.reward_receiver_preimage.hash(),
+        )
+        .unwrap()
+    }
+
+    /// The market adds up the vNPT of the bids fillable now for the subsidy, the
+    /// lowest markup first, with one point for bids of the same markup. A bid
+    /// that can no longer be filled, or is for another subsidy, is left out.
+    #[test]
+    fn the_market_is_cumulative_by_markup() {
+        let now = Timestamp::now();
+        let fresh = now + MINING_REWARD_TIME_LOCK_PERIOD;
+        let orders = [
+            order(10, fresh, 0),
+            order(20, fresh, 0),
+            order(5, fresh, 0),
+            order(20, fresh, 0),
+            order(100, now - Timestamp::years(20), 0),
+            order(50, fresh, 1),
+        ];
+        let subsidy = Block::generation_subsidy(0);
+        let points = market(orders.iter(), subsidy, now);
+        let amounts: Vec<(u64, NativeCurrencyAmount)> = points
+            .iter()
+            .map(|point| (point.bids, point.offered.into()))
+            .collect();
+        let coins = NativeCurrencyAmount::coins;
+        assert_eq!(
+            vec![(2, coins(40)), (3, coins(50)), (4, coins(55))],
+            amounts
+        );
+        let half = subsidy.half().to_nau() as f64;
+        let expected = |offered: u32| (half / coins(offered).to_nau() as f64 - 1.0) * 100.0;
+        let markups: Vec<f64> = points.iter().map(|point| point.markup).collect();
+        assert_eq!(vec![expected(20), expected(10), expected(5)], markups);
+        assert!(market([].iter(), subsidy, now).is_empty());
+    }
 }

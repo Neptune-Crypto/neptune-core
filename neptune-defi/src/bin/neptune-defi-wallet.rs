@@ -5,6 +5,7 @@
 //! 127.0.0.1.
 
 use std::error::Error;
+use std::io::Write;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -40,6 +41,7 @@ use neptune_primitives::network::Network;
 use neptune_rpc_client::http::HttpClient;
 use neptune_wallet::scan_mode_configuration::ScanModeConfiguration;
 use tokio::net::TcpListener;
+use zeroize::Zeroizing;
 
 /// The wallet of neptune-defi.
 ///
@@ -132,7 +134,7 @@ fn import_phrase(args: &Args) -> Result<(), Box<dyn Error>> {
         return Err(format!("there is a key in {} already", path.display()).into());
     }
 
-    let phrase = Phrase::parse(&ask("24-word phrase (not shown): ")?)?;
+    let phrase = enter_phrase()?;
     let password = ask("Password (empty for none): ")?;
     if password != ask("The same password again: ")? {
         return Err("the two passwords differ".into());
@@ -152,6 +154,37 @@ fn import_phrase(args: &Args) -> Result<(), Box<dyn Error>> {
         }
     );
     Ok(())
+}
+
+/// Ask for the 24 words of a phrase, one per line and shown as they are typed,
+/// as `neptune-cli import-seed-phrase` asks for 18. A word that is not on
+/// BIP-39's English list is asked for again.
+fn enter_phrase() -> Result<Phrase, Box<dyn Error>> {
+    const NUM_WORDS: usize = 24;
+    let wordlist = bip39::Language::English.wordlist();
+    let known = wordlist.get_words_by_prefix("");
+    println!("Importing a 24-word phrase. Enter one word per line:");
+    let mut phrase = Zeroizing::new(String::new());
+    let mut count = 0;
+    while count < NUM_WORDS {
+        print!("{}. ", count + 1);
+        std::io::stdout().flush()?;
+        let mut line = Zeroizing::new(String::new());
+        if std::io::stdin().read_line(&mut line)? == 0 {
+            return Err("the input ended before the 24th word".into());
+        }
+        let word = line.trim();
+        if !known.contains(&word) {
+            println!("Did not recognize word \"{word}\"; please try again.");
+            continue;
+        }
+        if count > 0 {
+            phrase.push(' ');
+        }
+        phrase.push_str(word);
+        count += 1;
+    }
+    Ok(Phrase::parse(&phrase)?)
 }
 
 /// The phrase whose coins the wallet holds.
