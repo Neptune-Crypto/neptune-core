@@ -377,8 +377,11 @@ impl Ord for NativeCurrencyAmount {
 impl Add for NativeCurrencyAmount {
     type Output = Self;
 
+    /// Panics if the result is out of range. Use `checked_add` to handle
+    /// overflow gracefully.
     fn add(self, rhs: Self) -> Self::Output {
-        Self(self.0 + rhs.0)
+        self.checked_add(&rhs)
+            .expect("`NativeCurrencyAmount` addition must not overflow")
     }
 }
 
@@ -390,7 +393,7 @@ impl AddAssign for NativeCurrencyAmount {
 
 impl Sum for NativeCurrencyAmount {
     fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
-        NativeCurrencyAmount(iter.map(|a| a.0).sum())
+        iter.fold(Self::zero(), Add::add)
     }
 }
 
@@ -651,7 +654,9 @@ pub(crate) mod tests {
     }
 
     #[proptest]
-    fn two_times_half_value_is_value_up_to_rounding_error(value: i128) {
+    fn two_times_half_value_is_value_up_to_rounding_error(
+        #[strategy(-NativeCurrencyAmount::MAX_NAU..=NativeCurrencyAmount::MAX_NAU)] value: i128,
+    ) {
         let is_odd = NativeCurrencyAmount::from_nau(value % 2);
         let value = NativeCurrencyAmount::from_nau(value);
         let half = value.half();
@@ -928,6 +933,33 @@ pub(crate) mod tests {
 
         let expected = NativeCurrencyAmount::max();
         assert_eq!(expected, lhs.checked_add(&rhs).unwrap());
+    }
+
+    #[test]
+    fn add_and_sum_reach_limit() {
+        let half = NativeCurrencyAmount(NativeCurrencyAmount::MAX_NAU >> 1);
+        assert_eq!(NativeCurrencyAmount::max(), half + half);
+        assert_eq!(NativeCurrencyAmount::max(), [half, half].into_iter().sum());
+    }
+
+    #[test]
+    #[should_panic(expected = "must not overflow")]
+    fn add_panics_beyond_limit() {
+        let _ = NativeCurrencyAmount::max() + NativeCurrencyAmount::from_nau(1);
+    }
+
+    #[test]
+    #[should_panic(expected = "must not overflow")]
+    fn add_assign_panics_beyond_limit() {
+        let mut amount = NativeCurrencyAmount::max();
+        amount += NativeCurrencyAmount::max();
+    }
+
+    #[test]
+    #[should_panic(expected = "must not overflow")]
+    fn sum_panics_beyond_limit() {
+        let max = NativeCurrencyAmount::max();
+        let _: NativeCurrencyAmount = [max, max].into_iter().sum();
     }
 
     #[proptest]
